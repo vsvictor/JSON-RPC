@@ -298,13 +298,13 @@ pub fn apply_quic_profile(
     profile: &QuicProfile,
 ) -> Result<QuicEndpointReport, QuicProfileError> {
     if profile.multipath {
-        return Err(QuicProfileError);
+        return Err(QuicProfileError::multipath());
     }
     if profile
         .keep_alive
         .is_some_and(|interval| !keep_alive_fits(interval))
     {
-        return Err(QuicProfileError);
+        return Err(QuicProfileError::keep_alive());
     }
     let versions = advertised_versions(profile);
     endpoint.supported_versions(versions.clone());
@@ -360,16 +360,40 @@ pub fn apply_quic_profile(
     })
 }
 
-/// Keep-alive is outside the window RFC 8085 and RFC 9308 allow here.
-///
-/// The only refusal text is the `Display` of this error.
+/// [`apply_quic_profile`] refused the profile before any setter ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QuicProfileError;
+pub struct QuicProfileError {
+    kind: ProfileRefusal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileRefusal {
+    Multipath,
+    KeepAlive,
+}
+
+impl QuicProfileError {
+    fn multipath() -> Self {
+        Self {
+            kind: ProfileRefusal::Multipath,
+        }
+    }
+
+    fn keep_alive() -> Self {
+        Self {
+            kind: ProfileRefusal::KeepAlive,
+        }
+    }
+}
 
 impl std::fmt::Display for QuicProfileError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .write_str("QUIC keep-alive does not fit between the UDP minimum and the idle timeout")
+        formatter.write_str(match self.kind {
+            ProfileRefusal::Multipath => "QUIC multipath is not a profile",
+            ProfileRefusal::KeepAlive => {
+                "QUIC keep-alive does not fit between the UDP minimum and the idle timeout"
+            }
+        })
     }
 }
 
@@ -649,8 +673,10 @@ mod tests {
         let mut transport = TransportConfig::default();
         let before_endpoint = format!("{endpoint:?}");
         let before_transport = format!("{transport:?}");
-        let _error =
+        let error =
             apply_quic_profile(&mut endpoint, &mut transport, &profile).expect_err("rejected");
+        assert_eq!(error.to_string(), "QUIC multipath is not a profile");
+        assert!(!error.to_string().contains("keep-alive"));
         assert_eq!(format!("{endpoint:?}"), before_endpoint);
         assert_eq!(format!("{transport:?}"), before_transport);
         assert!(before_transport.contains("initial_max_path_id: None"));
