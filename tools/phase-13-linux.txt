@@ -1,0 +1,18 @@
+Ядро jsonrpc-api: Linux 6.8.0-136-generic x86_64, api.mobilespace.app. Бінарник — ELF x86-64, зібраний на цьому хості. Сервер і клієнт на 127.0.0.1, JSON_RPC_BIND=127.0.0.1. Код клієнта 0.
+udplite 127.0.0.1:58298
+["ok"]
+ws-udplite 127.0.0.1:43497
+["ok"]
+dccp 127.0.0.1:40781
+["ok"]
+ws-dccp 127.0.0.1:33833
+["ok"]
+sctp 127.0.0.1:40091
+["ok"]
+ws-sctp 127.0.0.1:37858
+["ok"]
+cargo test --locked -p json-rpc --test sctp_stream завершився кодом 0. Живий шлях, включно з PeelOff і Shared.
+cargo test --locked -p json-rpc --test dialects_on_datagram завершився кодом 0. Рядків skip: для udplite, ws-udplite, dccp і ws-dccp немає.
+read_sctp_mib прочитав /proc/net/sctp/snmp. Відсутнє ім'я лишилось відсутнім. Тест empty_path_and_missing_file_are_unavailable завершився кодом 0.
+Відмова нульової суми через відсутній макрос: SCTP zero checksum option is absent from the platform header. Тест zero_checksum_with_dtls_and_no_option_macro_fails_before_a_socket завершився кодом 0.
+На цій машині хоста Windows немає. Цей рядок зеленим прогоном Windows не є.

@@ -1,0 +1,8 @@
+Хост jsonrpc-api, rustc 1.102.0-nightly (852931e6d 2026-12-01), cargo-fuzz 0.13.2. Команда: cargo +nightly fuzz run ІМ'Я -- -max_total_time=600. Артефактів креша немає.
+decode_message: код 0, libFuzzer 601 с, 21061551 виконань. Стіна команди 726 с, у неї входить перша збірка.
+structured_batch: код 0, libFuzzer 601 с, 20844743 виконань. Стіна команди 602 с.
+tcp_framing: код 0, libFuzzer 601 с, 5131656 виконань. Стіна команди 602 с.
+http1_framing: код 0, libFuzzer 601 с, 4916582 виконань. Стіна команди 602 с.
+websocket_messages: код 0, libFuzzer 601 с, 25775601 виконань. Стіна команди 603 с.
+quic_control: код 0, libFuzzer 601 с, 21676030 виконань. Стіна команди 602 с.
+Кореневий Cargo.lock лишився від 2026-12-01 21:02:55, sha256 172bdde8d84022978f1524baade823d2fb9b73ffe712e620ce5baa10c9d63f64. Пакунок json-rpc-server/fuzz лишився власним workspace.
