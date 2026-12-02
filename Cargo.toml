@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/quinn-proto", "vendor/tstrans-srt-sys"]
+members = [
+    "json-rpc-plugin",
+    "json-rpc",
+    "json-rpc-backend",
+    "json-rpc-callback",
+    "json-rpc-cli",
+    "json-rpc-client",
+    "json-rpc-config",
+    "json-rpc-core",
+    "json-rpc-datagram",
+    "json-rpc-ext",
+    "json-rpc-ffi",
+    "json-rpc-gateway",
+    "json-rpc-iot",
+    "json-rpc-macros",
+    "json-rpc-quic",
+    "json-rpc-runtime",
+    "json-rpc-server",
+    "json-rpc-tcp",
+    "json-rpc-transport",
+    "json-rpc-websockets",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
+tstrans-srt-sys = { path = "vendor/tstrans-srt-sys" }

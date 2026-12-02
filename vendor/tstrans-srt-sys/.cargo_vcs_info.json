@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "87579909ba338abd9d65d69424cf4846d75ddbf3"
+  },
+  "path_in_vcs": "crates/srt-sys"
+}

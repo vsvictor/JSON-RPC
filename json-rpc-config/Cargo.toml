@@ -1,0 +1,10 @@
+[package]
+name = "json-rpc-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Process configuration."
+
+[dependencies]
+json-rpc = { path = "../json-rpc" }

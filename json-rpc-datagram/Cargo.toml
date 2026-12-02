@@ -1,0 +1,23 @@
+[package]
+name = "json-rpc-datagram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Datagram transport family."
+
+[features]
+# Live libsrt. The crate builds with this feature off.
+srt = ["dep:libsrt-sys"]
+# Same libsrt link with bonding. Off unless this feature is selected.
+srt-bonding = ["srt", "libsrt-sys/bonding"]
+
+[dependencies]
+bytes = "1"
+json-rpc-core = { path = "../json-rpc-core" }
+json-rpc-transport = { path = "../json-rpc-transport" }
+libc = "0.2"
+libsrt-sys = { package = "tstrans-srt-sys", version = "0.8", default-features = false, features = ["mbedtls"], optional = true }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

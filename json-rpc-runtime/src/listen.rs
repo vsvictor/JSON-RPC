@@ -1,0 +1,704 @@
+//! Listeners on one [`RpcServer`].
+//!
+//! [`prepare_pem`] turns certificate bytes into the TLS acceptor and the QUIC
+//! identity and keeps those bytes. [`listen`] binds TCP, UDP, TLS, and QUIC,
+//! then each extra kind in [`ListenPlan::extras`].
+
+use std::{net::SocketAddr, sync::Arc};
+
+use json_rpc_datagram::DatagramServer;
+use json_rpc_quic::QuicIdentity;
+use json_rpc_server::RpcServer;
+use json_rpc_tcp::{HttpHealthReport, RunningTcp, TlsAcceptor};
+use json_rpc_transport::RuntimeMetrics;
+use tokio::net::TcpListener;
+
+use crate::{HealthHandle, TransportKind};
+
+/// Address plan for [`listen`]. The sockets are still closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenPlan {
+    /// Plain TCP listener.
+    pub tcp: SocketAddr,
+    /// UDP listener.
+    pub udp: SocketAddr,
+    /// TLS listener.
+    pub tls: SocketAddr,
+    /// QUIC listener.
+    pub quic: SocketAddr,
+    /// Extra listeners, started after the four above, in this order.
+    pub extras: Vec<(TransportKind, SocketAddr)>,
+    /// Passphrase for the single SRT socket. `None` leaves SRT closed.
+    pub srt_passphrase: Option<String>,
+}
+
+/// TLS acceptor, QUIC identity, and the PEM bytes [`prepare_pem`] accepted.
+pub struct PreparedCrypto {
+    tls: TlsAcceptor,
+    quic: QuicIdentity,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+}
+
+/// Listeners started by [`listen`].
+pub struct ListenHandle {
+    tcp_addr: SocketAddr,
+    udp_addr: SocketAddr,
+    tls_addr: SocketAddr,
+    quic_addr: SocketAddr,
+    extras: Vec<(TransportKind, SocketAddr)>,
+    tcp: RunningTcp,
+    udp: DatagramServer,
+    tls: RunningTcp,
+    quic: json_rpc_quic::RunningQuic,
+    extra_listeners: Vec<ExtraListener>,
+}
+
+/// [`prepare_pem`] or [`listen`] could not finish.
+#[derive(Debug)]
+pub struct ListenError {
+    message: String,
+}
+
+impl ListenError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ListenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ListenError {}
+
+impl ListenHandle {
+    /// Local TCP address. Port `0` in the plan is the port the OS chose.
+    pub fn tcp_addr(&self) -> SocketAddr {
+        self.tcp_addr
+    }
+
+    /// Local UDP address. Port `0` in the plan is the port the OS chose.
+    pub fn udp_addr(&self) -> SocketAddr {
+        self.udp_addr
+    }
+
+    /// Local TLS address. Port `0` in the plan is the port the OS chose.
+    pub fn tls_addr(&self) -> SocketAddr {
+        self.tls_addr
+    }
+
+    /// Local QUIC address. Port `0` in the plan is the port the OS chose.
+    pub fn quic_addr(&self) -> SocketAddr {
+        self.quic_addr
+    }
+
+    /// Local address of a listener this call started.
+    ///
+    /// The four mandatory kinds match [`Self::tcp_addr`], [`Self::udp_addr`],
+    /// [`Self::tls_addr`], and [`Self::quic_addr`]. A kind that was not in the
+    /// plan is `None`.
+    pub fn listener_addr(&self, kind: TransportKind) -> Option<SocketAddr> {
+        match kind {
+            TransportKind::Tcp => Some(self.tcp_addr),
+            TransportKind::Udp => Some(self.udp_addr),
+            TransportKind::Tls => Some(self.tls_addr),
+            TransportKind::Quic => Some(self.quic_addr),
+            other => self
+                .extras
+                .iter()
+                .find(|(started, _)| *started == other)
+                .map(|(_, addr)| *addr),
+        }
+    }
+
+    /// Stop every listener this call started.
+    ///
+    /// This calls the existing shutdown on each running listener.
+    pub async fn close(self) {
+        let Self {
+            tcp,
+            udp,
+            tls,
+            quic,
+            extra_listeners,
+            ..
+        } = self;
+        tcp.shutdown().await;
+        udp.shutdown().await;
+        tls.shutdown().await;
+        quic.shutdown().await;
+        for extra in extra_listeners {
+            extra.shutdown().await;
+        }
+    }
+}
+
+/// Parse both PEM documents into the crypto [`listen`] will use.
+///
+/// The same bytes feed the TCP TLS acceptor and the QUIC identity. Both parses
+/// finish before this function returns. The bytes stay in [`PreparedCrypto`]
+/// so a later QUIC-family endpoint can call [`json_rpc_quic::quic_identity_from_pem`]
+/// again. This function has no socket argument.
+///
+/// # Errors
+///
+/// Either PEM helper rejected the bytes.
+pub fn prepare_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<PreparedCrypto, ListenError> {
+    let tls = json_rpc_tcp::tls_acceptor_from_pem(cert_pem, key_pem)
+        .map_err(|error| ListenError::new(error.to_string()))?;
+    let quic = json_rpc_quic::quic_identity_from_pem(cert_pem, key_pem)
+        .map_err(|error| ListenError::new(error.to_string()))?;
+    Ok(PreparedCrypto {
+        tls,
+        quic,
+        cert_pem: cert_pem.to_vec(),
+        key_pem: key_pem.to_vec(),
+    })
+}
+
+/// Bind the listeners in `plan` on one `server` registry.
+///
+/// TCP, UDP, TLS, and QUIC start first. Extra kinds then start in list order.
+/// A later bind failure shuts down the listeners that already started.
+/// `dccp` and `ws-dccp` are the exception when the error text is exactly
+/// `DCCP is not available`: that name is skipped, its address stays empty,
+/// and the listeners already started keep running.
+/// `srt` and `ws-srt` share one [`json_rpc_datagram`] socket and one
+/// [`json_rpc_websockets::serve_srt`] call when feature `srt` is on. With that
+/// feature off, a plan that names either kind returns [`json_rpc_datagram::srt_unavailable`]
+/// and shuts down listeners that already started.
+///
+/// # Errors
+///
+/// A socket bind failed, the QUIC endpoint could not be built, or a requested
+/// listener is not available in this build.
+pub async fn listen(
+    server: Arc<RpcServer>,
+    plan: ListenPlan,
+    crypto: PreparedCrypto,
+) -> Result<ListenHandle, ListenError> {
+    let PreparedCrypto {
+        tls,
+        quic,
+        cert_pem,
+        key_pem,
+    } = crypto;
+    let mut bound = bind_four(&server, &plan, tls, quic).await?;
+    bound.cert_pem = cert_pem;
+    bound.key_pem = key_pem;
+    for (kind, addr) in &plan.extras {
+        if let Err(error) = bound
+            .add(*kind, *addr, &server, plan.srt_passphrase.as_deref())
+            .await
+        {
+            let message = error.to_string();
+            if dccp_name_skipped(*kind, &message) {
+                continue;
+            }
+            bound.shutdown().await;
+            return Err(ListenError::new(message));
+        }
+    }
+    Ok(bound.into_handle())
+}
+
+struct Bound {
+    tcp: RunningTcp,
+    udp: DatagramServer,
+    tls: RunningTcp,
+    quic: json_rpc_quic::RunningQuic,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    extras: Vec<(TransportKind, SocketAddr)>,
+    extra_listeners: Vec<ExtraListener>,
+    srt_local: Option<SocketAddr>,
+}
+
+impl Bound {
+    async fn add(
+        &mut self,
+        kind: TransportKind,
+        addr: SocketAddr,
+        server: &Arc<RpcServer>,
+        passphrase: Option<&str>,
+    ) -> Result<(), ListenError> {
+        if matches!(kind, TransportKind::Srt | TransportKind::WebSocketSrt) {
+            return self.add_srt(kind, addr, server, passphrase).await;
+        }
+        let started = start_extra(kind, addr, server, self).await?;
+        let local = started.local_addr();
+        self.extra_listeners.push(started);
+        self.extras.push((kind, local));
+        Ok(())
+    }
+
+    async fn add_srt(
+        &mut self,
+        kind: TransportKind,
+        addr: SocketAddr,
+        server: &Arc<RpcServer>,
+        passphrase: Option<&str>,
+    ) -> Result<(), ListenError> {
+        if let Some(reason) = json_rpc_datagram::srt_unavailable() {
+            return Err(ListenError::new(reason));
+        }
+        if let Some(local) = self.srt_local {
+            self.extras.push((kind, local));
+            return Ok(());
+        }
+        let local = start_srt(addr, server, passphrase).await?;
+        self.srt_local = Some(local.0);
+        self.extra_listeners.push(local.1);
+        self.extras.push((kind, local.0));
+        Ok(())
+    }
+
+    fn into_handle(self) -> ListenHandle {
+        ListenHandle {
+            tcp_addr: self.tcp.local_addr(),
+            udp_addr: self.udp.local_addr(),
+            tls_addr: self.tls.local_addr(),
+            quic_addr: self.quic.local_addr(),
+            extras: self.extras,
+            tcp: self.tcp,
+            udp: self.udp,
+            tls: self.tls,
+            quic: self.quic,
+            extra_listeners: self.extra_listeners,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.tcp.shutdown().await;
+        self.udp.shutdown().await;
+        self.tls.shutdown().await;
+        self.quic.shutdown().await;
+        for extra in self.extra_listeners {
+            extra.shutdown().await;
+        }
+    }
+}
+
+async fn bind_four(
+    server: &Arc<RpcServer>,
+    plan: &ListenPlan,
+    tls_acceptor: TlsAcceptor,
+    quic_identity: QuicIdentity,
+) -> Result<Bound, ListenError> {
+    let tcp_listener = TcpListener::bind(plan.tcp)
+        .await
+        .map_err(|error| ListenError::new(error.to_string()))?;
+    let tcp = json_rpc_tcp::serve(tcp_listener, Arc::clone(server))
+        .map_err(|error| ListenError::new(error.to_string()))?;
+
+    let udp = match json_rpc_datagram::serve_udp(plan.udp, Arc::clone(server)).await {
+        Ok(udp) => udp,
+        Err(error) => {
+            tcp.shutdown().await;
+            return Err(ListenError::new(error.to_string()));
+        }
+    };
+
+    let tls_listener = match TcpListener::bind(plan.tls).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tcp.shutdown().await;
+            udp.shutdown().await;
+            return Err(ListenError::new(error.to_string()));
+        }
+    };
+    let tls = match json_rpc_tcp::serve_tls(tls_listener, Arc::clone(server), tls_acceptor) {
+        Ok(tls) => tls,
+        Err(error) => {
+            tcp.shutdown().await;
+            udp.shutdown().await;
+            return Err(ListenError::new(error.to_string()));
+        }
+    };
+
+    let endpoint = match json_rpc_quic::quic_endpoint(plan.quic, quic_identity) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tcp.shutdown().await;
+            udp.shutdown().await;
+            tls.shutdown().await;
+            return Err(ListenError::new(error.to_string()));
+        }
+    };
+    let quic = match json_rpc_quic::serve(endpoint, Arc::clone(server)) {
+        Ok(quic) => quic,
+        Err(error) => {
+            tcp.shutdown().await;
+            udp.shutdown().await;
+            tls.shutdown().await;
+            return Err(ListenError::new(error.to_string()));
+        }
+    };
+
+    Ok(Bound {
+        tcp,
+        udp,
+        tls,
+        quic,
+        cert_pem: Vec::new(),
+        key_pem: Vec::new(),
+        extras: Vec::new(),
+        extra_listeners: Vec::new(),
+        srt_local: None,
+    })
+}
+
+macro_rules! quic_family {
+    ($addr:expr, $bound:expr, $alpn:expr) => {{
+        let identity = json_rpc_quic::quic_identity_from_pem(&$bound.cert_pem, &$bound.key_pem)
+            .map_err(|error| ListenError::new(error.to_string()))?;
+        json_rpc_quic::quic_endpoint_with_alpn($addr, identity, $alpn)
+            .map_err(|error| ListenError::new(error.to_string()))?
+    }};
+}
+
+async fn start_extra(
+    kind: TransportKind,
+    addr: SocketAddr,
+    server: &Arc<RpcServer>,
+    bound: &Bound,
+) -> Result<ExtraListener, ListenError> {
+    match kind {
+        TransportKind::Http1 => {
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            let health: Arc<dyn HttpHealthReport> =
+                Arc::new(HealthHandle::new(Arc::new(RuntimeMetrics::new())));
+            let running =
+                json_rpc_tcp::serve_http1_with_health(listener, Arc::clone(server), health)
+                    .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::Http1(running))
+        }
+        TransportKind::WebSocketTcp => {
+            let listener = bind_tcp(addr).await?;
+            let running = json_rpc_websockets::serve_ws_tcp(listener, Arc::clone(server))
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::WsTcp(running))
+        }
+        TransportKind::WebSocketHttp1 => {
+            let listener = bind_tcp(addr).await?;
+            let running = json_rpc_websockets::serve_ws_http1(listener, Arc::clone(server))
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::WsHttp1(running))
+        }
+        TransportKind::WebSocketTls => {
+            let listener = bind_tcp(addr).await?;
+            let acceptor = json_rpc_tcp::tls_acceptor_from_pem_with_alpn(
+                &bound.cert_pem,
+                &bound.key_pem,
+                b"http/1.1",
+            )
+            .map_err(|error| ListenError::new(error.to_string()))?;
+            let running = json_rpc_websockets::serve_ws_tls(listener, Arc::clone(server), acceptor)
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::WsTls(running))
+        }
+        TransportKind::Http3 => {
+            let endpoint = quic_family!(addr, bound, json_rpc_quic::H3_ALPN);
+            let running = json_rpc_quic::serve_http3(endpoint, Arc::clone(server))
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::Http3(running))
+        }
+        TransportKind::WebSocketQuic => {
+            let endpoint = quic_family!(addr, bound, json_rpc_quic::WS_QUIC_ALPN);
+            let running = json_rpc_websockets::serve_ws_quic(endpoint, Arc::clone(server))
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::WsQuic(running))
+        }
+        TransportKind::WebSocketHttp3 => {
+            let endpoint = quic_family!(addr, bound, json_rpc_quic::H3_ALPN);
+            let running = json_rpc_websockets::serve_ws_http3(endpoint, Arc::clone(server))
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::WsHttp3(running))
+        }
+        TransportKind::Rtp => {
+            datagram(json_rpc_datagram::serve_rtp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::Rudp => {
+            datagram(json_rpc_datagram::serve_rudp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::WebSocketUdp => {
+            datagram(json_rpc_datagram::serve_ws_udp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::WebSocketRtp => {
+            datagram(json_rpc_datagram::serve_ws_rtp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::WebSocketRudp => {
+            datagram(json_rpc_datagram::serve_ws_rudp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::UdpLite => {
+            datagram(json_rpc_datagram::serve_udplite(addr, Arc::clone(server)).await)
+        }
+        TransportKind::WebSocketUdpLite => {
+            datagram(json_rpc_datagram::serve_ws_udplite(addr, Arc::clone(server)).await)
+        }
+        TransportKind::Dccp => {
+            reject_substituted_dccp()?;
+            datagram(json_rpc_datagram::serve_dccp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::WebSocketDccp => {
+            reject_substituted_dccp()?;
+            datagram(json_rpc_datagram::serve_ws_dccp(addr, Arc::clone(server)).await)
+        }
+        TransportKind::Sctp => {
+            let listener = json_rpc_tcp::SctpListener::bind(addr)
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::Sctp(json_rpc_websockets::serve_sctp(
+                listener,
+                Arc::clone(server),
+            )))
+        }
+        TransportKind::WebSocketSctp => {
+            let listener = json_rpc_tcp::SctpListener::bind(addr)
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::WsSctp(json_rpc_websockets::serve_ws_sctp(
+                listener,
+                Arc::clone(server),
+            )))
+        }
+        TransportKind::Coap => {
+            let running = json_rpc_iot::serve_coap(addr, Arc::clone(server))
+                .await
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::Coap(running))
+        }
+        TransportKind::WebSocketCoap => {
+            let running = json_rpc_iot::serve_ws_coap(addr, Arc::clone(server))
+                .await
+                .map_err(|error| ListenError::new(error.to_string()))?;
+            Ok(ExtraListener::Coap(running))
+        }
+        TransportKind::Tcp | TransportKind::Udp | TransportKind::Tls | TransportKind::Quic => {
+            Err(ListenError::new(format!("{kind:?} uses a dedicated port")))
+        }
+        TransportKind::Mqtt
+        | TransportKind::Amqp
+        | TransportKind::WebSocketMqtt
+        | TransportKind::WebSocketAmqp => Err(ListenError::new(format!(
+            "{kind:?} remains with the gateway"
+        ))),
+        TransportKind::Srt | TransportKind::WebSocketSrt => {
+            Err(ListenError::new("srt and ws-srt use one socket"))
+        }
+    }
+}
+
+fn dccp_name_skipped(kind: TransportKind, message: &str) -> bool {
+    matches!(kind, TransportKind::Dccp | TransportKind::WebSocketDccp)
+        && message == json_rpc_datagram::DCCP_UNAVAILABLE
+}
+
+/// The macOS test substitutes this text before `serve_dccp`. Production
+/// returns `Ok` and opens the kernel socket on Linux and Android, or the
+/// portable UDP socket on macOS and Windows.
+fn reject_substituted_dccp() -> Result<(), ListenError> {
+    #[cfg(test)]
+    if let Some(message) = DCCP_REFUSAL.with(|cell| cell.get()) {
+        return Err(ListenError::new(message));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static DCCP_REFUSAL: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn datagram(
+    started: Result<DatagramServer, json_rpc_transport::TransportError>,
+) -> Result<ExtraListener, ListenError> {
+    started
+        .map(ExtraListener::Datagram)
+        .map_err(|error| ListenError::new(error.to_string()))
+}
+
+async fn bind_tcp(addr: SocketAddr) -> Result<TcpListener, ListenError> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|error| ListenError::new(error.to_string()))
+}
+
+async fn start_srt(
+    addr: SocketAddr,
+    server: &Arc<RpcServer>,
+    passphrase: Option<&str>,
+) -> Result<(SocketAddr, ExtraListener), ListenError> {
+    #[cfg(feature = "srt")]
+    {
+        let Some(passphrase) = passphrase else {
+            return Err(ListenError::new("SRT passphrase is required"));
+        };
+        let listener = json_rpc_datagram::SrtListener::bind(addr, passphrase)
+            .map_err(|error| ListenError::new(error.to_string()))?;
+        let running = json_rpc_websockets::serve_srt(listener, Arc::clone(server));
+        let local = running.local_addr();
+        Ok((local, ExtraListener::Srt(running)))
+    }
+    #[cfg(not(feature = "srt"))]
+    {
+        let _ = (addr, server, passphrase);
+        Err(ListenError::new(
+            "libsrt is not linked; json-rpc-datagram was built without feature srt",
+        ))
+    }
+}
+
+enum ExtraListener {
+    Http1(json_rpc_tcp::RunningHttp1),
+    WsTcp(json_rpc_websockets::RunningWsTcp),
+    WsHttp1(json_rpc_websockets::RunningWsHttp1),
+    WsTls(json_rpc_websockets::RunningWsTls),
+    Http3(json_rpc_quic::RunningHttp3),
+    WsQuic(json_rpc_websockets::RunningWsQuic),
+    WsHttp3(json_rpc_websockets::RunningWsHttp3),
+    Datagram(DatagramServer),
+    Sctp(json_rpc_websockets::RunningSctp),
+    WsSctp(json_rpc_websockets::RunningWsSctp),
+    Coap(json_rpc_iot::RunningCoap),
+    #[cfg(feature = "srt")]
+    Srt(json_rpc_websockets::RunningSrt),
+}
+
+impl ExtraListener {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Http1(running) => running.local_addr(),
+            Self::WsTcp(running) => running.local_addr(),
+            Self::WsHttp1(running) => running.local_addr(),
+            Self::WsTls(running) => running.local_addr(),
+            Self::Http3(running) => running.local_addr(),
+            Self::WsQuic(running) => running.local_addr(),
+            Self::WsHttp3(running) => running.local_addr(),
+            Self::Datagram(running) => running.local_addr(),
+            Self::Sctp(running) => running.local_addr(),
+            Self::WsSctp(running) => running.local_addr(),
+            Self::Coap(running) => running.local_addr(),
+            #[cfg(feature = "srt")]
+            Self::Srt(running) => running.local_addr(),
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Http1(running) => running.shutdown().await,
+            Self::WsTcp(running) => running.shutdown().await,
+            Self::WsHttp1(running) => running.shutdown().await,
+            Self::WsTls(running) => running.shutdown().await,
+            Self::Http3(running) => running.shutdown().await,
+            Self::WsQuic(running) => running.shutdown().await,
+            Self::WsHttp3(running) => running.shutdown().await,
+            Self::Datagram(running) => running.shutdown().await,
+            Self::Sctp(running) => running.shutdown().await,
+            Self::WsSctp(running) => running.shutdown().await,
+            Self::Coap(running) => running.shutdown().await,
+            #[cfg(feature = "srt")]
+            Self::Srt(running) => running.shutdown().await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
+    };
+
+    use json_rpc_server::RpcServer;
+
+    use super::{DCCP_REFUSAL, ListenPlan, listen, prepare_pem};
+    use crate::TransportKind;
+
+    struct Guard;
+
+    impl Guard {
+        fn arm(message: &'static str) -> Self {
+            DCCP_REFUSAL.with(|cell| cell.set(Some(message)));
+            Self
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DCCP_REFUSAL.with(|cell| cell.set(None));
+        }
+    }
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+    }
+
+    fn plan(extras: Vec<(TransportKind, SocketAddr)>) -> ListenPlan {
+        let address = loopback();
+        ListenPlan {
+            tcp: address,
+            udp: address,
+            tls: address,
+            quic: address,
+            extras,
+            srt_passphrase: None,
+        }
+    }
+
+    fn crypto() -> super::PreparedCrypto {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        prepare_pem(
+            identity.cert.pem().as_bytes(),
+            identity.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dccp_refusal_leaves_the_sibling_listener() {
+        let _guard = Guard::arm(json_rpc_datagram::DCCP_UNAVAILABLE);
+        let server = Arc::new(RpcServer::new());
+        let handle = listen(
+            server,
+            plan(vec![
+                (TransportKind::Dccp, loopback()),
+                (TransportKind::WebSocketDccp, loopback()),
+            ]),
+            crypto(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(handle.tcp_addr().port(), 0);
+        assert_ne!(handle.udp_addr().port(), 0);
+        assert!(handle.listener_addr(TransportKind::Dccp).is_none());
+        assert!(handle.listener_addr(TransportKind::WebSocketDccp).is_none());
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn dccp_refusal_with_another_text_stops_the_set() {
+        let _guard = Guard::arm("Permission denied (os error 13)");
+        let server = Arc::new(RpcServer::new());
+        let started = listen(
+            server,
+            plan(vec![(TransportKind::Dccp, loopback())]),
+            crypto(),
+        )
+        .await;
+        let error = match started {
+            Ok(handle) => {
+                handle.close().await;
+                panic!("another DCCP error kept the listeners");
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "Permission denied (os error 13)");
+    }
+}

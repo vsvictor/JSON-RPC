@@ -1,0 +1,25 @@
+[package]
+name = "json-rpc-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Dispatcher orchestration and health."
+
+[features]
+# Live libsrt listeners. Off unless this feature is selected.
+srt = ["json-rpc-datagram/srt", "json-rpc-websockets/srt"]
+
+[dependencies]
+json-rpc-core = { path = "../json-rpc-core" }
+json-rpc-transport = { path = "../json-rpc-transport" }
+json-rpc-server = { path = "../json-rpc-server" }
+json-rpc-tcp = { path = "../json-rpc-tcp" }
+json-rpc-datagram = { path = "../json-rpc-datagram" }
+json-rpc-quic = { path = "../json-rpc-quic" }
+json-rpc-iot = { path = "../json-rpc-iot" }
+json-rpc-websockets = { path = "../json-rpc-websockets" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+rcgen = "0.13"

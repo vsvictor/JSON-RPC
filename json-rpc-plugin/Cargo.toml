@@ -1,0 +1,11 @@
+[package]
+name = "json-rpc-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Scaffolds a server plugin crate."
+
+[[bin]]
+name = "json-rpc-plugin"
+path = "src/main.rs"

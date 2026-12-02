@@ -1,0 +1,1770 @@
+//! CoAP over UDP. `ws-coap` puts one private `WSU2` frame in the payload.
+//!
+//! Observe, Uri-Path, Content-Format, Block1, and Block2 sit on the CoAP
+//! header. The `WSU2` frame stays the payload. A unary call is one confirmable
+//! POST and one piggybacked Content (or an empty acknowledgement). A body that
+//! does not fit in 4096 bytes is split into Block1 or Block2 and joined before
+//! the dispatcher sees it. A stream keeps that POST's token. The first frame
+//! may ride the POST acknowledgement. Each later frame is a confirmable
+//! message with the same token and a larger message id. One body is one JSON
+//! document. A confirmable packet is repeated every 50 ms, five more times
+//! after the first send. The listener answers a repeated message id from a
+//! 30 s cache and does not call the dispatcher again. An empty ping accepts an
+//! empty acknowledgement or an empty Reset. The listener does not send Reset.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use json_rpc_core::MAX_MESSAGE_BYTES;
+use json_rpc_transport::{
+    CancellationToken, ClientTransportFuture, ControlFuture, Egress, ExchangeFuture,
+    JsonRpcProtocol, MessageFlow, RpcClientTransport, STREAM_BUFFER, SessionProtocol,
+    TransportContext, TransportError,
+};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+
+use crate::coap::{
+    BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON,
+    TYPE_RST, WireOptions, decode, encode, encode_with, split_body,
+};
+use crate::wsu2::{self, Frame};
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const EXTRA_ATTEMPTS: u32 = 5;
+const CACHE_CAP: usize = 4096;
+const CACHE_TTL: Duration = Duration::from_secs(30);
+const INBOX_CAP: usize = 64;
+
+struct Inner {
+    socket: Arc<UdpSocket>,
+    state: Arc<Mutex<DemuxState>>,
+    demux: JoinHandle<()>,
+    next_id: AtomicU16,
+    wsu2: bool,
+}
+
+/// CoAP client. A stream keeps one token across its frames.
+pub struct CoapClientTransport {
+    inner: Inner,
+}
+
+/// CoAP client. The payload is one `WSU2` frame.
+pub struct WebSocketCoapClientTransport {
+    inner: Inner,
+}
+
+/// A running CoAP listener.
+pub struct RunningCoap {
+    local_addr: SocketAddr,
+    stop: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl RunningCoap {
+    /// Address the socket is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Stop the read loop and wait until it finishes.
+    pub async fn shutdown(mut self) {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RunningCoap {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.demux.abort();
+    }
+}
+
+impl CoapClientTransport {
+    /// Bind an ephemeral UDP socket and connect it to `address`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the bind or connect error.
+    pub async fn connect(address: SocketAddr) -> Result<Self, TransportError> {
+        Ok(Self {
+            inner: Inner::connect(address, false).await?,
+        })
+    }
+
+    /// Empty confirmable ping. The dispatcher does not see it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the reply is not an empty acknowledgement
+    /// or an empty Reset.
+    pub async fn ping(&self) -> Result<(), TransportError> {
+        self.inner.ping().await
+    }
+}
+
+impl WebSocketCoapClientTransport {
+    /// Bind an ephemeral UDP socket and connect it to `address`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the bind or connect error.
+    pub async fn connect(address: SocketAddr) -> Result<Self, TransportError> {
+        Ok(Self {
+            inner: Inner::connect(address, true).await?,
+        })
+    }
+
+    /// Empty confirmable ping. The body is not a `WSU2` frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the reply is not an empty acknowledgement
+    /// or an empty Reset.
+    pub async fn ping(&self) -> Result<(), TransportError> {
+        self.inner.ping().await
+    }
+}
+
+impl RpcClientTransport for CoapClientTransport {
+    fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
+        Box::pin(async move { self.inner.send(message).await })
+    }
+
+    fn message_flow(&self) -> MessageFlow {
+        MessageFlow::OrderedDuplex
+    }
+
+    fn supports_transport_ping(&self) -> bool {
+        true
+    }
+
+    fn transport_ping<'a>(&'a self) -> ControlFuture<'a> {
+        Box::pin(async move { self.ping().await })
+    }
+
+    fn open_exchange<'a>(
+        &'a self,
+        message: Bytes,
+        cancel: CancellationToken,
+        buffer: usize,
+    ) -> ExchangeFuture<'a> {
+        self.inner.open_exchange(message, cancel, buffer)
+    }
+}
+
+impl RpcClientTransport for WebSocketCoapClientTransport {
+    fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
+        Box::pin(async move { self.inner.send(message).await })
+    }
+
+    fn message_flow(&self) -> MessageFlow {
+        MessageFlow::OrderedDuplex
+    }
+
+    fn supports_transport_ping(&self) -> bool {
+        true
+    }
+
+    fn transport_ping<'a>(&'a self) -> ControlFuture<'a> {
+        Box::pin(async move { self.ping().await })
+    }
+
+    fn open_exchange<'a>(
+        &'a self,
+        message: Bytes,
+        cancel: CancellationToken,
+        buffer: usize,
+    ) -> ExchangeFuture<'a> {
+        self.inner.open_exchange(message, cancel, buffer)
+    }
+}
+
+impl Inner {
+    async fn connect(address: SocketAddr, wsu2: bool) -> Result<Self, TransportError> {
+        let bind = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind).await.map_err(failed)?;
+        socket.connect(address).await.map_err(failed)?;
+        let socket = Arc::new(socket);
+        let state = Arc::new(Mutex::new(DemuxState::default()));
+        let demux = spawn_demux(Arc::clone(&socket), Arc::clone(&state), wsu2);
+        Ok(Self {
+            socket,
+            state,
+            demux,
+            next_id: AtomicU16::new(1),
+            wsu2,
+        })
+    }
+
+    fn alloc_id(&self) -> u16 {
+        loop {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    async fn ping(&self) -> Result<(), TransportError> {
+        let response = self
+            .deliver(
+                CODE_EMPTY,
+                &[],
+                false,
+                WireOptions::default(),
+                Duration::from_millis(50),
+            )
+            .await?;
+        if !empty_ping_reply(&response) {
+            return Err(TransportError::new("CoAP ping body"));
+        }
+        Ok(())
+    }
+
+    async fn send(&self, message: Bytes) -> Result<Option<Bytes>, TransportError> {
+        let payload = self.prepare(&message)?;
+        let response = self
+            .deliver(
+                CODE_POST,
+                &payload,
+                true,
+                document_options(&message, None),
+                Duration::from_secs(2),
+            )
+            .await?;
+        if response.ty == TYPE_RST {
+            return Err(TransportError::new("CoAP reset"));
+        }
+        if response.code == CODE_EMPTY {
+            return Ok(None);
+        }
+        if response.code != CODE_CONTENT {
+            return Err(TransportError::new(format!(
+                "CoAP response code {}",
+                response.code
+            )));
+        }
+        decode_payload(&response.payload, self.wsu2).map(Some)
+    }
+
+    fn open_exchange(
+        &self,
+        message: Bytes,
+        cancel: CancellationToken,
+        buffer: usize,
+    ) -> ExchangeFuture<'_> {
+        let _ = cancel;
+        Box::pin(async move {
+            if message.len() > MAX_MESSAGE_BYTES {
+                return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
+            }
+            let (tx, rx) = mpsc::channel(buffer.max(1));
+            if request_is_stream(&message) {
+                self.begin_stream(message, tx).await?;
+            } else {
+                match self.send(message).await {
+                    Ok(Some(body)) => {
+                        let _ = tx.send(Ok(body)).await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                }
+            }
+            Ok(rx)
+        })
+    }
+
+    async fn begin_stream(
+        &self,
+        message: Bytes,
+        frames: mpsc::Sender<Result<Bytes, TransportError>>,
+    ) -> Result<(), TransportError> {
+        let payload = self.prepare(&message)?;
+        let options = document_options(&message, Some(0));
+        let first_id = self.alloc_id();
+        let token = first_id.to_be_bytes().to_vec();
+        let pieces = split_body(token.len(), options, &payload, true)?;
+        let mut ids = Vec::with_capacity(pieces.len());
+        ids.push(first_id);
+        for _ in 1..pieces.len() {
+            ids.push(self.alloc_id());
+        }
+        let Some(&request_id) = ids.last() else {
+            return Err(TransportError::new("CoAP response timed out"));
+        };
+        {
+            let mut state = lock(&self.state);
+            state.streams.insert(
+                token.clone(),
+                StreamOut {
+                    tx: frames,
+                    next_id: request_id,
+                    held: Vec::new(),
+                },
+            );
+        }
+        let last = pieces.len().saturating_sub(1);
+        for (index, (opts, chunk)) in pieces.iter().enumerate() {
+            let Some(id) = ids.get(index).copied() else {
+                self.remove_stream(&token);
+                return Err(TransportError::new("CoAP response timed out"));
+            };
+            let bytes = match encode_with(TYPE_CON, CODE_POST, id, &token, opts, chunk) {
+                Ok(bytes) if bytes.len() <= MAX_PACKET => bytes,
+                Ok(_) => {
+                    self.remove_stream(&token);
+                    return Err(TransportError::new("CoAP packet exceeds 4096 bytes"));
+                }
+                Err(error) => {
+                    self.remove_stream(&token);
+                    return Err(error);
+                }
+            };
+            if index != last {
+                if let Err(error) = self
+                    .exchange_packet(id, &token, &bytes, RETRY_INTERVAL)
+                    .await
+                {
+                    self.remove_stream(&token);
+                    return Err(error);
+                }
+                continue;
+            }
+            let mut attempts = 0_u32;
+            loop {
+                let (done_tx, done_rx) = oneshot::channel();
+                {
+                    let mut state = lock(&self.state);
+                    state.pending.insert(
+                        id,
+                        Waiter {
+                            token: token.clone(),
+                            kind: WaitKind::Stream(done_tx),
+                        },
+                    );
+                }
+                if let Err(error) = self.socket.send(&bytes).await {
+                    self.remove_stream(&token);
+                    lock(&self.state).pending.remove(&id);
+                    return Err(failed(error));
+                }
+                match timeout(RETRY_INTERVAL, done_rx).await {
+                    Ok(Ok(Ok(()))) => return Ok(()),
+                    Ok(Ok(Err(error))) => {
+                        self.remove_stream(&token);
+                        return Err(error);
+                    }
+                    Ok(Err(_)) => {
+                        self.remove_stream(&token);
+                        return Err(TransportError::new("CoAP response timed out"));
+                    }
+                    Err(_) => {
+                        let mut state = lock(&self.state);
+                        state.pending.remove(&id);
+                    }
+                }
+                if attempts == EXTRA_ATTEMPTS {
+                    self.remove_stream(&token);
+                    return Err(TransportError::new("CoAP response timed out"));
+                }
+                attempts += 1;
+            }
+        }
+        self.remove_stream(&token);
+        Err(TransportError::new("CoAP response timed out"))
+    }
+
+    fn remove_stream(&self, token: &[u8]) {
+        let mut state = lock(&self.state);
+        state.streams.remove(token);
+        state.gathers.remove(token);
+    }
+
+    async fn deliver(
+        &self,
+        code: u8,
+        payload: &[u8],
+        with_token: bool,
+        options: WireOptions,
+        wait: Duration,
+    ) -> Result<Packet, TransportError> {
+        let message_id = self.alloc_id();
+        let token = if with_token {
+            message_id.to_be_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let pieces = split_body(token.len(), options, payload, code == CODE_POST)?;
+        let last = pieces.len().saturating_sub(1);
+        let mut response = None;
+        for (index, (opts, chunk)) in pieces.iter().enumerate() {
+            let id = if index == 0 {
+                message_id
+            } else {
+                self.alloc_id()
+            };
+            let bytes = encode_with(TYPE_CON, code, id, &token, opts, chunk)?;
+            if bytes.len() > MAX_PACKET {
+                return Err(TransportError::new("CoAP packet exceeds 4096 bytes"));
+            }
+            let piece_wait = if index == last { wait } else { RETRY_INTERVAL };
+            response = Some(self.exchange_packet(id, &token, &bytes, piece_wait).await?);
+        }
+        response.ok_or_else(|| TransportError::new("CoAP response timed out"))
+    }
+
+    async fn exchange_packet(
+        &self,
+        message_id: u16,
+        token: &[u8],
+        bytes: &[u8],
+        wait: Duration,
+    ) -> Result<Packet, TransportError> {
+        let mut attempts = 0_u32;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut state = lock(&self.state);
+                state.pending.insert(
+                    message_id,
+                    Waiter {
+                        token: token.to_vec(),
+                        kind: WaitKind::Packet(tx),
+                    },
+                );
+            }
+            if let Err(error) = self.socket.send(bytes).await {
+                lock(&self.state).pending.remove(&message_id);
+                return Err(failed(error));
+            }
+            match timeout(wait, rx).await {
+                Ok(Ok(response)) => return Ok(response),
+                Ok(Err(_)) => return Err(TransportError::new("CoAP response timed out")),
+                Err(_) => {
+                    let mut state = lock(&self.state);
+                    state.pending.remove(&message_id);
+                }
+            }
+            if attempts == EXTRA_ATTEMPTS {
+                return Err(TransportError::new("CoAP response timed out"));
+            }
+            attempts += 1;
+        }
+    }
+
+    fn prepare(&self, message: &[u8]) -> Result<Vec<u8>, TransportError> {
+        if message.len() > MAX_MESSAGE_BYTES {
+            return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
+        }
+        if self.wsu2 {
+            wsu2::encode_document(message)
+        } else {
+            Ok(message.to_vec())
+        }
+    }
+}
+
+fn spawn_demux(
+    socket: Arc<UdpSocket>,
+    state: Arc<Mutex<DemuxState>>,
+    wsu2: bool,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buffer = vec![0_u8; MAX_PACKET];
+        loop {
+            let size = match socket.recv(&mut buffer).await {
+                Ok(size) => size,
+                Err(_) => break,
+            };
+            if size == 0 || size > MAX_PACKET {
+                continue;
+            }
+            let Ok(packet) = decode(&buffer[..size]) else {
+                continue;
+            };
+            route(&socket, &state, wsu2, packet).await;
+        }
+    })
+}
+
+async fn route(socket: &UdpSocket, state: &Mutex<DemuxState>, wsu2: bool, packet: Packet) {
+    if packet.ty == TYPE_ACK || packet.ty == TYPE_RST {
+        deliver_ack(state, wsu2, packet).await;
+        return;
+    }
+    if packet.ty != TYPE_CON {
+        return;
+    }
+    if packet.block2.is_some() {
+        let message_id = packet.message_id;
+        let token = packet.token.clone();
+        let full = {
+            let mut guard = lock(state);
+            absorb(&mut guard, packet)
+        };
+        if let Ok(ack) = encode(TYPE_ACK, CODE_EMPTY, message_id, &token, b"") {
+            let _ = socket.send(&ack).await;
+        }
+        if let Some(packet) = full {
+            deliver_ack(state, wsu2, packet).await;
+        }
+        return;
+    }
+    let plan = {
+        let mut guard = lock(state);
+        let Some(stream) = guard.streams.get_mut(&packet.token) else {
+            return;
+        };
+        let frames = if packet.code == CODE_CONTENT {
+            stream.accept_con(packet.message_id, packet.end_id, packet.payload.clone())
+        } else {
+            Vec::new()
+        };
+        (packet.message_id, packet.token.clone(), frames)
+    };
+    let (message_id, token, frames) = plan;
+    if let Ok(ack) = encode(TYPE_ACK, CODE_EMPTY, message_id, &token, b"") {
+        let _ = socket.send(&ack).await;
+    }
+    push_frames(state, &token, wsu2, frames).await;
+}
+
+async fn deliver_ack(state: &Mutex<DemuxState>, wsu2: bool, packet: Packet) {
+    let packet = if packet.block2.is_some() {
+        let mut guard = lock(state);
+        match absorb(&mut guard, packet) {
+            Some(full) => full,
+            None => return,
+        }
+    } else {
+        packet
+    };
+    let plan = {
+        let mut guard = lock(state);
+        let waiter = match guard.pending.get(&packet.message_id) {
+            Some(waiter) if waiter.token == packet.token => {
+                guard.pending.remove(&packet.message_id)
+            }
+            _ => None,
+        };
+        match waiter {
+            Some(Waiter {
+                kind: WaitKind::Packet(tx),
+                ..
+            }) => AckPlan::Unary(tx),
+            Some(Waiter {
+                kind: WaitKind::Stream(done),
+                token,
+            }) => stream_ack(&mut guard, token, &packet, Some(done)),
+            None => {
+                let token = packet.token.clone();
+                if guard.streams.contains_key(&token) {
+                    stream_ack(&mut guard, token, &packet, None)
+                } else {
+                    AckPlan::Ignore
+                }
+            }
+        }
+    };
+    match plan {
+        AckPlan::Ignore => {}
+        AckPlan::Unary(tx) => {
+            let _ = tx.send(packet);
+        }
+        AckPlan::Stream { done, frames, fail } => {
+            if let Some(error) = fail {
+                if let Some(done) = done {
+                    let _ = done.send(Err(error));
+                }
+                return;
+            }
+            let token = packet.token.clone();
+            push_frames(state, &token, wsu2, frames).await;
+            if let Some(done) = done {
+                let _ = done.send(Ok(()));
+            }
+        }
+    }
+}
+
+fn stream_ack(
+    guard: &mut DemuxState,
+    token: Vec<u8>,
+    packet: &Packet,
+    done: Option<oneshot::Sender<Result<(), TransportError>>>,
+) -> AckPlan {
+    let Some(stream) = guard.streams.get_mut(&token) else {
+        return AckPlan::Stream {
+            done,
+            frames: Vec::new(),
+            fail: None,
+        };
+    };
+    if packet.message_id < stream.next_id {
+        return AckPlan::Stream {
+            done,
+            frames: Vec::new(),
+            fail: None,
+        };
+    }
+    if packet.code == CODE_EMPTY {
+        return AckPlan::Stream {
+            done,
+            frames: stream.accept_empty(packet.message_id),
+            fail: None,
+        };
+    }
+    if packet.code != CODE_CONTENT {
+        return AckPlan::Stream {
+            done,
+            frames: Vec::new(),
+            fail: Some(TransportError::new(format!(
+                "CoAP response code {}",
+                packet.code
+            ))),
+        };
+    }
+    AckPlan::Stream {
+        done,
+        frames: stream.accept_ack(packet.message_id, packet.end_id, packet.payload.clone()),
+        fail: None,
+    }
+}
+
+async fn push_frames(state: &Mutex<DemuxState>, token: &[u8], wsu2: bool, frames: Vec<Vec<u8>>) {
+    for payload in frames {
+        let tx = {
+            let guard = lock(state);
+            guard.streams.get(token).map(|stream| stream.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        let delivered = match decode_payload(&payload, wsu2) {
+            Ok(bytes) => tx.send(Ok(bytes)).await,
+            Err(error) => tx.send(Err(error)).await,
+        };
+        if delivered.is_err() {
+            lock(state).streams.remove(token);
+            return;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DemuxState {
+    pending: HashMap<u16, Waiter>,
+    streams: HashMap<Vec<u8>, StreamOut>,
+    gathers: HashMap<Vec<u8>, Gather>,
+}
+
+#[derive(Default)]
+struct Gather {
+    body: BlockAssembly,
+    request_id: Option<u16>,
+    first_id: Option<u16>,
+    first_num: Option<u32>,
+    last_id: Option<u16>,
+    last_num: Option<u32>,
+}
+
+fn absorb(guard: &mut DemuxState, packet: Packet) -> Option<Packet> {
+    let Some(block) = packet.block2.clone() else {
+        return Some(packet);
+    };
+    let token = packet.token.clone();
+    let outcome = {
+        let gather = guard.gathers.entry(token.clone()).or_default();
+        if packet.ty == TYPE_ACK {
+            gather.request_id = Some(packet.message_id);
+        }
+        if gather.first_num.is_none_or(|num| block.num < num) {
+            gather.first_num = Some(block.num);
+            gather.first_id = Some(packet.message_id);
+        }
+        if packet.ty == TYPE_CON && gather.last_num.is_none_or(|num| block.num >= num) {
+            gather.last_num = Some(block.num);
+            gather.last_id = Some(packet.message_id);
+        }
+        let payload = gather.body.push(&block, packet.payload);
+        (payload, gather.request_id, gather.first_id, gather.last_id)
+    };
+    let (payload, request_id, first_id, last_id) = outcome;
+    let payload = payload?;
+    guard.gathers.remove(&token);
+    let message_id = request_id.or(first_id).unwrap_or(packet.message_id);
+    let end_id = last_id.unwrap_or(message_id);
+    Some(Packet {
+        ty: TYPE_ACK,
+        code: packet.code,
+        message_id,
+        end_id,
+        token,
+        payload,
+        observe: packet.observe,
+        uri_path: packet.uri_path,
+        content_format: packet.content_format,
+        block1: None,
+        block2: None,
+    })
+}
+
+struct Waiter {
+    token: Vec<u8>,
+    kind: WaitKind,
+}
+
+enum WaitKind {
+    Packet(oneshot::Sender<Packet>),
+    Stream(oneshot::Sender<Result<(), TransportError>>),
+}
+
+enum AckPlan {
+    Ignore,
+    Unary(oneshot::Sender<Packet>),
+    Stream {
+        done: Option<oneshot::Sender<Result<(), TransportError>>>,
+        frames: Vec<Vec<u8>>,
+        fail: Option<TransportError>,
+    },
+}
+
+struct StreamOut {
+    tx: mpsc::Sender<Result<Bytes, TransportError>>,
+    next_id: u16,
+    held: Vec<(u16, u16, Vec<u8>)>,
+}
+
+impl StreamOut {
+    fn accept_ack(&mut self, message_id: u16, end_id: u16, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        self.accept_frame(message_id, end_id, payload)
+    }
+
+    fn accept_empty(&mut self, message_id: u16) -> Vec<Vec<u8>> {
+        if message_id != self.next_id {
+            return Vec::new();
+        }
+        self.next_id = next_message_id(self.next_id);
+        self.drain_ready()
+    }
+
+    fn accept_con(&mut self, message_id: u16, end_id: u16, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        self.accept_frame(message_id, end_id, payload)
+    }
+
+    fn accept_frame(&mut self, message_id: u16, end_id: u16, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        if message_id < self.next_id || self.held.iter().any(|(id, _, _)| *id == message_id) {
+            return Vec::new();
+        }
+        if message_id != self.next_id {
+            self.held.push((message_id, end_id, payload));
+            return Vec::new();
+        }
+        self.next_id = next_message_id(end_id);
+        let mut ready = vec![payload];
+        ready.extend(self.drain_ready());
+        ready
+    }
+
+    fn drain_ready(&mut self) -> Vec<Vec<u8>> {
+        let mut ready = Vec::new();
+        loop {
+            let Some(position) = self.held.iter().position(|(id, _, _)| *id == self.next_id) else {
+                break;
+            };
+            let (_, end_id, payload) = self.held.remove(position);
+            self.next_id = next_message_id(end_id);
+            ready.push(payload);
+        }
+        ready
+    }
+}
+
+fn next_message_id(id: u16) -> u16 {
+    match id.wrapping_add(1) {
+        0 => 1,
+        next => next,
+    }
+}
+
+fn document_options(document: &[u8], observe: Option<u32>) -> WireOptions {
+    WireOptions {
+        observe,
+        uri_path: method_bytes(document),
+        content_format_json: !document.is_empty()
+            && serde_json::from_slice::<serde_json::Value>(document).is_ok(),
+        ..WireOptions::default()
+    }
+}
+
+fn method_bytes(document: &[u8]) -> Option<Vec<u8>> {
+    let value = serde_json::from_slice::<serde_json::Value>(document).ok()?;
+    let method = value.get("method")?.as_str()?;
+    Some(method.as_bytes().to_vec())
+}
+
+fn empty_ping_reply(packet: &Packet) -> bool {
+    (packet.ty == TYPE_ACK || packet.ty == TYPE_RST)
+        && packet.code == CODE_EMPTY
+        && packet.token.is_empty()
+        && packet.payload.is_empty()
+        && packet.observe.is_none()
+        && packet.uri_path.is_none()
+        && packet.content_format.is_none()
+        && packet.block1.is_none()
+        && packet.block2.is_none()
+}
+
+fn request_is_stream(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(stream) = value
+        .get("options")
+        .and_then(|options| options.get("stream"))
+    else {
+        return false;
+    };
+    !matches!(
+        stream,
+        serde_json::Value::Bool(false) | serde_json::Value::Null
+    )
+}
+
+fn decode_payload(payload: &[u8], wsu2: bool) -> Result<Bytes, TransportError> {
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
+    }
+    if !wsu2 {
+        return Ok(Bytes::copy_from_slice(payload));
+    }
+    match wsu2::decode_frame(payload)? {
+        Frame::Document(document) => Ok(Bytes::from(document)),
+        Frame::Close | Frame::Control => Err(TransportError::new("CoAP response code 0")),
+    }
+}
+
+fn lock(mutex: &Mutex<DemuxState>) -> std::sync::MutexGuard<'_, DemuxState> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Accept CoAP until [`RunningCoap::shutdown`].
+///
+/// One peer address is one JSON-RPC session. A unary POST is one Content
+/// acknowledgement. A stream keeps the POST token: the first frame may be
+/// that acknowledgement, and each later frame is a confirmable packet with
+/// a larger message id.
+///
+/// # Errors
+///
+/// Returns the bind error.
+pub async fn serve_coap<P>(
+    address: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    listen(address, protocol, false).await
+}
+
+/// Accept `ws-coap` until [`RunningCoap::shutdown`].
+///
+/// The CoAP payload is one `WSU2` frame. The document inside it is what the
+/// session sees. A stream sends one such frame per confirmable packet.
+///
+/// # Errors
+///
+/// Returns the bind error.
+pub async fn serve_ws_coap<P>(
+    address: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    listen(address, protocol, true).await
+}
+
+async fn listen<P>(
+    address: SocketAddr,
+    protocol: Arc<P>,
+    wsu2: bool,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    let socket = UdpSocket::bind(address).await.map_err(failed)?;
+    let local_addr = socket.local_addr().map_err(failed)?;
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
+    let task = tokio::spawn(async move {
+        run(socket, protocol, task_stop, wsu2).await;
+    });
+    Ok(RunningCoap {
+        local_addr,
+        stop,
+        task: Some(task),
+    })
+}
+
+async fn run<P>(socket: UdpSocket, protocol: Arc<P>, stop: CancellationToken, wsu2: bool)
+where
+    P: JsonRpcProtocol + SessionProtocol,
+{
+    let mut buffer = vec![0_u8; 65_535];
+    let mut cache = Cache::default();
+    let mut inbox: HashMap<Vec<u8>, BlockAssembly> = HashMap::new();
+    let mut peers = PeerGuard {
+        protocol,
+        peers: HashMap::new(),
+    };
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            received = socket.recv_from(&mut buffer) => received,
+        };
+        let Ok((size, peer)) = received else {
+            break;
+        };
+        if size == 0 || size > MAX_PACKET {
+            continue;
+        }
+        let Ok(packet) = decode(&buffer[..size]) else {
+            continue;
+        };
+        if packet.ty != TYPE_CON {
+            continue;
+        }
+        if let Some(saved) = cache.fresh(packet.message_id) {
+            for datagram in saved {
+                let _ = socket.send_to(&datagram, peer).await;
+            }
+            continue;
+        }
+        if packet.code == CODE_EMPTY && packet.payload.is_empty() {
+            if let Ok(reply) = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"") {
+                cache.store(packet.message_id, reply.clone());
+                let _ = socket.send_to(&reply, peer).await;
+            }
+            continue;
+        }
+        if packet.code != CODE_POST {
+            continue;
+        }
+        let document = match take_request(&mut inbox, &packet) {
+            RequestBody::Incomplete => {
+                if let Ok(reply) =
+                    encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"")
+                {
+                    cache.store(packet.message_id, reply.clone());
+                    let _ = socket.send_to(&reply, peer).await;
+                }
+                continue;
+            }
+            RequestBody::Drop => continue,
+            RequestBody::Ready(body) => {
+                let Some(document) = document_of(&body, wsu2) else {
+                    continue;
+                };
+                if document.len() > MAX_MESSAGE_BYTES {
+                    continue;
+                }
+                document
+            }
+        };
+        let context = peers.open(peer, wsu2);
+        if request_is_stream(&document) {
+            drive_stream(
+                &socket,
+                peer,
+                peers.protocol.as_ref(),
+                &context,
+                packet.message_id,
+                packet.token.clone(),
+                document,
+                &mut cache,
+                wsu2,
+                &stop,
+                &mut buffer,
+            )
+            .await;
+            continue;
+        }
+        let Some(replies) =
+            reply_unary(&packet, peers.protocol.as_ref(), &context, wsu2, &document).await
+        else {
+            continue;
+        };
+        cache.store_all(packet.message_id, replies.clone());
+        for datagram in replies {
+            let _ = socket.send_to(&datagram, peer).await;
+        }
+    }
+}
+
+enum RequestBody {
+    Ready(Vec<u8>),
+    Incomplete,
+    Drop,
+}
+
+fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) -> RequestBody {
+    let Some(block) = packet.block1.clone() else {
+        if packet.payload.len() > MAX_MESSAGE_BYTES {
+            return RequestBody::Drop;
+        }
+        return RequestBody::Ready(packet.payload.clone());
+    };
+    if !inbox.contains_key(&packet.token) && inbox.len() >= INBOX_CAP {
+        if let Some(old) = inbox.keys().next().cloned() {
+            inbox.remove(&old);
+        }
+    }
+    let joined = {
+        let assembly = inbox.entry(packet.token.clone()).or_default();
+        assembly.push(&block, packet.payload.clone())
+    };
+    let Some(joined) = joined else {
+        return RequestBody::Incomplete;
+    };
+    inbox.remove(&packet.token);
+    if joined.len() > MAX_MESSAGE_BYTES {
+        return RequestBody::Drop;
+    }
+    RequestBody::Ready(joined)
+}
+
+struct PeerGuard<P: JsonRpcProtocol> {
+    protocol: Arc<P>,
+    peers: HashMap<SocketAddr, TransportContext>,
+}
+
+impl<P: JsonRpcProtocol> PeerGuard<P> {
+    fn open(&mut self, peer: SocketAddr, wsu2: bool) -> TransportContext {
+        if let Some(context) = self.peers.get(&peer) {
+            return context.clone();
+        }
+        let context = TransportContext {
+            transport: if wsu2 { "ws-coap" } else { "coap" }.to_owned(),
+            connection_id: peer.to_string(),
+        };
+        self.protocol.session_opened(&context);
+        self.peers.insert(peer, context.clone());
+        context
+    }
+}
+
+impl<P: JsonRpcProtocol> Drop for PeerGuard<P> {
+    fn drop(&mut self) {
+        for context in self.peers.values() {
+            self.protocol.session_closed(context);
+        }
+    }
+}
+
+async fn drive_stream<P>(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    protocol: &P,
+    context: &TransportContext,
+    request_id: u16,
+    token: Vec<u8>,
+    document: Vec<u8>,
+    cache: &mut Cache,
+    wsu2: bool,
+    stop: &CancellationToken,
+    buffer: &mut [u8],
+) where
+    P: SessionProtocol,
+{
+    let (egress, mut frames) = Egress::channel(STREAM_BUFFER);
+    let handling = protocol.on_message(&document, &egress, context);
+    tokio::pin!(handling);
+    let mut ready: VecDeque<Bytes> = VecDeque::new();
+    let mut handler_done = false;
+    let mut tail: Option<Bytes> = None;
+    let mut pending: Option<PendingPush> = None;
+    let mut last_id = request_id;
+    let mut first = true;
+    let mut sent_any = false;
+    let mut frame_no = 0_u32;
+    loop {
+        if pending.is_none()
+            && let Some(frame) = ready.pop_front()
+        {
+            if !send_frame(
+                socket,
+                peer,
+                cache,
+                wsu2,
+                request_id,
+                &token,
+                &mut last_id,
+                &mut first,
+                &mut pending,
+                &mut sent_any,
+                &mut frame_no,
+                &frame,
+            )
+            .await
+            {
+                egress.cancel();
+                break;
+            }
+            continue;
+        }
+        if handler_done && pending.is_none() && ready.is_empty() {
+            if let Some(document) = tail.take() {
+                if !send_frame(
+                    socket,
+                    peer,
+                    cache,
+                    wsu2,
+                    request_id,
+                    &token,
+                    &mut last_id,
+                    &mut first,
+                    &mut pending,
+                    &mut sent_any,
+                    &mut frame_no,
+                    &document,
+                )
+                .await
+                {
+                    egress.cancel();
+                }
+                continue;
+            }
+            if !sent_any {
+                let _ = send_empty(socket, peer, cache, request_id, &token).await;
+            }
+            break;
+        }
+        let wait = pending
+            .as_ref()
+            .map(|item| item.deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::ZERO);
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                egress.cancel();
+                break;
+            }
+            received = socket.recv_from(buffer) => {
+                let Ok((size, from)) = received else {
+                    egress.cancel();
+                    break;
+                };
+                if from != peer || size == 0 || size > MAX_PACKET {
+                    continue;
+                }
+                let Ok(incoming) = decode(&buffer[..size]) else {
+                    continue;
+                };
+                if incoming.ty == TYPE_ACK
+                    && incoming.token == token
+                    && pending.as_ref().is_some_and(|item| item.id == incoming.message_id)
+                {
+                    pending = None;
+                    continue;
+                }
+                if incoming.ty == TYPE_CON && incoming.message_id == request_id {
+                    if let Some(saved) = cache.fresh(request_id) {
+                        for datagram in saved {
+                            let _ = socket.send_to(&datagram, peer).await;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(wait), if pending.is_some() => {
+                let Some(item) = pending.as_mut() else {
+                    continue;
+                };
+                if item.attempts == EXTRA_ATTEMPTS {
+                    egress.cancel();
+                    break;
+                }
+                item.attempts += 1;
+                item.deadline = Instant::now() + RETRY_INTERVAL;
+                let bytes = item.bytes.clone();
+                if socket.send_to(&bytes, peer).await.is_err() {
+                    egress.cancel();
+                    break;
+                }
+            }
+            frame = frames.recv(), if !handler_done => {
+                if let Some(frame) = frame {
+                    ready.push_back(frame);
+                }
+            }
+            result = &mut handling, if !handler_done => {
+                handler_done = true;
+                while let Ok(frame) = frames.try_recv() {
+                    ready.push_back(frame);
+                }
+                if let Ok(Some(document)) = result {
+                    tail = Some(document);
+                }
+            }
+        }
+    }
+}
+
+struct PendingPush {
+    id: u16,
+    bytes: Vec<u8>,
+    attempts: u32,
+    deadline: Instant,
+}
+
+async fn send_frame(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    cache: &mut Cache,
+    wsu2: bool,
+    request_id: u16,
+    token: &[u8],
+    last_id: &mut u16,
+    first: &mut bool,
+    pending: &mut Option<PendingPush>,
+    sent_any: &mut bool,
+    frame_no: &mut u32,
+    frame: &[u8],
+) -> bool {
+    let Some(payload) = frame_payload(frame, wsu2) else {
+        return false;
+    };
+    let options = document_options(frame, Some(*frame_no));
+    let Ok(pieces) = split_body(token.len(), options, &payload, false) else {
+        return false;
+    };
+    let mut cursor = *last_id;
+    let mut encoded = Vec::with_capacity(pieces.len());
+    for (index, (opts, chunk)) in pieces.iter().enumerate() {
+        let (ty, id) = if index == 0 && *first {
+            (TYPE_ACK, request_id)
+        } else {
+            cursor = next_message_id(cursor);
+            (TYPE_CON, cursor)
+        };
+        let Ok(bytes) = encode_with(ty, CODE_CONTENT, id, token, opts, chunk) else {
+            return false;
+        };
+        if bytes.len() > MAX_PACKET {
+            return false;
+        }
+        encoded.push((ty, id, bytes));
+    }
+    if encoded.is_empty() {
+        return false;
+    }
+    for (_, _, bytes) in &encoded {
+        if socket.send_to(bytes, peer).await.is_err() {
+            return false;
+        }
+    }
+    if *first {
+        let series = encoded
+            .iter()
+            .map(|(_, _, bytes)| bytes.clone())
+            .collect::<Vec<_>>();
+        cache.store_all(request_id, series);
+        *first = false;
+    }
+    *last_id = cursor;
+    *sent_any = true;
+    *frame_no = frame_no.saturating_add(1);
+    if let Some((id, bytes)) = encoded
+        .iter()
+        .rev()
+        .find_map(|(ty, id, bytes)| (*ty == TYPE_CON).then_some((*id, bytes.clone())))
+    {
+        *pending = Some(PendingPush {
+            id,
+            bytes,
+            attempts: 0,
+            deadline: Instant::now() + RETRY_INTERVAL,
+        });
+    }
+    true
+}
+
+async fn send_empty(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    cache: &mut Cache,
+    request_id: u16,
+    token: &[u8],
+) -> bool {
+    let Ok(bytes) = encode(TYPE_ACK, CODE_EMPTY, request_id, token, b"") else {
+        return false;
+    };
+    cache.store(request_id, bytes.clone());
+    socket.send_to(&bytes, peer).await.is_ok()
+}
+
+fn frame_payload(frame: &[u8], wsu2: bool) -> Option<Vec<u8>> {
+    if frame.len() > MAX_MESSAGE_BYTES {
+        return None;
+    }
+    if wsu2 {
+        wsu2::encode_document(frame).ok()
+    } else {
+        Some(frame.to_vec())
+    }
+}
+
+fn document_of(payload: &[u8], wsu2: bool) -> Option<Vec<u8>> {
+    if !wsu2 {
+        return Some(payload.to_vec());
+    }
+    match wsu2::decode_frame(payload).ok()? {
+        Frame::Document(document) => Some(document),
+        Frame::Close | Frame::Control => None,
+    }
+}
+
+async fn reply_unary<P>(
+    packet: &Packet,
+    protocol: &P,
+    context: &TransportContext,
+    wsu2: bool,
+    document: &[u8],
+) -> Option<Vec<Vec<u8>>>
+where
+    P: JsonRpcProtocol,
+{
+    let (payload, options) = match protocol
+        .handle_message_with_context(document, context)
+        .await
+    {
+        Some(body) => {
+            let payload = frame_payload(&body, wsu2)?;
+            (payload, document_options(&body, None))
+        }
+        None => {
+            let bytes = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"").ok()?;
+            return Some(vec![bytes]);
+        }
+    };
+    let pieces = split_body(packet.token.len(), options, &payload, false).ok()?;
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut last_id = packet.message_id;
+    for (index, (opts, chunk)) in pieces.iter().enumerate() {
+        let (ty, id) = if index == 0 {
+            (TYPE_ACK, packet.message_id)
+        } else {
+            last_id = next_message_id(last_id);
+            (TYPE_CON, last_id)
+        };
+        let bytes = encode_with(ty, CODE_CONTENT, id, &packet.token, opts, chunk).ok()?;
+        if bytes.len() > MAX_PACKET {
+            return None;
+        }
+        out.push(bytes);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+struct Slot {
+    expires: Instant,
+    packets: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Cache {
+    slots: HashMap<u16, Slot>,
+    order: VecDeque<u16>,
+}
+
+impl Cache {
+    fn fresh(&mut self, message_id: u16) -> Option<Vec<Vec<u8>>> {
+        let expired = self
+            .slots
+            .get(&message_id)
+            .is_some_and(|slot| slot.expires <= Instant::now());
+        if expired {
+            self.slots.remove(&message_id);
+            self.order.retain(|id| *id != message_id);
+            return None;
+        }
+        self.slots.get(&message_id).map(|slot| slot.packets.clone())
+    }
+
+    fn store(&mut self, message_id: u16, packet: Vec<u8>) {
+        self.store_all(message_id, vec![packet]);
+    }
+
+    fn store_all(&mut self, message_id: u16, packets: Vec<Vec<u8>>) {
+        if let Some(slot) = self.slots.get_mut(&message_id) {
+            slot.expires = Instant::now() + CACHE_TTL;
+            slot.packets = packets;
+            return;
+        }
+        while self.slots.len() >= CACHE_CAP {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.slots.remove(&old);
+        }
+        self.order.push_back(message_id);
+        self.slots.insert(
+            message_id,
+            Slot {
+                expires: Instant::now() + CACHE_TTL,
+                packets,
+            },
+        );
+    }
+}
+
+fn failed(error: impl std::fmt::Display) -> TransportError {
+    TransportError::new(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use bytes::Bytes;
+    use json_rpc_transport::{
+        Egress, JsonRpcProtocol, ProtocolFuture, RpcClientTransport, SessionFuture,
+        SessionProtocol, TransportContext,
+    };
+    use tokio::{net::UdpSocket, time::timeout};
+
+    use super::{CoapClientTransport, WebSocketCoapClientTransport, serve_coap, serve_ws_coap};
+    use crate::coap::{
+        CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON, TYPE_RST,
+        decode, encode,
+    };
+    use crate::wsu2;
+
+    struct Counted {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl JsonRpcProtocol for Counted {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            let echo = input.to_vec();
+            Box::pin(async move { Some(Bytes::from(echo)) })
+        }
+    }
+
+    impl SessionProtocol for Counted {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let echoed = Bytes::from(input.to_vec());
+            Box::pin(async move { Ok(Some(echoed)) })
+        }
+    }
+
+    struct TwoFrames;
+
+    impl JsonRpcProtocol for TwoFrames {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            Box::pin(async move { Some(Bytes::from_static(b"unary")) })
+        }
+    }
+
+    impl SessionProtocol for TwoFrames {
+        fn on_message<'a>(
+            &'a self,
+            _input: &'a [u8],
+            egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            Box::pin(async move {
+                let _ = egress.send(Bytes::from_static(br#"{"n":1}"#)).await;
+                let _ = egress.send(Bytes::from_static(br#"{"n":2}"#)).await;
+                Ok(None)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_message_id_reuses_the_body() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = encode(TYPE_CON, CODE_POST, 7, &[0xaa, 0xbb], b"{}").unwrap();
+        socket.send_to(&packet, server.local_addr()).await.unwrap();
+        let mut buffer = [0_u8; MAX_PACKET];
+        let (first, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let first = buffer[..first].to_vec();
+        socket.send_to(&packet, server.local_addr()).await.unwrap();
+        let (second, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, buffer[..second]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_one_token_and_raises_the_message_id() {
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::new(TwoFrames))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x00, 0x09];
+        let body = br#"{"jsonrpc":"3.0","method":"once","id":1,"options":{"stream":true}}"#;
+        let packet = encode(TYPE_CON, CODE_POST, 9, &token, body).unwrap();
+        socket.send_to(&packet, server.local_addr()).await.unwrap();
+        let first = recv_packet(&socket).await;
+        assert_eq!(first.ty, TYPE_ACK);
+        assert_eq!(first.code, CODE_CONTENT);
+        assert_eq!(first.message_id, 9);
+        assert_eq!(first.token, token);
+        assert_eq!(first.payload, br#"{"n":1}"#);
+        assert_eq!(first.observe, Some(0));
+        assert_eq!(first.content_format, Some(50));
+        assert!(first.uri_path.is_none());
+        assert!(first.block2.is_none());
+        let second = recv_packet(&socket).await;
+        assert_eq!(second.ty, TYPE_CON);
+        assert_eq!(second.code, CODE_CONTENT);
+        assert_eq!(second.token, token);
+        assert!(second.message_id > first.message_id);
+        assert_eq!(second.payload, br#"{"n":2}"#);
+        assert_eq!(second.observe, Some(1));
+        assert_eq!(second.content_format, Some(50));
+        assert!(second.uri_path.is_none());
+        assert!(second.block2.is_none());
+        let ack = encode(TYPE_ACK, CODE_EMPTY, second.message_id, &token, b"").unwrap();
+        socket.send_to(&ack, server.local_addr()).await.unwrap();
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn critical_option_does_not_call_the_dispatcher() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let critical = [0x42, 0x02, 0x00, 0x07, 0xaa, 0xbb, 0x10];
+        socket
+            .send_to(&critical, server.local_addr())
+            .await
+            .unwrap();
+        let packet = encode(TYPE_CON, CODE_POST, 8, &[0xaa, 0xbb], b"{}").unwrap();
+        socket.send_to(&packet, server.local_addr()).await.unwrap();
+        let _ = recv_packet(&socket).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ping_accepts_an_empty_reset() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = CoapClientTransport::connect(peer.local_addr().unwrap())
+            .await
+            .unwrap();
+        let pending = tokio::spawn(async move { client.ping().await });
+        let mut buffer = [0_u8; MAX_PACKET];
+        let (size, from) = timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let request = decode(&buffer[..size]).unwrap();
+        assert_eq!(request.ty, TYPE_CON);
+        assert_eq!(request.code, CODE_EMPTY);
+        assert!(request.token.is_empty());
+        let reset = encode(TYPE_RST, CODE_EMPTY, request.message_id, &[], b"").unwrap();
+        assert_eq!(reset[0], 0x70);
+        assert_eq!(reset[1], 0x00);
+        assert_eq!(&reset[2..4], &request.message_id.to_be_bytes());
+        peer.send_to(&reset, from).await.unwrap();
+        pending.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn blockwise_echo_is_one_dispatcher_call() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let client = CoapClientTransport::connect(server.local_addr())
+            .await
+            .unwrap();
+        let body = vec![b'a'; 5000];
+        let response = timeout(
+            Duration::from_secs(10),
+            client.send(Bytes::from(body.clone())),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.as_ref(), body.as_slice());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_post_keeps_a_slash_inside_one_uri_path() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = CoapClientTransport::connect(peer.local_addr().unwrap())
+            .await
+            .unwrap();
+        let body = Bytes::from_static(br#"{"method":"a/b"}"#);
+        let pending = tokio::spawn(async move { client.send(body).await });
+        let mut buffer = [0_u8; MAX_PACKET];
+        let (size, from) = timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let request = decode(&buffer[..size]).unwrap();
+        assert_eq!(request.uri_path.as_deref(), Some(b"a/b".as_slice()));
+        assert_eq!(request.content_format, Some(50));
+        assert!(request.observe.is_none());
+        assert!(request.block1.is_none());
+        assert_eq!(request.payload, br#"{"method":"a/b"}"#);
+        let reply = encode(
+            TYPE_ACK,
+            CODE_CONTENT,
+            request.message_id,
+            &request.token,
+            br#"{"ok":true}"#,
+        )
+        .unwrap();
+        peer.send_to(&reply, from).await.unwrap();
+        let response = pending.await.unwrap().unwrap().unwrap();
+        assert_eq!(response.as_ref(), br#"{"ok":true}"#);
+    }
+
+    #[tokio::test]
+    async fn ws_coap_keeps_options_on_the_header() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_ws_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let document = b"{}";
+        let payload = wsu2::encode_document(document).unwrap();
+        let packet = encode(TYPE_CON, CODE_POST, 4, &[0x01, 0x02], &payload).unwrap();
+        socket.send_to(&packet, server.local_addr()).await.unwrap();
+        let reply = recv_packet(&socket).await;
+        assert_eq!(reply.ty, TYPE_ACK);
+        assert_eq!(reply.code, CODE_CONTENT);
+        assert_eq!(reply.content_format, Some(50));
+        assert!(reply.uri_path.is_none());
+        assert!(reply.observe.is_none());
+        assert!(reply.block2.is_none());
+        assert!(reply.payload.starts_with(b"WSU2"));
+        match wsu2::decode_frame(&reply.payload).unwrap() {
+            wsu2::Frame::Document(body) => assert_eq!(body, document),
+            wsu2::Frame::Close | wsu2::Frame::Control => {
+                panic!("ws-coap payload is not a document")
+            }
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = WebSocketCoapClientTransport::connect(peer.local_addr().unwrap())
+            .await
+            .unwrap();
+        let outbound = Bytes::from_static(br#"{"method":"rpc"}"#);
+        let pending = tokio::spawn(async move { client.send(outbound).await });
+        let mut buffer = [0_u8; MAX_PACKET];
+        let (size, from) = timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let request = decode(&buffer[..size]).unwrap();
+        assert_eq!(request.uri_path.as_deref(), Some(b"rpc".as_slice()));
+        assert_eq!(request.content_format, Some(50));
+        assert!(request.payload.starts_with(b"WSU2"));
+        let echo = encode(
+            TYPE_ACK,
+            CODE_CONTENT,
+            request.message_id,
+            &request.token,
+            &request.payload,
+        )
+        .unwrap();
+        peer.send_to(&echo, from).await.unwrap();
+        let response = pending.await.unwrap().unwrap().unwrap();
+        assert_eq!(response.as_ref(), br#"{"method":"rpc"}"#);
+        server.shutdown().await;
+    }
+
+    async fn recv_packet(socket: &UdpSocket) -> Packet {
+        let mut buffer = [0_u8; MAX_PACKET];
+        let (size, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        decode(&buffer[..size]).unwrap()
+    }
+}

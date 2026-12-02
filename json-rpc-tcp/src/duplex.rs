@@ -1,0 +1,959 @@
+//! Shared reader and writer for one ordered connection.
+//!
+//! `send` waits for the single document with the same id. `open_exchange`
+//! returns the frame receiver before that document is read. Cancelling a call
+//! stops delivery of that id and leaves the connection open.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use bytes::Bytes;
+use json_rpc_core::{MAX_MESSAGE_BYTES, RpcId};
+use json_rpc_transport::{
+    CancellationToken, ClientTransportFuture, ControlFuture, Egress, ExchangeFuture, FrameBoundary,
+    JsonRpcProtocol, LineFraming, MessageFlow, RpcClientTransport, STREAM_BUFFER, SessionProtocol,
+    StreamFraming, TransportContext, TransportError,
+};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+};
+
+use crate::profile::{TcpProfile, TcpSocketEnd, apply_tcp_profile};
+
+const CONTROL_PING: &[u8] = b"#json-rpc-control-ping";
+const CONTROL_PONG: &[u8] = b"#json-rpc-control-pong";
+
+/// One decoded frame from a connection buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decode {
+    /// More bytes are required.
+    Need,
+    /// One JSON document, without its transport delimiter.
+    Document(Vec<u8>),
+    /// Transport ping. The payload is not a JSON-RPC document.
+    Ping(Vec<u8>),
+    /// Transport pong.
+    Pong(Vec<u8>),
+    /// The peer closed the framed session.
+    Close,
+}
+
+/// Turns JSON documents into connection bytes and back.
+pub trait ConnectionFraming: Clone + Send + Sync + 'static {
+    /// # Errors
+    ///
+    /// Returns an error when `document` cannot be carried on this connection.
+    fn encode_document(&self, document: &[u8]) -> Result<Vec<u8>, TransportError>;
+
+    /// # Errors
+    ///
+    /// Returns an error when the ping frame cannot be encoded.
+    fn encode_ping(&self) -> Result<Vec<u8>, TransportError>;
+
+    /// # Errors
+    ///
+    /// Returns an error when `payload` is not a legal pong for this framing.
+    fn encode_pong(&self, payload: &[u8]) -> Result<Vec<u8>, TransportError>;
+
+    /// Bytes written when the writer finishes. An empty vector writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the close frame cannot be encoded.
+    fn encode_close(&self) -> Result<Vec<u8>, TransportError>;
+
+    /// Pulls one frame out of `buffer`, leaving any leftover bytes in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the prefix cannot be a frame, or when it exceeds
+    /// [`MAX_MESSAGE_BYTES`].
+    fn decode(&self, buffer: &mut Vec<u8>) -> Result<Decode, TransportError>;
+}
+
+/// Newline documents. The newline is the delimiter from [`LineFraming`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LineCodec;
+
+impl ConnectionFraming for LineCodec {
+    fn encode_document(&self, document: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let extra = usize::from(!document.ends_with(b"\n"));
+        if document.len().saturating_add(extra) > MAX_MESSAGE_BYTES {
+            return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
+        }
+        let mut encoded = document.to_vec();
+        if extra == 1 {
+            encoded.push(b'\n');
+        }
+        Ok(encoded)
+    }
+
+    fn encode_ping(&self) -> Result<Vec<u8>, TransportError> {
+        let mut encoded = CONTROL_PING.to_vec();
+        encoded.push(b'\n');
+        Ok(encoded)
+    }
+
+    fn encode_pong(&self, _payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let mut encoded = CONTROL_PONG.to_vec();
+        encoded.push(b'\n');
+        Ok(encoded)
+    }
+
+    fn encode_close(&self) -> Result<Vec<u8>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    fn decode(&self, buffer: &mut Vec<u8>) -> Result<Decode, TransportError> {
+        loop {
+            match LineFraming.boundary(buffer).map_err(failed)? {
+                FrameBoundary::Frame(size) => {
+                    if size > MAX_MESSAGE_BYTES {
+                        return Err(TransportError::new("frame exceeds MAX_MESSAGE_BYTES"));
+                    }
+                    let payload = take_frame(buffer, size);
+                    let payload = trim_delimiter(&payload);
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if payload == CONTROL_PING {
+                        return Ok(Decode::Ping(payload.to_vec()));
+                    }
+                    if payload == CONTROL_PONG {
+                        return Ok(Decode::Pong(payload.to_vec()));
+                    }
+                    return Ok(Decode::Document(payload.to_vec()));
+                }
+                FrameBoundary::Line | FrameBoundary::Need(_) => {
+                    if buffer.len() >= MAX_MESSAGE_BYTES {
+                        return Err(TransportError::new("frame exceeds MAX_MESSAGE_BYTES"));
+                    }
+                    return Ok(Decode::Need);
+                }
+            }
+        }
+    }
+}
+
+/// Accepts a TCP socket and returns the byte stream the pump reads.
+pub trait Handshake: Clone + Send + Sync + 'static {
+    /// Stream after the handshake. Plain TCP returns the socket itself.
+    type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// Prepare `stream` for the framed pump.
+    fn handshake(
+        &self,
+        stream: TcpStream,
+    ) -> impl Future<Output = std::io::Result<Self::Io>> + Send;
+}
+
+/// TCP after [`apply_tcp_profile`]. No extra handshake.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlainTcp;
+
+impl Handshake for PlainTcp {
+    type Io = TcpStream;
+
+    async fn handshake(&self, stream: TcpStream) -> std::io::Result<TcpStream> {
+        apply_tcp_profile(
+            &socket2::SockRef::from(&stream),
+            &TcpProfile::default(),
+            TcpSocketEnd::Established,
+        )?;
+        Ok(stream)
+    }
+}
+
+/// A listener whose connections use `F`.
+pub struct RunningTcp {
+    local_addr: SocketAddr,
+    stop: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl RunningTcp {
+    /// Address the listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Stop accepting and wait until open connections finish their close.
+    pub async fn shutdown(mut self) {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RunningTcp {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Accept connections until [`RunningTcp::shutdown`].
+///
+/// `transport` is the name stored on [`TransportContext`], for example `"tcp"`.
+/// [`JsonRpcProtocol::session_opened`] runs before the first frame.
+///
+/// # Errors
+///
+/// Returns the socket error when the listener has no local address.
+pub fn serve_framed<P, F, H>(
+    listener: TcpListener,
+    protocol: Arc<P>,
+    framing: F,
+    handshake: H,
+    transport: &'static str,
+) -> std::io::Result<RunningTcp>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+    F: ConnectionFraming,
+    H: Handshake,
+{
+    let local_addr = listener.local_addr()?;
+    apply_tcp_profile(
+        &socket2::SockRef::from(&listener),
+        &TcpProfile::default(),
+        TcpSocketEnd::Listener,
+    )?;
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
+    let task = tokio::spawn(async move {
+        accept_loop(listener, protocol, framing, handshake, transport, task_stop).await;
+    });
+    Ok(RunningTcp {
+        local_addr,
+        stop,
+        task: Some(task),
+    })
+}
+
+/// One framed connection. The reader and the writer are separate tasks.
+pub struct FramedClient<F> {
+    framing: F,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    pending: Arc<Mutex<HashMap<RpcId, Slot>>>,
+    pong: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+    stop: CancellationToken,
+}
+
+impl<F> Drop for FramedClient<F> {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl<F> FramedClient<F>
+where
+    F: ConnectionFraming,
+{
+    /// Start the reader and the writer on an already connected stream.
+    pub fn spawn<R, W>(read: R, write: W, framing: F) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let stop = CancellationToken::new();
+        let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pong = Arc::new(std::sync::Mutex::new(None));
+        let reader_stop = stop.clone();
+        let reader_pending = Arc::clone(&pending);
+        let reader_pong = Arc::clone(&pong);
+        let reader_outgoing = outgoing.clone();
+        let reader_framing = framing.clone();
+        tokio::spawn(async move {
+            client_read_loop(
+                read,
+                reader_framing,
+                reader_pending,
+                reader_pong,
+                reader_outgoing,
+                reader_stop,
+            )
+            .await;
+        });
+        let writer_stop = stop.clone();
+        let writer_framing = framing.clone();
+        tokio::spawn(async move {
+            write_loop(write, incoming, writer_framing, writer_stop).await;
+        });
+        Self {
+            framing,
+            outgoing,
+            pending,
+            pong,
+            stop,
+        }
+    }
+}
+
+impl<F> RpcClientTransport for FramedClient<F>
+where
+    F: ConnectionFraming,
+{
+    fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
+        let framing = self.framing.clone();
+        let outgoing = self.outgoing.clone();
+        let pending = Arc::clone(&self.pending);
+        Box::pin(async move {
+            let Some(id) = document_id(&message) else {
+                enqueue(&framing, &outgoing, &message).await?;
+                return Ok(None);
+            };
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut slots = pending.lock().await;
+                if slots.contains_key(&id) {
+                    return Err(TransportError::new("duplicate id"));
+                }
+                slots.insert(id.clone(), Slot::Unary(Some(tx)));
+            }
+            if let Err(error) = enqueue(&framing, &outgoing, &message).await {
+                pending.lock().await.remove(&id);
+                return Err(error);
+            }
+            match rx.await {
+                Ok(result) => result,
+                Err(_) => Err(TransportError::new("connection closed")),
+            }
+        })
+    }
+
+    fn message_flow(&self) -> MessageFlow {
+        MessageFlow::OrderedDuplex
+    }
+
+    fn supports_transport_ping(&self) -> bool {
+        true
+    }
+
+    fn transport_ping<'a>(&'a self) -> ControlFuture<'a> {
+        let framing = self.framing.clone();
+        let outgoing = self.outgoing.clone();
+        let pong = Arc::clone(&self.pong);
+        Box::pin(async move {
+            let frame = framing.encode_ping()?;
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut guard = match pong.lock() {
+                    Ok(guard) => guard,
+                    Err(poison) => poison.into_inner(),
+                };
+                if guard.is_some() {
+                    return Err(TransportError::new("transport ping is already waiting"));
+                }
+                *guard = Some(tx);
+            }
+            let _installed = PongGuard::arm(Arc::clone(&pong));
+            if outgoing.send(frame).await.is_err() {
+                return Err(TransportError::new("connection closed"));
+            }
+            match rx.await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(TransportError::new("connection closed")),
+            }
+        })
+    }
+
+    fn open_exchange<'a>(
+        &'a self,
+        message: Bytes,
+        cancel: CancellationToken,
+        buffer: usize,
+    ) -> ExchangeFuture<'a> {
+        let framing = self.framing.clone();
+        let outgoing = self.outgoing.clone();
+        let pending = Arc::clone(&self.pending);
+        Box::pin(async move {
+            let Some(id) = document_id(&message) else {
+                return Err(TransportError::new("exchange has no id"));
+            };
+            let (tx, rx) = mpsc::channel(buffer.max(1));
+            let watch_stop = CancellationToken::new();
+            {
+                let mut slots = pending.lock().await;
+                if slots.contains_key(&id) {
+                    return Err(TransportError::new("duplicate id"));
+                }
+                slots.insert(
+                    id.clone(),
+                    Slot::Frames {
+                        tx,
+                        cancel: cancel.clone(),
+                        _watch: Watch {
+                            token: watch_stop.clone(),
+                        },
+                    },
+                );
+            }
+            let watch_pending = Arc::clone(&pending);
+            let watch_id = id.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = watch_stop.cancelled() => {}
+                    _ = cancel.cancelled() => {
+                        watch_pending.lock().await.remove(&watch_id);
+                    }
+                }
+            });
+            if let Err(error) = enqueue(&framing, &outgoing, &message).await {
+                pending.lock().await.remove(&id);
+                return Err(error);
+            }
+            Ok(rx)
+        })
+    }
+}
+
+enum Slot {
+    Unary(Option<oneshot::Sender<Result<Option<Bytes>, TransportError>>>),
+    Frames {
+        tx: mpsc::Sender<Result<Bytes, TransportError>>,
+        cancel: CancellationToken,
+        /// Dropping the slot cancels the task that waits on the call token.
+        _watch: Watch,
+    },
+}
+
+struct Watch {
+    token: CancellationToken,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
+enum Taken {
+    Missing,
+    Drop,
+    Unary(Option<oneshot::Sender<Result<Option<Bytes>, TransportError>>>),
+    Frames(mpsc::Sender<Result<Bytes, TransportError>>),
+}
+
+async fn accept_loop<P, F, H>(
+    listener: TcpListener,
+    protocol: Arc<P>,
+    framing: F,
+    handshake: H,
+    transport: &'static str,
+    stop: CancellationToken,
+) where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+    F: ConnectionFraming,
+    H: Handshake,
+{
+    let connections = AtomicU64::new(1);
+    let mut tasks = Vec::new();
+    loop {
+        tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
+        let accepted = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((stream, _)) = accepted else {
+            break;
+        };
+        let protocol = Arc::clone(&protocol);
+        let framing = framing.clone();
+        let handshake = handshake.clone();
+        let stop = stop.clone();
+        let id = connections.fetch_add(1, Ordering::Relaxed);
+        tasks.push(tokio::spawn(async move {
+            let Ok(io) = handshake.handshake(stream).await else {
+                return;
+            };
+            let (read, write) = tokio::io::split(io);
+            let context = TransportContext {
+                transport: transport.to_owned(),
+                connection_id: format!("{transport}-{id}"),
+            };
+            drive_connection(read, write, framing, protocol, context, stop).await;
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+/// Run the framed pump on a stream that is already open.
+///
+/// [`serve_framed`] accepts the TCP socket itself. An RFC 6455 carrier calls
+/// this after `axum` or `tokio-tungstenite` has finished the handshake, so
+/// the same reader and writer demux the JSON documents.
+pub async fn drive_framed<R, W, F, P>(
+    read: R,
+    write: W,
+    framing: F,
+    protocol: Arc<P>,
+    context: TransportContext,
+    parent: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: ConnectionFraming,
+    P: SessionProtocol + JsonRpcProtocol,
+{
+    drive_connection(read, write, framing, protocol, context, parent).await;
+}
+
+async fn drive_connection<R, W, F, P>(
+    read: R,
+    write: W,
+    framing: F,
+    protocol: Arc<P>,
+    context: TransportContext,
+    parent: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: ConnectionFraming,
+    P: SessionProtocol + JsonRpcProtocol,
+{
+    protocol.session_opened(&context);
+    let local = CancellationToken::new();
+    let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
+    let writer_framing = framing.clone();
+    let writer_stop = local.clone();
+    let writer = tokio::spawn(async move {
+        write_loop(write, incoming, writer_framing, writer_stop).await;
+    });
+    server_read_loop(
+        read,
+        framing,
+        Arc::clone(&protocol),
+        context.clone(),
+        outgoing,
+        local.clone(),
+        parent,
+    )
+    .await;
+    local.cancel();
+    let _ = writer.await;
+    protocol.session_closed(&context);
+}
+
+async fn server_read_loop<R, F, P>(
+    mut read: R,
+    framing: F,
+    protocol: Arc<P>,
+    context: TransportContext,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    local: CancellationToken,
+    parent: CancellationToken,
+) where
+    R: AsyncRead + Unpin,
+    F: ConnectionFraming,
+    P: SessionProtocol + 'static,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let proceed = async {
+            loop {
+                match framing.decode(&mut buffer) {
+                    Ok(Decode::Need) => return true,
+                    Ok(decoded) => {
+                        if !dispatch_server(decoded, &framing, &protocol, &context, &outgoing).await
+                        {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        };
+        if !proceed.await {
+            break;
+        }
+        let read = tokio::select! {
+            biased;
+            _ = parent.cancelled() => None,
+            _ = local.cancelled() => None,
+            n = read.read(&mut chunk) => n.ok(),
+        };
+        match read {
+            Some(0) | None => break,
+            Some(n) => buffer.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+async fn dispatch_server<F, P>(
+    decoded: Decode,
+    framing: &F,
+    protocol: &Arc<P>,
+    context: &TransportContext,
+    outgoing: &mpsc::Sender<Vec<u8>>,
+) -> bool
+where
+    F: ConnectionFraming,
+    P: SessionProtocol + 'static,
+{
+    match decoded {
+        Decode::Need | Decode::Pong(_) => true,
+        Decode::Close => false,
+        Decode::Ping(payload) => match framing.encode_pong(&payload) {
+            Ok(frame) => outgoing.send(frame).await.is_ok(),
+            Err(_) => false,
+        },
+        Decode::Document(document) => {
+            let protocol = Arc::clone(protocol);
+            let context = context.clone();
+            let outgoing = outgoing.clone();
+            let framing = framing.clone();
+            tokio::spawn(async move {
+                drive_request(protocol, document, context, outgoing, framing).await;
+            });
+            true
+        }
+    }
+}
+
+async fn drive_request<P, F>(
+    protocol: Arc<P>,
+    request: Vec<u8>,
+    context: TransportContext,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    framing: F,
+) where
+    P: SessionProtocol,
+    F: ConnectionFraming,
+{
+    let (egress, mut frames) = Egress::channel(STREAM_BUFFER);
+    let handling = protocol.on_message(&request, &egress, &context);
+    tokio::pin!(handling);
+    // `handling` borrows `egress`. A failed write cancels that token and still
+    // drains frames until `on_message` returns, so the stream permit drops.
+    let mut frames_open = true;
+    let mut peer_gone = false;
+    loop {
+        tokio::select! {
+            biased;
+            frame = frames.recv(), if frames_open => {
+                match frame {
+                    Some(frame) => {
+                        if !peer_gone && !forward_frame(&framing, &outgoing, &frame).await {
+                            peer_gone = true;
+                            egress.cancel();
+                        }
+                    }
+                    None => frames_open = false,
+                }
+            }
+            result = &mut handling => {
+                while let Ok(frame) = frames.try_recv() {
+                    if peer_gone {
+                        continue;
+                    }
+                    if !forward_frame(&framing, &outgoing, &frame).await {
+                        peer_gone = true;
+                        egress.cancel();
+                    }
+                }
+                if !peer_gone && let Ok(Some(body)) = result
+                    && !forward_frame(&framing, &outgoing, &body).await
+                {
+                    egress.cancel();
+                }
+                break;
+            }
+        }
+    }
+}
+
+async fn forward_frame<F>(framing: &F, outgoing: &mpsc::Sender<Vec<u8>>, frame: &[u8]) -> bool
+where
+    F: ConnectionFraming,
+{
+    match framing.encode_document(frame) {
+        Ok(encoded) => outgoing.send(encoded).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+async fn client_read_loop<R, F>(
+    mut read: R,
+    framing: F,
+    pending: Arc<Mutex<HashMap<RpcId, Slot>>>,
+    pong: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    stop: CancellationToken,
+) where
+    R: AsyncRead + Unpin,
+    F: ConnectionFraming,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let proceed = async {
+            loop {
+                match framing.decode(&mut buffer) {
+                    Ok(Decode::Need) => return true,
+                    Ok(decoded) => {
+                        if !dispatch_client(decoded, &framing, &pending, &pong, &outgoing).await {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        };
+        if !proceed.await {
+            break;
+        }
+        let read = tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            n = read.read(&mut chunk) => n.ok(),
+        };
+        match read {
+            Some(0) | None => break,
+            Some(n) => buffer.extend_from_slice(&chunk[..n]),
+        }
+    }
+    fail_all(&pending).await;
+    clear_pong(&pong);
+    stop.cancel();
+}
+
+async fn dispatch_client<F>(
+    decoded: Decode,
+    framing: &F,
+    pending: &Mutex<HashMap<RpcId, Slot>>,
+    pong: &std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    outgoing: &mpsc::Sender<Vec<u8>>,
+) -> bool
+where
+    F: ConnectionFraming,
+{
+    match decoded {
+        Decode::Need => true,
+        Decode::Pong(_) => {
+            if let Some(sender) = clear_pong(pong) {
+                let _ = sender.send(());
+            }
+            true
+        }
+        Decode::Close => false,
+        Decode::Ping(payload) => match framing.encode_pong(&payload) {
+            Ok(frame) => outgoing.send(frame).await.is_ok(),
+            Err(_) => false,
+        },
+        Decode::Document(document) => {
+            route_document(document, pending).await;
+            true
+        }
+    }
+}
+
+async fn route_document(document: Vec<u8>, pending: &Mutex<HashMap<RpcId, Slot>>) {
+    let Some(id) = document_id(&document) else {
+        return;
+    };
+    let terminal = is_terminal(&document);
+    let mut slots = pending.lock().await;
+    let taken = match slots.get_mut(&id) {
+        None => Taken::Missing,
+        Some(Slot::Unary(tx)) => Taken::Unary(tx.take()),
+        Some(Slot::Frames { cancel, .. }) if cancel.is_cancelled() => Taken::Drop,
+        Some(Slot::Frames { tx, .. }) => Taken::Frames(tx.clone()),
+    };
+    if matches!(taken, Taken::Drop | Taken::Unary(_)) {
+        slots.remove(&id);
+    }
+    drop(slots);
+    match taken {
+        Taken::Unary(Some(tx)) => {
+            let _ = tx.send(Ok(Some(Bytes::from(document))));
+        }
+        Taken::Frames(tx) => {
+            let failed = tx.send(Ok(Bytes::from(document))).await.is_err();
+            if failed || terminal {
+                pending.lock().await.remove(&id);
+            }
+        }
+        Taken::Missing | Taken::Drop | Taken::Unary(None) => {}
+    }
+}
+
+async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
+    let mut slots = pending.lock().await;
+    let error = TransportError::new("connection closed");
+    for (_, slot) in slots.drain() {
+        match slot {
+            Slot::Unary(Some(tx)) => {
+                let _ = tx.send(Err(error.clone()));
+            }
+            Slot::Frames { tx, .. } => {
+                let _ = tx.try_send(Err(error.clone()));
+            }
+            Slot::Unary(None) => {}
+        }
+    }
+}
+
+async fn write_loop<W, F>(
+    mut write: W,
+    mut incoming: mpsc::Receiver<Vec<u8>>,
+    framing: F,
+    stop: CancellationToken,
+) where
+    W: AsyncWrite + Unpin,
+    F: ConnectionFraming,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            frame = incoming.recv() => {
+                let Some(frame) = frame else {
+                    break;
+                };
+                if write.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    stop.cancel();
+    if let Ok(frame) = framing.encode_close()
+        && !frame.is_empty()
+    {
+        let _ = write.write_all(&frame).await;
+    }
+    let _ = write.shutdown().await;
+}
+
+async fn enqueue<F>(
+    framing: &F,
+    outgoing: &mpsc::Sender<Vec<u8>>,
+    document: &[u8],
+) -> Result<(), TransportError>
+where
+    F: ConnectionFraming,
+{
+    let encoded = framing.encode_document(document)?;
+    outgoing
+        .send(encoded)
+        .await
+        .map_err(|_| TransportError::new("connection closed"))
+}
+
+fn document_id(bytes: &[u8]) -> Option<RpcId> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let id = value.get("id").or_else(|| value.get("stream")?.get("id"))?;
+    serde_json::from_value(id.clone()).ok()
+}
+
+fn is_terminal(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    value.get("result").is_some() || value.get("error").is_some()
+}
+
+fn take_frame(buffer: &mut Vec<u8>, size: usize) -> Vec<u8> {
+    let rest = buffer.split_off(size);
+    std::mem::replace(buffer, rest)
+}
+
+fn trim_delimiter(frame: &[u8]) -> &[u8] {
+    let mut end = frame.len();
+    if frame.last() == Some(&b'\n') {
+        end -= 1;
+    }
+    if end > 0 && frame[end - 1] == b'\r' {
+        end -= 1;
+    }
+    &frame[..end]
+}
+
+fn clear_pong(pong: &std::sync::Mutex<Option<oneshot::Sender<()>>>) -> Option<oneshot::Sender<()>> {
+    match pong.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poison) => poison.into_inner().take(),
+    }
+}
+
+/// Drops a ping waiter when `transport_ping` ends before a pong arrives.
+struct PongGuard {
+    slot: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+impl PongGuard {
+    fn arm(slot: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>) -> Self {
+        Self { slot }
+    }
+}
+
+impl Drop for PongGuard {
+    fn drop(&mut self) {
+        clear_pong(&self.slot);
+    }
+}
+
+fn failed(error: impl std::fmt::Display) -> TransportError {
+    TransportError::new(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_codec_splits_documents_and_skips_empty_lines() {
+        let codec = LineCodec;
+        let mut buffer = b"\n{\"a\":1}\r\n#json-rpc-control-ping\n".to_vec();
+        assert_eq!(
+            codec.decode(&mut buffer).unwrap(),
+            Decode::Document(br#"{"a":1}"#.to_vec())
+        );
+        assert_eq!(
+            codec.decode(&mut buffer).unwrap(),
+            Decode::Ping(b"#json-rpc-control-ping".to_vec())
+        );
+        assert_eq!(codec.decode(&mut buffer).unwrap(), Decode::Need);
+        assert_eq!(
+            codec.encode_document(br#"{"a":1}"#).unwrap(),
+            b"{\"a\":1}\n"
+        );
+        assert_eq!(
+            codec.encode_document(b"{\"a\":1}\n").unwrap(),
+            b"{\"a\":1}\n"
+        );
+        assert_eq!(codec.encode_pong(b"").unwrap(), b"#json-rpc-control-pong\n");
+        assert_eq!(codec.encode_ping().unwrap(), b"#json-rpc-control-ping\n");
+        assert!(codec.encode_close().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ids_follow_the_top_level_or_the_stream_object() {
+        let chunk = br#"{"jsonrpc":"4.0","stream":{"id":1,"seq":0,"data":"a"}}"#;
+        assert_eq!(document_id(chunk), Some(RpcId::number(1)));
+        assert!(!is_terminal(chunk));
+        let end = br#"{"jsonrpc":"4.0","stream":{"id":1,"seq":1},"result":"z"}"#;
+        assert_eq!(document_id(end), Some(RpcId::number(1)));
+        assert!(is_terminal(end));
+        let success = br#"{"jsonrpc":"2.0","result":1,"id":7}"#;
+        assert_eq!(document_id(success), Some(RpcId::number(7)));
+        assert!(is_terminal(success));
+    }
+}

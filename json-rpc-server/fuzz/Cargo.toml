@@ -1,0 +1,63 @@
+[package]
+name = "json-rpc-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+json-rpc-core = { path = "../../json-rpc-core" }
+json-rpc-quic = { path = "../../json-rpc-quic" }
+json-rpc-tcp = { path = "../../json-rpc-tcp" }
+json-rpc-websockets = { path = "../../json-rpc-websockets" }
+
+[[bin]]
+name = "decode_message"
+path = "fuzz_targets/decode_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "structured_batch"
+path = "fuzz_targets/structured_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_framing"
+path = "fuzz_targets/tcp_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1_framing"
+path = "fuzz_targets/http1_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket_messages"
+path = "fuzz_targets/websocket_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_control"
+path = "fuzz_targets/quic_control.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+
+[patch.crates-io]
+quinn-proto = { path = "../../vendor/quinn-proto" }

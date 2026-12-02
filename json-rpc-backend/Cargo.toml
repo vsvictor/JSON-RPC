@@ -1,0 +1,21 @@
+[package]
+name = "json-rpc-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Backend assembly."
+
+[dependencies]
+json-rpc-core = { path = "../json-rpc-core" }
+json-rpc-gateway = { path = "../json-rpc-gateway" }
+json-rpc-runtime = { path = "../json-rpc-runtime" }
+json-rpc-server = { path = "../json-rpc-server" }
+json-rpc-transport = { path = "../json-rpc-transport" }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+json-rpc-client = { path = "../json-rpc-client" }
+json-rpc-tcp = { path = "../json-rpc-tcp" }
+rcgen = "0.13"
+serde_json = "1"

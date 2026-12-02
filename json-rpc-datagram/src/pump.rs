@@ -1,0 +1,1700 @@
+//! Reader and writer for one unordered datagram association.
+//!
+//! `send` waits for the single document with the same id. `open_exchange`
+//! returns the frame receiver before that document is read. Cancelling a call
+//! drops that id and leaves the socket open. A dialect 3.0 stream is served
+//! by the session. The reader releases that stream in the packet-number order
+//! the header already stores.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+};
+
+use bytes::Bytes;
+use json_rpc_core::RpcId;
+use json_rpc_transport::{
+    CancellationToken, ClientTransportFuture, ControlFuture, Egress, ExchangeFuture,
+    JsonRpcProtocol, MessageFlow, RpcClientTransport, STREAM_BUFFER, SessionProtocol,
+    TransportContext, TransportError,
+};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+};
+
+use crate::{
+    codec::{
+        KIND_ACK, KIND_PING, KIND_PONG, KIND_REQUEST, KIND_RESPONSE, Wire, Wrap, decode_app,
+        decode_packet, encode_packet, encode_wsu2_document, encode_wsu2_ping, encode_wsu2_pong,
+    },
+    io::{self, Socket},
+    reorder::{self, PacketOrder, Reorder},
+};
+
+const SSRC: u32 = 0x4a52_5032;
+const SEEN_LIMIT: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct Profile {
+    wire: Wire,
+    wrap: Wrap,
+    name: &'static str,
+}
+
+impl Profile {
+    const fn new(wire: Wire, wrap: Wrap, name: &'static str) -> Self {
+        Self { wire, wrap, name }
+    }
+
+    const fn udp() -> Self {
+        Self::new(Wire::Udp, Wrap::Raw, "udp")
+    }
+
+    const fn rtp() -> Self {
+        Self::new(Wire::Rtp, Wrap::Raw, "rtp")
+    }
+
+    const fn rudp() -> Self {
+        Self::new(Wire::Rudp, Wrap::Raw, "rudp")
+    }
+
+    const fn udplite() -> Self {
+        Self::new(Wire::Udp, Wrap::Raw, "udplite")
+    }
+
+    const fn dccp() -> Self {
+        Self::new(Wire::Dccp, Wrap::Raw, "dccp")
+    }
+
+    const fn ws_udp() -> Self {
+        Self::new(Wire::Udp, Wrap::Wsu2, "ws-udp")
+    }
+
+    const fn ws_rtp() -> Self {
+        Self::new(Wire::Rtp, Wrap::Wsu2, "ws-rtp")
+    }
+
+    const fn ws_rudp() -> Self {
+        Self::new(Wire::Rudp, Wrap::Wsu2, "ws-rudp")
+    }
+
+    const fn ws_udplite() -> Self {
+        Self::new(Wire::Udp, Wrap::Wsu2, "ws-udplite")
+    }
+
+    const fn ws_dccp() -> Self {
+        Self::new(Wire::Dccp, Wrap::Wsu2, "ws-dccp")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Client,
+    Server,
+}
+
+struct PacketIds {
+    next_packet: AtomicU64,
+    next_sequence: AtomicU32,
+}
+
+impl PacketIds {
+    fn new() -> Self {
+        Self {
+            next_packet: AtomicU64::new(1),
+            next_sequence: AtomicU32::new(0),
+        }
+    }
+
+    fn next(&self) -> (u64, u32) {
+        (
+            self.next_packet.fetch_add(1, Ordering::Relaxed),
+            self.next_sequence.fetch_add(1, Ordering::Relaxed),
+        )
+    }
+}
+
+struct Datagram {
+    peer: SocketAddr,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct Reply {
+    outgoing: mpsc::Sender<Datagram>,
+    ids: Arc<PacketIds>,
+    profile: Profile,
+    side: Side,
+    peer: SocketAddr,
+}
+
+struct Seen {
+    order: VecDeque<u64>,
+    ids: HashSet<u64>,
+}
+
+impl Seen {
+    fn remember(&mut self, id: u64) -> bool {
+        if !self.ids.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > SEEN_LIMIT {
+            if let Some(old) = self.order.pop_front() {
+                self.ids.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            ids: HashSet::new(),
+        }
+    }
+}
+
+struct ClientInner {
+    outgoing: mpsc::Sender<Datagram>,
+    ids: Arc<PacketIds>,
+    profile: Profile,
+    pending: Mutex<HashMap<RpcId, Slot>>,
+    reorder: Mutex<Reorder>,
+    peer: SocketAddr,
+    pong: Arc<SyncMutex<Option<oneshot::Sender<()>>>>,
+}
+
+impl ClientInner {
+    fn reply(&self) -> Reply {
+        Reply {
+            outgoing: self.outgoing.clone(),
+            ids: Arc::clone(&self.ids),
+            profile: self.profile,
+            side: Side::Client,
+            peer: self.peer,
+        }
+    }
+}
+
+struct Shared {
+    inner: Arc<ClientInner>,
+    stop: CancellationToken,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Shared {
+    fn spawn(socket: Socket, peer: SocketAddr, profile: Profile) -> Self {
+        let stop = CancellationToken::new();
+        let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
+        let ids = Arc::new(PacketIds::new());
+        let socket = Arc::new(socket);
+        let writer_stop = stop.clone();
+        let writer_socket = Arc::clone(&socket);
+        tokio::spawn(async move {
+            write_loop(writer_socket, incoming, writer_stop).await;
+        });
+        let inner = Arc::new(ClientInner {
+            outgoing,
+            ids,
+            profile,
+            pending: Mutex::new(HashMap::new()),
+            reorder: Mutex::new(Reorder::default()),
+            peer,
+            pong: Arc::new(SyncMutex::new(None)),
+        });
+        let reader_stop = stop.clone();
+        let reader_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            client_read_loop(socket, reader_inner, reader_stop).await;
+        });
+        Self { inner, stop }
+    }
+}
+
+macro_rules! unordered_client {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        pub struct $name {
+            shared: Shared,
+        }
+
+        impl RpcClientTransport for $name {
+            fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
+                send_message(&self.shared.inner, message)
+            }
+
+            fn message_flow(&self) -> MessageFlow {
+                MessageFlow::UnorderedDuplex
+            }
+
+            fn open_exchange<'a>(
+                &'a self,
+                message: Bytes,
+                cancel: CancellationToken,
+                buffer: usize,
+            ) -> ExchangeFuture<'a> {
+                open_message(&self.shared.inner, message, cancel, buffer)
+            }
+
+            fn supports_transport_ping(&self) -> bool {
+                supports_datagram_ping(self.shared.inner.profile)
+            }
+
+            fn transport_ping<'a>(&'a self) -> ControlFuture<'a> {
+                Box::pin(client_ping(&self.shared.inner))
+            }
+        }
+    };
+}
+
+unordered_client!(
+    UdpClientTransport,
+    "UDP client. Each JSON document is one `JRP2` datagram."
+);
+unordered_client!(
+    RtpClientTransport,
+    "RTP client. JSON uses payload type 96. Transport ack, ping, and pong are RTCP APP."
+);
+unordered_client!(
+    RudpClientTransport,
+    "RUDP client. Each JSON document is one `RUDP` datagram."
+);
+unordered_client!(
+    UdpLiteClientTransport,
+    "UDP-Lite client. The payload is the same `JRP2` datagram as UDP."
+);
+unordered_client!(
+    DccpClientTransport,
+    "DCCP client. The datagram is the JSON document, with no extra header."
+);
+unordered_client!(
+    WsUdpClientTransport,
+    "UDP client. Each datagram is one `WSU2` frame around one JSON document."
+);
+unordered_client!(
+    WsRtpClientTransport,
+    "RTP client. Each payload is one `WSU2` frame around one JSON document."
+);
+unordered_client!(
+    WsRudpClientTransport,
+    "RUDP client. Each datagram is one `WSU2` frame around one JSON document."
+);
+unordered_client!(
+    WsUdpLiteClientTransport,
+    "UDP-Lite client. Each datagram is one `WSU2` frame around one JSON document."
+);
+unordered_client!(
+    WsDccpClientTransport,
+    "DCCP client. Each datagram is one `WSU2` frame around one JSON document."
+);
+
+impl UdpClientTransport {
+    /// Bind a UDP socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Binding the local socket failed, or connecting it to `peer` failed.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        connect_udp(peer, Profile::udp())
+            .await
+            .map(|shared| Self { shared })
+    }
+}
+
+impl RtpClientTransport {
+    /// Bind a UDP socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Binding the local socket failed, or connecting it to `peer` failed.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        connect_udp(peer, Profile::rtp())
+            .await
+            .map(|shared| Self { shared })
+    }
+}
+
+impl RudpClientTransport {
+    /// Bind a UDP socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Binding the local socket failed, or connecting it to `peer` failed.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        connect_udp(peer, Profile::rudp())
+            .await
+            .map(|shared| Self { shared })
+    }
+}
+
+impl WsUdpClientTransport {
+    /// Bind a UDP socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Binding the local socket failed, or connecting it to `peer` failed.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        connect_udp(peer, Profile::ws_udp())
+            .await
+            .map(|shared| Self { shared })
+    }
+}
+
+impl WsRtpClientTransport {
+    /// Bind a UDP socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Binding the local socket failed, or connecting it to `peer` failed.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        connect_udp(peer, Profile::ws_rtp())
+            .await
+            .map(|shared| Self { shared })
+    }
+}
+
+impl WsRudpClientTransport {
+    /// Bind a UDP socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Binding the local socket failed, or connecting it to `peer` failed.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        connect_udp(peer, Profile::ws_rudp())
+            .await
+            .map(|shared| Self { shared })
+    }
+}
+
+impl UdpLiteClientTransport {
+    /// Bind a UDP-Lite socket with the default coverage of 8 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
+    /// Any other socket error is returned as text.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        Self::connect_with_config(peer, crate::codec::UdpLiteConfig::default()).await
+    }
+
+    /// Bind a UDP-Lite socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Coverage of 1..=7 names the field and does not open a socket. A kernel
+    /// that refuses the socket returns [`crate::UDP_LITE_UNAVAILABLE`]. Any other socket
+    /// error is returned as text.
+    pub async fn connect_with_config(
+        peer: SocketAddr,
+        config: crate::codec::UdpLiteConfig,
+    ) -> Result<Self, TransportError> {
+        config.validate()?;
+        let socket = io::open_udplite(peer, &config, true).await?;
+        Ok(Self {
+            shared: Shared::spawn(socket, peer, Profile::udplite()),
+        })
+    }
+}
+
+impl WsUdpLiteClientTransport {
+    /// Bind a UDP-Lite socket with the default coverage of 8 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
+    /// Any other socket error is returned as text.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        Self::connect_with_config(peer, crate::codec::UdpLiteConfig::default()).await
+    }
+
+    /// Bind a UDP-Lite socket and connect it to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Coverage of 1..=7 names the field and does not open a socket. A kernel
+    /// that refuses the socket returns [`crate::UDP_LITE_UNAVAILABLE`]. Any other socket
+    /// error is returned as text.
+    pub async fn connect_with_config(
+        peer: SocketAddr,
+        config: crate::codec::UdpLiteConfig,
+    ) -> Result<Self, TransportError> {
+        config.validate()?;
+        let socket = io::open_udplite(peer, &config, true).await?;
+        Ok(Self {
+            shared: Shared::spawn(socket, peer, Profile::ws_udplite()),
+        })
+    }
+}
+
+impl DccpClientTransport {
+    /// Connect a DCCP socket to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
+    /// Any other socket error is returned as text.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        let socket = io::open_dccp_client(peer).await?;
+        Ok(Self {
+            shared: Shared::spawn(socket, peer, Profile::dccp()),
+        })
+    }
+}
+
+impl WsDccpClientTransport {
+    /// Connect a DCCP socket to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
+    /// Any other socket error is returned as text.
+    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
+        let socket = io::open_dccp_client(peer).await?;
+        Ok(Self {
+            shared: Shared::spawn(socket, peer, Profile::ws_dccp()),
+        })
+    }
+}
+
+async fn connect_udp(peer: SocketAddr, profile: Profile) -> Result<Shared, TransportError> {
+    let socket = io::udp_connected(peer).await?;
+    Ok(Shared::spawn(socket, peer, profile))
+}
+
+/// A bound datagram listener.
+pub struct DatagramServer {
+    local_addr: SocketAddr,
+    stop: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl DatagramServer {
+    /// Address the listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Stop the listener and wait until its read loop finishes.
+    pub async fn shutdown(mut self) {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for DatagramServer {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Bind a UDP socket and accept datagrams until [`DatagramServer::shutdown`].
+///
+/// # Errors
+///
+/// Binding `addr` failed, or the socket has no local address.
+pub async fn serve_udp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_bound(addr, Profile::udp(), protocol).await
+}
+
+/// Bind a UDP socket for RTP and RTCP.
+///
+/// # Errors
+///
+/// Binding `addr` failed, or the socket has no local address.
+pub async fn serve_rtp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_bound(addr, Profile::rtp(), protocol).await
+}
+
+/// Bind a UDP socket for `RUDP`.
+///
+/// # Errors
+///
+/// Binding `addr` failed, or the socket has no local address.
+pub async fn serve_rudp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_bound(addr, Profile::rudp(), protocol).await
+}
+
+/// Bind a UDP-Lite socket with the default coverage of 8 bytes.
+///
+/// # Errors
+///
+/// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
+/// Any other socket error is returned as text.
+pub async fn serve_udplite<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_udplite_with_config(addr, crate::codec::UdpLiteConfig::default(), protocol).await
+}
+
+/// Bind a UDP-Lite socket.
+///
+/// # Errors
+///
+/// Coverage of 1..=7 names the field and does not open a socket. A kernel
+/// that refuses the socket returns [`crate::UDP_LITE_UNAVAILABLE`]. Any other socket error
+/// is returned as text.
+pub async fn serve_udplite_with_config<P>(
+    addr: SocketAddr,
+    config: crate::codec::UdpLiteConfig,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    config.validate()?;
+    let socket = io::open_udplite(addr, &config, false).await?;
+    spawn_bound(socket, Profile::udplite(), protocol)
+}
+
+/// Listen for DCCP connections.
+///
+/// # Errors
+///
+/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
+/// Any other socket error is returned as text.
+pub async fn serve_dccp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_dccp_profile(addr, protocol, Profile::dccp()).await
+}
+
+/// Bind a UDP socket. Each datagram is one `WSU2` frame.
+///
+/// # Errors
+///
+/// Binding `addr` failed, or the socket has no local address.
+pub async fn serve_ws_udp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_bound(addr, Profile::ws_udp(), protocol).await
+}
+
+/// Bind a UDP socket for RTP. Each payload is one `WSU2` frame.
+///
+/// # Errors
+///
+/// Binding `addr` failed, or the socket has no local address.
+pub async fn serve_ws_rtp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_bound(addr, Profile::ws_rtp(), protocol).await
+}
+
+/// Bind a UDP socket for `RUDP`. Each datagram is one `WSU2` frame.
+///
+/// # Errors
+///
+/// Binding `addr` failed, or the socket has no local address.
+pub async fn serve_ws_rudp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_bound(addr, Profile::ws_rudp(), protocol).await
+}
+
+/// Bind a UDP-Lite socket. Each datagram is one `WSU2` frame.
+///
+/// # Errors
+///
+/// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
+/// Any other socket error is returned as text.
+pub async fn serve_ws_udplite<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    let config = crate::codec::UdpLiteConfig::default();
+    config.validate()?;
+    let socket = io::open_udplite(addr, &config, false).await?;
+    spawn_bound(socket, Profile::ws_udplite(), protocol)
+}
+
+/// Listen for DCCP connections. Each datagram is one `WSU2` frame.
+///
+/// # Errors
+///
+/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
+/// Any other socket error is returned as text.
+pub async fn serve_ws_dccp<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_dccp_profile(addr, protocol, Profile::ws_dccp()).await
+}
+
+async fn serve_bound<P>(
+    addr: SocketAddr,
+    profile: Profile,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    let socket = io::udp_bound(addr).await?;
+    spawn_bound(socket, profile, protocol)
+}
+
+fn spawn_bound<P>(
+    socket: Socket,
+    profile: Profile,
+    protocol: Arc<P>,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    let local_addr = socket.local_addr().map_err(io::io_error)?;
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
+    let task = tokio::spawn(async move {
+        run_bound(Arc::new(socket), profile, protocol, task_stop).await;
+    });
+    Ok(DatagramServer {
+        local_addr,
+        stop,
+        task: Some(task),
+    })
+}
+
+async fn serve_dccp_profile<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+    profile: Profile,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        serve_dccp_linux(addr, protocol, profile).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let socket = io::open_dccp_listener(addr).await?;
+        spawn_bound(socket, profile, protocol)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn serve_dccp_linux<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+    profile: Profile,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    let listener = io::bind_dccp_listener(addr)?;
+    let local_addr = listener.local_addr();
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
+    let task = tokio::spawn(async move {
+        accept_dccp(listener, profile, protocol, task_stop).await;
+    });
+    Ok(DatagramServer {
+        local_addr,
+        stop,
+        task: Some(task),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn accept_dccp<P>(
+    listener: io::Listener,
+    profile: Profile,
+    protocol: Arc<P>,
+    stop: CancellationToken,
+) where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    let mut tasks = Vec::new();
+    loop {
+        tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
+        let accepted = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok(socket) = accepted else {
+            break;
+        };
+        let protocol = Arc::clone(&protocol);
+        let stop = stop.clone();
+        tasks.push(tokio::spawn(async move {
+            run_bound(Arc::new(socket), profile, protocol, stop).await;
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+fn send_message(inner: &Arc<ClientInner>, message: Bytes) -> ClientTransportFuture<'_> {
+    let inner = Arc::clone(inner);
+    Box::pin(async move {
+        let Some(id) = reorder::document_id(&message) else {
+            send_document(&inner.reply(), &message).await?;
+            return Ok(None);
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slots = inner.pending.lock().await;
+            if slots.contains_key(&id) {
+                return Err(TransportError::new("duplicate id"));
+            }
+            slots.insert(id.clone(), Slot::Unary(Some(tx)));
+        }
+        inner.reorder.lock().await.reset(&id);
+        if let Err(error) = send_document(&inner.reply(), &message).await {
+            inner.pending.lock().await.remove(&id);
+            inner.reorder.lock().await.drop_id(&id);
+            return Err(error);
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(TransportError::new("connection closed")),
+        }
+    })
+}
+
+fn open_message(
+    inner: &Arc<ClientInner>,
+    message: Bytes,
+    cancel: CancellationToken,
+    buffer: usize,
+) -> ExchangeFuture<'_> {
+    let inner = Arc::clone(inner);
+    Box::pin(async move {
+        let Some(id) = reorder::document_id(&message) else {
+            return Err(TransportError::new("exchange has no id"));
+        };
+        let (tx, rx) = mpsc::channel(buffer.max(1));
+        let watch_stop = CancellationToken::new();
+        {
+            let mut slots = inner.pending.lock().await;
+            if slots.contains_key(&id) {
+                return Err(TransportError::new("duplicate id"));
+            }
+            slots.insert(
+                id.clone(),
+                Slot::Frames {
+                    tx,
+                    cancel: cancel.clone(),
+                    _watch: Watch {
+                        token: watch_stop.clone(),
+                    },
+                },
+            );
+        }
+        inner.reorder.lock().await.reset(&id);
+        let watch_inner = Arc::clone(&inner);
+        let watch_id = id.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = watch_stop.cancelled() => {}
+                _ = cancel.cancelled() => {
+                    watch_inner.reorder.lock().await.drop_id(&watch_id);
+                    watch_inner.pending.lock().await.remove(&watch_id);
+                }
+            }
+        });
+        if let Err(error) = send_document(&inner.reply(), &message).await {
+            inner.pending.lock().await.remove(&id);
+            inner.reorder.lock().await.drop_id(&id);
+            return Err(error);
+        }
+        Ok(rx)
+    })
+}
+
+enum Slot {
+    Unary(Option<oneshot::Sender<Result<Option<Bytes>, TransportError>>>),
+    Frames {
+        tx: mpsc::Sender<Result<Bytes, TransportError>>,
+        cancel: CancellationToken,
+        /// Dropping the slot cancels the task that waits on the call token.
+        _watch: Watch,
+    },
+}
+
+struct Watch {
+    token: CancellationToken,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
+enum Taken {
+    Missing,
+    Drop,
+    Unary(Option<oneshot::Sender<Result<Option<Bytes>, TransportError>>>),
+    Frames(mpsc::Sender<Result<Bytes, TransportError>>),
+}
+
+async fn client_read_loop(socket: Arc<Socket>, inner: Arc<ClientInner>, stop: CancellationToken) {
+    let mut seen = Seen::default();
+    let mut packets = PacketOrder::new(packet_origin(inner.profile.wire));
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            received = socket.recv() => received,
+        };
+        let Ok((bytes, _peer)) = received else {
+            break;
+        };
+        if !on_client_datagram(&inner, &mut seen, &mut packets, &bytes).await {
+            break;
+        }
+    }
+    for gap in packets.give_up() {
+        route_document(gap, &inner.pending).await;
+    }
+    fail_all(&inner.pending).await;
+    clear_pong(&inner.pong);
+    stop.cancel();
+}
+
+async fn on_client_datagram(
+    inner: &ClientInner,
+    seen: &mut Seen,
+    packets: &mut PacketOrder,
+    bytes: &[u8],
+) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let Ok(inbound) = decode_packet(inner.profile.wire, bytes) else {
+        return true;
+    };
+    let reply = inner.reply();
+    match inbound.kind {
+        KIND_ACK => true,
+        KIND_PONG => {
+            if let Some(sender) = clear_pong(&inner.pong) {
+                let _ = sender.send(());
+            }
+            true
+        }
+        KIND_PING => {
+            let Some(id) = inbound.id else {
+                return true;
+            };
+            if !seen.remember(id) {
+                return true;
+            }
+            send_signal(&reply, KIND_PONG, id).await
+        }
+        kind if accepts_document(inner.profile, Side::Client, kind) => {
+            if let Some(id) = inbound.id {
+                if !seen.remember(id) {
+                    return true;
+                }
+                if !send_signal(&reply, KIND_ACK, id).await {
+                    return false;
+                }
+            }
+            match decode_app(inner.profile.wrap, &inbound.payload) {
+                Ok(crate::codec::App::Document(document)) => {
+                    deliver_ordered(inner, packets, inbound.order, Some(document)).await;
+                    true
+                }
+                Ok(crate::codec::App::Ping(payload)) => {
+                    deliver_ordered(inner, packets, inbound.order, None).await;
+                    send_wrapped_pong(&reply, &payload).await
+                }
+                Ok(crate::codec::App::Pong) => {
+                    deliver_ordered(inner, packets, inbound.order, None).await;
+                    if let Some(sender) = clear_pong(&inner.pong) {
+                        let _ = sender.send(());
+                    }
+                    true
+                }
+                Ok(crate::codec::App::Close) => false,
+                Err(_) => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+async fn run_bound<P>(
+    socket: Arc<Socket>,
+    profile: Profile,
+    protocol: Arc<P>,
+    stop: CancellationToken,
+) where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
+    let writer_stop = stop.clone();
+    let writer_socket = Arc::clone(&socket);
+    let writer = tokio::spawn(async move {
+        write_loop(writer_socket, incoming, writer_stop).await;
+    });
+    let mut peers = HashMap::new();
+    let mut next_id = 1_u64;
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            received = socket.recv() => received,
+        };
+        let Ok((bytes, peer)) = received else {
+            break;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let Ok(inbound) = decode_packet(profile.wire, &bytes) else {
+            continue;
+        };
+        let Some(prepared) = prepare(&mut peers, peer, profile, &mut next_id, inbound) else {
+            continue;
+        };
+        let peer_ids = peers.get(&peer).map(|state| Arc::clone(&state.ids));
+        if prepared.remove {
+            peers.remove(&peer);
+        }
+        if let Some(context) = &prepared.open {
+            protocol.session_opened(context);
+        }
+        let reply = Reply {
+            outgoing: outgoing.clone(),
+            ids: peer_ids.unwrap_or_else(|| Arc::new(PacketIds::new())),
+            profile,
+            side: Side::Server,
+            peer,
+        };
+        if let Some(id) = prepared.ack {
+            if !send_signal(&reply, KIND_ACK, id).await {
+                break;
+            }
+        }
+        if let Some(id) = prepared.codec_pong {
+            if !send_signal(&reply, KIND_PONG, id).await {
+                break;
+            }
+        }
+        if let Some(payload) = &prepared.wsu2_pong {
+            if !send_wrapped_pong(&reply, payload).await {
+                break;
+            }
+        }
+        if prepared.close_session {
+            protocol.session_closed(&prepared.context);
+        }
+        for document in prepared.documents {
+            let protocol = Arc::clone(&protocol);
+            let context = prepared.context.clone();
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                drive_request(protocol, document, context, reply).await;
+            });
+        }
+    }
+    for state in peers.values() {
+        if state.announced {
+            protocol.session_closed(&state.context);
+        }
+    }
+    stop.cancel();
+    let _ = writer.await;
+}
+
+struct PeerState {
+    seen: Seen,
+    reorder: Reorder,
+    packets: PacketOrder,
+    ids: Arc<PacketIds>,
+    context: TransportContext,
+    announced: bool,
+}
+
+impl PeerState {
+    fn new(profile: Profile, id: u64) -> Self {
+        Self {
+            seen: Seen::default(),
+            reorder: Reorder::default(),
+            packets: PacketOrder::new(packet_origin(profile.wire)),
+            ids: Arc::new(PacketIds::new()),
+            context: TransportContext {
+                transport: profile.name.to_owned(),
+                connection_id: format!("{}-{id}", profile.name),
+            },
+            announced: false,
+        }
+    }
+}
+
+struct Prepared {
+    open: Option<TransportContext>,
+    context: TransportContext,
+    ack: Option<u64>,
+    codec_pong: Option<u64>,
+    wsu2_pong: Option<Vec<u8>>,
+    documents: Vec<Vec<u8>>,
+    close_session: bool,
+    remove: bool,
+}
+
+fn prepare(
+    peers: &mut HashMap<SocketAddr, PeerState>,
+    peer: SocketAddr,
+    profile: Profile,
+    next_id: &mut u64,
+    inbound: crate::codec::Inbound,
+) -> Option<Prepared> {
+    let interesting =
+        inbound.kind == KIND_PING || accepts_document(profile, Side::Server, inbound.kind);
+    if !interesting {
+        return None;
+    }
+    let state = peer_slot(peers, peer, profile, next_id)?;
+    if let Some(id) = inbound.id {
+        if !state.seen.remember(id) {
+            return None;
+        }
+    }
+    if inbound.kind == KIND_PING {
+        let context = state.context.clone();
+        return Some(Prepared {
+            open: None,
+            context,
+            ack: None,
+            codec_pong: inbound.id,
+            wsu2_pong: None,
+            documents: Vec::new(),
+            close_session: false,
+            remove: false,
+        });
+    }
+    let context = state.context.clone();
+    let ack = inbound.id.filter(|_| profile.wire != Wire::Dccp);
+    match decode_app(profile.wrap, &inbound.payload) {
+        Ok(crate::codec::App::Document(document)) => {
+            release_peer(state, context, ack, inbound.order, Some(document), None)
+        }
+        Ok(crate::codec::App::Ping(payload)) => {
+            release_peer(state, context, ack, inbound.order, None, Some(payload))
+        }
+        Ok(crate::codec::App::Pong) => release_peer(state, context, ack, inbound.order, None, None),
+        Ok(crate::codec::App::Close) => {
+            let close_session = state.announced;
+            Some(Prepared {
+                open: None,
+                context,
+                ack,
+                codec_pong: None,
+                wsu2_pong: None,
+                documents: Vec::new(),
+                close_session,
+                remove: true,
+            })
+        }
+        Err(_) => Some(Prepared {
+            open: None,
+            context,
+            ack,
+            codec_pong: None,
+            wsu2_pong: None,
+            documents: Vec::new(),
+            close_session: false,
+            remove: false,
+        }),
+    }
+}
+
+fn peer_slot<'a>(
+    peers: &'a mut HashMap<SocketAddr, PeerState>,
+    peer: SocketAddr,
+    profile: Profile,
+    next_id: &mut u64,
+) -> Option<&'a mut PeerState> {
+    if !peers.contains_key(&peer) {
+        let id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        peers.insert(peer, PeerState::new(profile, id));
+    }
+    peers.get_mut(&peer)
+}
+
+fn release_peer(
+    state: &mut PeerState,
+    context: TransportContext,
+    ack: Option<u64>,
+    order: Option<u64>,
+    body: Option<Vec<u8>>,
+    wsu2_pong: Option<Vec<u8>>,
+) -> Option<Prepared> {
+    let mut documents = Vec::new();
+    for document in state.packets.push(order, body) {
+        documents.extend(state.reorder.push(document));
+    }
+    let open = if documents.is_empty() {
+        None
+    } else {
+        take_open(state)
+    };
+    Some(Prepared {
+        open,
+        context,
+        ack,
+        codec_pong: None,
+        wsu2_pong,
+        documents,
+        close_session: false,
+        remove: false,
+    })
+}
+
+fn packet_origin(wire: Wire) -> Option<u64> {
+    match wire {
+        Wire::Udp => Some(1),
+        Wire::Rudp | Wire::Rtp => Some(0),
+        Wire::Dccp => None,
+    }
+}
+
+async fn deliver_ordered(
+    inner: &ClientInner,
+    packets: &mut PacketOrder,
+    order: Option<u64>,
+    body: Option<Vec<u8>>,
+) {
+    let ready = packets.push(order, body);
+    if ready.is_empty() {
+        return;
+    }
+    let mut frames = Vec::new();
+    {
+        let mut reorder = inner.reorder.lock().await;
+        for document in ready {
+            frames.extend(reorder.push(document));
+        }
+    }
+    for frame in frames {
+        route_document(frame, &inner.pending).await;
+    }
+}
+
+fn take_open(state: &mut PeerState) -> Option<TransportContext> {
+    if state.announced {
+        None
+    } else {
+        state.announced = true;
+        Some(state.context.clone())
+    }
+}
+
+fn accepts_document(profile: Profile, side: Side, kind: u8) -> bool {
+    if profile.wire == Wire::Dccp {
+        return kind == KIND_REQUEST;
+    }
+    match side {
+        Side::Server => kind == KIND_REQUEST,
+        Side::Client => kind == KIND_RESPONSE,
+    }
+}
+
+async fn drive_request<P>(
+    protocol: Arc<P>,
+    request: Vec<u8>,
+    context: TransportContext,
+    reply: Reply,
+) where
+    P: SessionProtocol,
+{
+    let (egress, mut frames) = Egress::channel(STREAM_BUFFER);
+    let handling = protocol.on_message(&request, &egress, &context);
+    tokio::pin!(handling);
+    let mut frames_open = true;
+    let mut peer_gone = false;
+    loop {
+        tokio::select! {
+            biased;
+            frame = frames.recv(), if frames_open => {
+                match frame {
+                    Some(frame) => {
+                        if !peer_gone && !forward(&reply, &frame).await {
+                            peer_gone = true;
+                            egress.cancel();
+                        }
+                    }
+                    None => frames_open = false,
+                }
+            }
+            result = &mut handling => {
+                while let Ok(frame) = frames.try_recv() {
+                    if peer_gone {
+                        continue;
+                    }
+                    if !forward(&reply, &frame).await {
+                        peer_gone = true;
+                        egress.cancel();
+                    }
+                }
+                if !peer_gone
+                    && let Ok(Some(body)) = result
+                    && !forward(&reply, &body).await
+                {
+                    egress.cancel();
+                }
+                break;
+            }
+        }
+    }
+}
+
+async fn forward(reply: &Reply, frame: &[u8]) -> bool {
+    send_document(reply, frame).await.is_ok()
+}
+
+async fn route_document(document: Vec<u8>, pending: &Mutex<HashMap<RpcId, Slot>>) {
+    let Some(id) = reorder::document_id(&document) else {
+        return;
+    };
+    let terminal = reorder::is_terminal(&document);
+    let mut slots = pending.lock().await;
+    let taken = match slots.get_mut(&id) {
+        None => Taken::Missing,
+        Some(Slot::Unary(tx)) => Taken::Unary(tx.take()),
+        Some(Slot::Frames { cancel, .. }) if cancel.is_cancelled() => Taken::Drop,
+        Some(Slot::Frames { tx, .. }) => Taken::Frames(tx.clone()),
+    };
+    if matches!(taken, Taken::Drop | Taken::Unary(_)) {
+        slots.remove(&id);
+    }
+    drop(slots);
+    match taken {
+        Taken::Unary(Some(tx)) => {
+            let _ = tx.send(Ok(Some(Bytes::from(document))));
+        }
+        Taken::Frames(tx) => {
+            let failed = tx.send(Ok(Bytes::from(document))).await.is_err();
+            if failed || terminal {
+                pending.lock().await.remove(&id);
+            }
+        }
+        Taken::Missing | Taken::Drop | Taken::Unary(None) => {}
+    }
+}
+
+async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
+    let mut slots = pending.lock().await;
+    let error = TransportError::new("connection closed");
+    for (_, slot) in slots.drain() {
+        match slot {
+            Slot::Unary(Some(tx)) => {
+                let _ = tx.send(Err(error.clone()));
+            }
+            Slot::Frames { tx, .. } => {
+                let _ = tx.try_send(Err(error.clone()));
+            }
+            Slot::Unary(None) => {}
+        }
+    }
+}
+
+async fn write_loop(
+    socket: Arc<Socket>,
+    mut incoming: mpsc::Receiver<Datagram>,
+    stop: CancellationToken,
+) {
+    loop {
+        let packet = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            packet = incoming.recv() => packet,
+        };
+        let Some(packet) = packet else {
+            break;
+        };
+        if socket.send(packet.peer, &packet.bytes).await.is_err() {
+            break;
+        }
+    }
+    stop.cancel();
+}
+
+async fn send_document(reply: &Reply, document: &[u8]) -> Result<(), TransportError> {
+    let bytes = encode_json(reply, document)?;
+    reply
+        .outgoing
+        .send(Datagram {
+            peer: reply.peer,
+            bytes,
+        })
+        .await
+        .map_err(|_| TransportError::new("connection closed"))
+}
+
+fn supports_datagram_ping(profile: Profile) -> bool {
+    !(profile.wire == Wire::Dccp && profile.wrap == Wrap::Raw)
+}
+
+async fn client_ping(inner: &ClientInner) -> Result<(), TransportError> {
+    if !supports_datagram_ping(inner.profile) {
+        return Err(TransportError::new("transport ping is not available"));
+    }
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut guard = match inner.pong.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        if guard.is_some() {
+            return Err(TransportError::new("transport ping is already waiting"));
+        }
+        *guard = Some(tx);
+    }
+    let _installed = PongGuard::arm(Arc::clone(&inner.pong));
+    let reply = inner.reply();
+    let sent = if inner.profile.wrap == Wrap::Wsu2 {
+        send_wrapped_ping(&reply).await
+    } else {
+        let (packet_id, _) = inner.ids.next();
+        send_signal(&reply, KIND_PING, packet_id).await
+    };
+    if !sent {
+        return Err(TransportError::new("connection closed"));
+    }
+    match rx.await {
+        Ok(()) => Ok(()),
+        Err(_) => Err(TransportError::new("connection closed")),
+    }
+}
+
+fn clear_pong(pong: &SyncMutex<Option<oneshot::Sender<()>>>) -> Option<oneshot::Sender<()>> {
+    match pong.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poison) => poison.into_inner().take(),
+    }
+}
+
+struct PongGuard {
+    slot: Arc<SyncMutex<Option<oneshot::Sender<()>>>>,
+}
+
+impl PongGuard {
+    fn arm(slot: Arc<SyncMutex<Option<oneshot::Sender<()>>>>) -> Self {
+        Self { slot }
+    }
+}
+
+impl Drop for PongGuard {
+    fn drop(&mut self) {
+        clear_pong(&self.slot);
+    }
+}
+
+async fn send_signal(reply: &Reply, kind: u8, packet_id: u64) -> bool {
+    if reply.profile.wire == Wire::Dccp {
+        return true;
+    }
+    let Ok(bytes) = encode_packet(reply.profile.wire, kind, packet_id, 0, SSRC, &[]) else {
+        return false;
+    };
+    reply
+        .outgoing
+        .send(Datagram {
+            peer: reply.peer,
+            bytes,
+        })
+        .await
+        .is_ok()
+}
+
+async fn send_wrapped_ping(reply: &Reply) -> bool {
+    let Ok(frame) = encode_wsu2_ping(b"#json-rpc-control-ping") else {
+        return false;
+    };
+    let Ok(bytes) = encode_data(reply, &frame) else {
+        return false;
+    };
+    reply
+        .outgoing
+        .send(Datagram {
+            peer: reply.peer,
+            bytes,
+        })
+        .await
+        .is_ok()
+}
+
+async fn send_wrapped_pong(reply: &Reply, payload: &[u8]) -> bool {
+    let Ok(frame) = encode_wsu2_pong(payload) else {
+        return true;
+    };
+    let Ok(bytes) = encode_data(reply, &frame) else {
+        return true;
+    };
+    reply
+        .outgoing
+        .send(Datagram {
+            peer: reply.peer,
+            bytes,
+        })
+        .await
+        .is_ok()
+}
+
+fn encode_json(reply: &Reply, document: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let payload = match reply.profile.wrap {
+        Wrap::Raw => document.to_vec(),
+        Wrap::Wsu2 => encode_wsu2_document(document)?,
+    };
+    encode_data(reply, &payload)
+}
+
+fn encode_data(reply: &Reply, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let kind = match reply.side {
+        Side::Client => KIND_REQUEST,
+        Side::Server => KIND_RESPONSE,
+    };
+    let (packet_id, sequence) = reply.ids.next();
+    encode_packet(reply.profile.wire, kind, packet_id, sequence, SSRC, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::Future, time::Duration};
+
+    use bytes::Bytes;
+    use json_rpc_transport::{CancellationToken, MessageFlow, RpcClientTransport, TransportError};
+    use serde_json::json;
+    use tokio::net::UdpSocket;
+
+    use super::{PacketOrder, Profile, SSRC, *};
+    use crate::codec::{
+        KIND_ACK, KIND_RESPONSE, UdpLiteConfig, Wire, Wrap, decode_packet, encode_packet,
+        encode_wsu2_document,
+    };
+    use crate::reorder;
+
+    #[test]
+    fn raw_dccp_has_no_transport_ping() {
+        assert!(!supports_datagram_ping(Profile::dccp()));
+        assert!(supports_datagram_ping(Profile::udp()));
+        assert!(supports_datagram_ping(Profile::rtp()));
+        assert!(supports_datagram_ping(Profile::rudp()));
+        assert!(supports_datagram_ping(Profile::udplite()));
+        assert!(supports_datagram_ping(Profile::ws_dccp()));
+        assert!(supports_datagram_ping(Profile::ws_udp()));
+    }
+
+    #[test]
+    fn dialect_three_stream_is_not_rewritten_to_unsupported() {
+        let request = br#"{"jsonrpc":"3.0","method":"logs","id":7,"options":{"stream":true}}"#;
+        let mut packets = PacketOrder::new(Some(1));
+        assert!(packets.push(Some(2), Some(request.to_vec())).is_empty());
+        let ready = packets.push(Some(1), Some(request.to_vec()));
+        assert_eq!(ready.len(), 2);
+        for frame in &ready {
+            let value: serde_json::Value = serde_json::from_slice(frame).unwrap();
+            assert_eq!(value["jsonrpc"], "3.0");
+            assert_eq!(value["method"], "logs");
+            assert_eq!(value["id"], 7);
+            assert!(value.get("error").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_lite_coverage_fails_before_the_socket() {
+        let peer = "127.0.0.1:9".parse().unwrap();
+        let error = must_err(
+            UdpLiteClientTransport::connect_with_config(
+                peer,
+                UdpLiteConfig {
+                    send_checksum_coverage: 7,
+                    recv_checksum_coverage: 8,
+                },
+            )
+            .await,
+        );
+        assert_eq!(
+            error.to_string(),
+            "UDP-Lite send_checksum_coverage must be 0 (full coverage) or at least 8 bytes"
+        );
+    }
+
+    fn must_err<T, E>(result: Result<T, E>) -> E {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn seq_one_arrives_before_seq_zero_on_the_socket() {
+        reorders(Profile::udp(), UdpClientTransport::connect).await;
+        reorders(Profile::rtp(), RtpClientTransport::connect).await;
+        reorders(Profile::rudp(), RudpClientTransport::connect).await;
+        reorders(Profile::ws_udp(), WsUdpClientTransport::connect).await;
+        reorders(Profile::ws_rtp(), WsRtpClientTransport::connect).await;
+        reorders(Profile::ws_rudp(), WsRudpClientTransport::connect).await;
+    }
+
+    async fn reorders<T, F, Fut>(profile: Profile, connect: F)
+    where
+        T: RpcClientTransport,
+        F: FnOnce(SocketAddr) -> Fut,
+        Fut: Future<Output = Result<T, TransportError>>,
+    {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let client = connect(peer).await.unwrap();
+        assert_eq!(client.message_flow(), MessageFlow::UnorderedDuplex);
+        let request = serde_json::to_vec(&json!({
+            "jsonrpc": "4.0",
+            "method": "logs",
+            "id": 1,
+            "options": { "stream": true }
+        }))
+        .unwrap();
+        let task = tokio::spawn(peer_reorders(socket, profile, request.clone()));
+        let mut frames = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.open_exchange(Bytes::from(request), CancellationToken::new(), 8),
+        )
+        .await
+        .expect("open_exchange")
+        .unwrap();
+        for (seq, data) in [(0_u64, Some("a")), (1, Some("b")), (2, None)] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+                .await
+                .expect("frame")
+                .expect("frame closed")
+                .unwrap();
+            assert_eq!(reorder::document_seq(&frame), Some(seq));
+            let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            if let Some(data) = data {
+                assert_eq!(value["stream"]["data"], data);
+            } else {
+                assert_eq!(value["result"], "done");
+            }
+        }
+        task.await.unwrap();
+    }
+
+    async fn peer_reorders(socket: UdpSocket, profile: Profile, request: Vec<u8>) {
+        let mut buf = vec![0_u8; 2048];
+        let (n, addr) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .expect("request")
+            .unwrap();
+        if profile.wire == Wire::Udp && profile.wrap == Wrap::Raw {
+            let inbound = decode_packet(Wire::Udp, &buf[..n]).unwrap();
+            assert_eq!(inbound.payload, request);
+            assert!(!inbound.payload.contains(&b'\n'));
+        }
+        let bodies = [
+            serde_json::to_vec(&json!({
+                "jsonrpc": "4.0",
+                "stream": { "id": 1, "seq": 1, "data": "b" }
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "jsonrpc": "4.0",
+                "stream": { "id": 1, "seq": 0, "data": "a" }
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "jsonrpc": "4.0",
+                "stream": { "id": 1, "seq": 2 },
+                "result": "done"
+            }))
+            .unwrap(),
+        ];
+        for (index, body) in bodies.iter().enumerate() {
+            let payload = match profile.wrap {
+                Wrap::Raw => body.clone(),
+                Wrap::Wsu2 => encode_wsu2_document(body).unwrap(),
+            };
+            let packet = encode_packet(
+                profile.wire,
+                KIND_RESPONSE,
+                (index as u64) + 1,
+                index as u32,
+                SSRC,
+                &payload,
+            )
+            .unwrap();
+            socket.send_to(&packet, addr).await.unwrap();
+        }
+        if matches!(profile.wire, Wire::Udp | Wire::Rtp) {
+            let mut ack = [0_u8; 64];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut ack))
+                .await
+                .expect("transport ack")
+                .unwrap();
+            assert!(!ack[..n].contains(&b'{'));
+            if profile.wire == Wire::Udp {
+                assert_eq!(n, 20);
+                assert_eq!(ack[5], KIND_ACK);
+            } else {
+                assert_eq!(ack[1], 204);
+            }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+//! IoT transport family.
+//!
+//! MQTT 3.1.1 and AMQP 0-9-1 clients. The WebSocket variants carry one `WSU2`
+//! frame in the broker body. `coap` and `ws-coap` are ordered UDP: a stream
+//! keeps one token, and later frames are confirmable. `WSU2` is private to
+//! this crate.
+//!
+//! [`CoapDtlsSession`] stays off `serve_coap` and `serve_ws_coap`. It runs
+//! the `dtls` crate over UDP. The bytes after the handshake are a datagram
+//! from the existing CoAP header encoder.
+
+mod broker_server;
+mod coap;
+mod coap_dtls;
+mod coap_udp;
+mod id;
+mod limit;
+mod route;
+mod wire;
+mod wsu2;
+
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+mod tls;
+
+mod amqp;
+mod mqtt;
+
+pub use amqp::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
+pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
+pub use coap_dtls::CoapDtlsSession;
+pub use coap_udp::{
+    CoapClientTransport, RunningCoap, WebSocketCoapClientTransport, serve_coap, serve_ws_coap,
+};
+pub use mqtt::{MqttClientTransport, MqttConfig, WebSocketMqttClientTransport};
+
+/// `connect` text when this crate is built without feature `mqtt`.
+pub const MQTT_NOT_LINKED: &str =
+    "rumqttc is not linked; json-rpc-iot was built without feature mqtt";
+
+/// `connect` text when this crate is built without feature `amqp`.
+pub const AMQP_NOT_LINKED: &str =
+    "lapin is not linked; json-rpc-iot was built without feature amqp";
