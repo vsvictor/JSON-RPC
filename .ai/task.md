@@ -1,16 +1,32 @@
 # Завдання кодера
 
-План п’яти дір уже стоїть у дереві. Його не перегравати. Нижче одна корекція того плану і єдине відкрите завдання.
+Стан на `main` після комітів `d656f47`, `b6a2a58`, `ac8ab3f`, `59a1224`. Єдине відкрите завдання протоколу — завдання 1. Решту нижче не відкривати заново.
 
-Корекція. Кадр `"2.0"` із полем `options` лишається `-32600` `invalid_request` на декодері в `json-rpc-core`. Це не `-32005`. Код `-32005` `stream_unsupported` для `"2.0"` — це унарний виклик методу, зареєстрованого лише як потік, без поля `options`. Безсесійний розібраний `"3.0"` з `options.stream` — окремий свідок `-32005`. Декодер під тест не підганяти.
+Корекція, яка лишається чинною. Кадр `"2.0"` із полем `options` — `-32600` `invalid_request` на декодері в `json-rpc-core`. Це не `-32005`. Код `-32005` `stream_unsupported` для `"2.0"` — унарний виклик методу, зареєстрованого лише як потік, без поля `options`. Безсесійний розібраний `"3.0"` з `options.stream` — окремий свідок `-32005`. Декодер під тест не підганяти.
 
-## Закрито. Не чіпати
+## Готово
 
-- `http1`, `http3`, `coap`, `ws-coap` лишаються `OrderedDuplex`. Сесійний потік `"3.0"` і `"4.0"` — окремі JSON-рядки в одному тілі носія.
-- `json-rpc-store` видалений. Довговічний файл не повертати і не переключати на `connection_id`. Ідентифікатор HTTP/1 — лічильник `accept` у процесі.
-- Чужий ack не відкриває сокет. `read_ack_job` у core лишається. Протокольний `AckSink::send` лишається.
-- Граф: `json-rpc-callback` → `json-rpc-core`. `json-rpc-gateway` → core, transport, callback. Сервер → core, transport, macros. Перевірка — `tools/check-architecture.py`.
-- Windows, `armeabi-v7a`, fuzz-цілі, кодеки датаграм, родини `tcp` / `datagram` / `quic` / `iot` / `websockets` і `tools/phase-13-*.txt` цим завданням не чіпати.
+- Діалекти `"2.0"`, `"3.0"`, `"4.0"`. Сесія стартує з `"2.0"`. `rpc.negotiate` — запит `"2.0"`. Прапори `enable_dialect_3` і `enable_dialect_4` типово вимкнені. `StayV2` negotiate не шле.
+- Каталог із 30 носіїв. `http1`, `http3`, `coap`, `ws-coap` — `OrderedDuplex`. Сесійний потік `"3.0"` і `"4.0"` — окремі JSON-рядки в одному тілі. `Unary` лишається лише типовим значенням трейта. Таблиця є і в `json-rpc-runtime`, і на межі FFI.
+- Протокольний `ack` не є термінальною відповіддю. Transport ack лишається в датаграмному шарі. Послідовний повтор із тим самим ключем і тим самим тілом повертає кеш. Це покриває `json-rpc/tests/retry_dedup.rs`.
+- Поза профілем і вже зрізано або не вмикалось: POST чужого `ack`, заміна `stream.id` для pub/sub, `options.encrypt` і `publicKeyB64`, крейт `json-rpc-store`. `read_ack_job` лишається, сокета не відкриває.
+- Граф крейтів збігається з `tools/check-architecture.py`. `json-rpc-callback` залежить лише від core. Gateway — від core, transport, callback. Сервер — від core, transport, macros.
+- Фасад, клієнт, диспетчер, runtime, CLI, FFI, gateway, backend, `events.*`, callback і scaffolding плагіна зібрані. Core лишається без runtime. Зовнішні залежності core: `bytes`, `serde`, `serde_json`, `aes-gcm`, `sha2`.
+- Fuzz шести цілей на Linux зафіксований у `tools/phase-13-fuzz.txt` без креша. Живий Linux-прогін UDP-Lite, DCCP і SCTP — у `tools/phase-13-linux.txt`.
+
+## Не робити
+
+- Не повертати довговічний файл і не переключати його на `connection_id`. Ідентифікатор HTTP/1 — лічильник `accept` у процесі.
+- Не вмикати шифрування корисного навантаження і заміну ідентифікатора pub/sub «про запас». Окремого рішення на це немає.
+- Не ставити м’ютекс навколо всього сесійного виклику.
+- Не переводити чотири носії назад в `Unary`.
+- Не переписувати `tools/phase-13-*.txt` так, ніби Windows або `armeabi-v7a` пройшли. Цих прогонів немає: на машині нотатки Windows не було, образу `armeabi-v7a` немає, підключені пристрої — `arm64-v8a`.
+- Тексти ліцензій MIT і Apache-2.0 у дереві відсутні, хоча `Cargo.toml` називає `MIT OR Apache-2.0`. Це діра публічного релізу, не завдання диспетчера. `publish` лишається `false`.
+
+## Дрібне, окремого завдання немає
+
+- `docs/JSON-RPC-4.md` називає тест `json-rpc-core/src/params/tests.rs`. Такого файлу немає. Свідки коду storage — `json-rpc-core/src/dialect/tests.rs` (`for_dialect_keeps_v2_storage_and_remaps_v4`) і `json-rpc-core/tests/wire_profiles.rs`. Шлях виправити в тій самій правці документа, що й речення про `InFlight`.
+- Тест `http1_stays_unary_and_the_byte_streams_are_ordered` у `json-rpc-ffi` вже очікує `OrderedDuplex`. Ім'я старе, твердження чинне. У завдання 1 цей файл не входить.
 
 ## Завдання 1. Одна виконувана спроба на ключ ідемпотентності
 
@@ -31,7 +47,7 @@
 - `json-rpc-server/src/idempotency.rs` — стани одного ключа в уже наявній мапі сесії.
 - `json-rpc-server/src/lib.rs` — `cached_terminal`, `remember_terminal`, `close_session`. Точка очікування лишається там, де зараз `cached_terminal`: до `begin_id` і до `permit`.
 - Свідок у `json-rpc/tests/retry_dedup.rs` або в тестах `json-rpc-server`. Наявні `quic_retry_reuses_the_terminal_bytes_and_a_different_body_conflicts` і `session_closed_forgets_the_key` мають лишитись зеленими.
-- Одне речення в `docs/JSON-RPC-4.md` (абзац «Ідемпотентність») і одне в `docs/RETRY-SEMANTICS.md`: друга спроба з тим самим тілом, яка зайшла, поки перша ще виконується, не кличе handler і отримує ті самі термінальні байти.
+- Одне речення в `docs/JSON-RPC-4.md` (абзац «Ідемпотентність») і одне в `docs/RETRY-SEMANTICS.md`: друга спроба з тим самим тілом, яка зайшла, поки перша ще виконується, не кличе handler і отримує ті самі термінальні байти. У §4.4 того ж файлу замінити шлях `json-rpc-core/src/params/tests.rs` на два свідки з розділу «Дрібне».
 
 Інших файлів не чіпати.
 
