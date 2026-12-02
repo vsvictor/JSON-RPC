@@ -13,6 +13,7 @@
 - Граф крейтів збігається з `tools/check-architecture.py`. `json-rpc-callback` залежить лише від core. Gateway — від core, transport, callback. Сервер — від core, transport, macros.
 - Фасад, клієнт, диспетчер, runtime, CLI, FFI, gateway, backend, `events.*`, callback і scaffolding плагіна зібрані. Core лишається без runtime. Зовнішні залежності core: `bytes`, `serde`, `serde_json`, `aes-gcm`, `sha2`.
 - Fuzz шести цілей на Linux зафіксований у `tools/phase-13-fuzz.txt` без креша. Живий Linux-прогін UDP-Lite, DCCP і SCTP — у `tools/phase-13-linux.txt`.
+- Ліцензія крейтів workspace — `MIT OR Apache-2.0`. Тексти лежать у корені: `LICENSE-MIT` і `LICENSE-APACHE`. `publish` лишається `false`. Дерева у `vendor/` тримають власні ліцензії. SRT лишається MPL-2.0.
 
 ## Не робити
 
@@ -21,7 +22,6 @@
 - Не ставити м’ютекс навколо всього сесійного виклику.
 - Не переводити чотири носії назад в `Unary`.
 - Не переписувати `tools/phase-13-*.txt` так, ніби Windows або `armeabi-v7a` пройшли. Цих прогонів немає: на машині нотатки Windows не було, образу `armeabi-v7a` немає, підключені пристрої — `arm64-v8a`.
-- Тексти ліцензій MIT і Apache-2.0 у дереві відсутні, хоча `Cargo.toml` називає `MIT OR Apache-2.0`. Це діра публічного релізу, не завдання диспетчера. `publish` лишається `false`.
 
 ## Дрібне, окремого завдання немає
 
