@@ -525,6 +525,9 @@ impl RpcServer {
 
     fn close_session(&self, context: &TransportContext) {
         let session = lock(&self.state.sessions).remove(&context.connection_id);
+        // The map lock is already released. Dropping the session closes every
+        // in-flight oneshot, so waiters finish with connection_failure and do
+        // not run the handler. A later remember finds no session to recreate.
         if let Some(session) = session {
             for control in session.streams.values() {
                 control.cancel.cancel();
@@ -748,9 +751,20 @@ impl RpcServer {
         if trace.method.is_empty() {
             return self.finish_error(&trace, RpcError::invalid_request());
         }
-        if let Some(bytes) = self.cached_terminal(&trace, cache_id.as_deref()) {
-            return bytes;
+        // Keyed unary call of a stream-only method. No slot, so nobody waits on `-32030`.
+        if trace.key.is_some()
+            && matches!(
+                lookup_method(&self.state.methods, &trace.method),
+                Some(Registered::Stream(_))
+            )
+        {
+            return self.finish_error(&trace, idempotency_reason("idempotency_stream"));
         }
+        let reservation = match self.cached_terminal(&trace, cache_id.as_deref()).await {
+            Some(Gate::Done(bytes)) => return bytes,
+            Some(Gate::Lead(reservation)) => Some(reservation),
+            None => None,
+        };
         let Some(slot) = self.begin_id(scope, &trace.rpc_id) else {
             return self.finish_error(
                 &trace,
@@ -763,23 +777,26 @@ impl RpcServer {
             id: trace.rpc_id.clone(),
         };
         if trace.method == "request.cancel" {
+            // Test builds only. An open gate returns in this same poll, so
+            // `cancel_call` still runs with no production await in front of it.
+            #[cfg(test)]
+            cancel_gate::wait().await;
             self.cancel_call(scope, &params);
             drop(guard);
             let bytes = success_bytes(trace.dialect, &trace.rpc_id, Value::Null);
+            // `publish` takes the reservation. A later `Drop` must not turn this success into `-32030`.
+            publish(reservation, &bytes);
             observe::emit(&trace, None);
             return bytes;
         }
+        // Unkeyed unary call of a stream-only method. A key is refused before
+        // a slot is reserved, so this path does not publish.
         if matches!(
             lookup_method(&self.state.methods, &trace.method),
             Some(Registered::Stream(_))
         ) {
             drop(guard);
-            let error = if trace.key.is_some() {
-                idempotency_reason("idempotency_stream")
-            } else {
-                stream_unsupported(trace.dialect)
-            };
-            return self.finish_error(&trace, error);
+            return self.finish_error(&trace, stream_unsupported(trace.dialect));
         }
         let Some(_permit) = self.permit().await else {
             drop(guard);
@@ -796,64 +813,70 @@ impl RpcServer {
         match outcome {
             Ok(result) => {
                 let bytes = success_bytes(trace.dialect, &trace.rpc_id, result);
-                self.remember_terminal(&trace, cache_id.as_deref(), &bytes);
+                publish(reservation, &bytes);
                 observe::emit(&trace, None);
                 bytes
             }
             Err(error) => {
                 let code = error.code;
                 let bytes = self.failure_bytes(trace.dialect, &trace.rpc_id, error);
-                self.remember_terminal(&trace, cache_id.as_deref(), &bytes);
+                publish(reservation, &bytes);
                 observe::emit(&trace, Some(code));
                 bytes
             }
         }
     }
 
-    /// A stored terminal response, or the conflict error. `None` means the handler runs.
-    fn cached_terminal(
+    /// Stored bytes, a conflict, a full map, or the leader reservation.
+    ///
+    /// `None` means this call has no key or no live session, so the handler runs
+    /// and nothing is stored. A waiter parks here, before `begin_id` and `permit`.
+    async fn cached_terminal(
         &self,
         trace: &observe::CallTrace,
         cache_id: Option<&str>,
-    ) -> Option<Vec<u8>> {
-        let key = trace.key.as_ref()?;
-        let connection_id = cache_id?;
-        let decision = {
+    ) -> Option<Gate> {
+        let key = trace.key.clone()?;
+        let connection_id = cache_id?.to_owned();
+        let begun = {
             let mut sessions = lock(&self.state.sessions);
-            let session = sessions.get_mut(connection_id)?;
+            let Some(session) = sessions.get_mut(&connection_id) else {
+                return None;
+            };
             session
                 .idempotency
-                .decide(key, &trace.method, trace.params_raw.as_deref())
+                .begin(key.clone(), trace.method.clone(), trace.params_raw.clone())
         };
-        match decision {
-            idempotency::Decision::Miss => None,
-            idempotency::Decision::Replay(bytes) => {
+        match begun {
+            idempotency::Begin::Lead(attempt) => Some(Gate::Lead(Reservation {
+                state: Arc::clone(&self.state),
+                connection_id,
+                key,
+                attempt,
+                done: false,
+            })),
+            idempotency::Begin::Wait(waiting) => match waiting.await {
+                Ok(idempotency::Outcome::Terminal(bytes)) => {
+                    observe::emit(trace, observe::error_code(&bytes));
+                    Some(Gate::Done(bytes))
+                }
+                Ok(idempotency::Outcome::Lost) | Err(_) => Some(Gate::Done(self.finish_error(
+                    trace,
+                    RpcError::for_dialect(trace.dialect, WireKind::ConnectionFailure),
+                ))),
+            },
+            idempotency::Begin::Replay(bytes) => {
                 observe::emit(trace, observe::error_code(&bytes));
-                Some(bytes)
+                Some(Gate::Done(bytes))
             }
-            idempotency::Decision::Conflict => {
-                Some(self.finish_error(trace, idempotency_reason("idempotency_conflict")))
-            }
+            idempotency::Begin::Conflict => Some(Gate::Done(
+                self.finish_error(trace, idempotency_reason("idempotency_conflict")),
+            )),
+            idempotency::Begin::Full => Some(Gate::Done(self.finish_error(
+                trace,
+                with_reason(RpcError::internal_error(), "idempotency_full"),
+            ))),
         }
-    }
-
-    fn remember_terminal(&self, trace: &observe::CallTrace, cache_id: Option<&str>, bytes: &[u8]) {
-        let Some(key) = trace.key.clone() else {
-            return;
-        };
-        let Some(connection_id) = cache_id else {
-            return;
-        };
-        let mut sessions = lock(&self.state.sessions);
-        let Some(session) = sessions.get_mut(connection_id) else {
-            return;
-        };
-        session.idempotency.remember(
-            key,
-            trace.method.clone(),
-            trace.params_raw.clone(),
-            bytes.to_vec(),
-        );
     }
 
     fn finish_error(&self, trace: &observe::CallTrace, error: RpcError) -> Vec<u8> {
@@ -1340,6 +1363,58 @@ fn idempotency_reason(reason: &'static str) -> RpcError {
     with_reason(RpcError::invalid_params(), reason)
 }
 
+enum Gate {
+    Done(Vec<u8>),
+    Lead(Reservation),
+}
+
+/// Owns one in-flight attempt. Drop without `remember` cancels it and wakes waiters.
+struct Reservation {
+    state: Arc<State>,
+    connection_id: String,
+    key: IdempotencyKey,
+    attempt: u64,
+    done: bool,
+}
+
+impl Reservation {
+    fn remember(mut self, bytes: Vec<u8>) {
+        self.done = true;
+        let waiters = {
+            let mut sessions = lock(&self.state.sessions);
+            let Some(session) = sessions.get_mut(&self.connection_id) else {
+                return;
+            };
+            session
+                .idempotency
+                .finish(&self.key, self.attempt, bytes.clone())
+        };
+        idempotency::deliver(waiters, idempotency::Outcome::Terminal(bytes));
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let waiters = {
+            let mut sessions = lock(&self.state.sessions);
+            let Some(session) = sessions.get_mut(&self.connection_id) else {
+                return;
+            };
+            session.idempotency.abandon(&self.key, self.attempt)
+        };
+        idempotency::deliver(waiters, idempotency::Outcome::Lost);
+    }
+}
+
+fn publish(reservation: Option<Reservation>, bytes: &[u8]) {
+    if let Some(reservation) = reservation {
+        reservation.remember(bytes.to_vec());
+    }
+}
+
 /// Historical storage and rate-limit errors carry no `data`. Rewrite them for the reply dialect.
 fn adapt_application_error(dialect: Dialect, error: RpcError) -> RpcError {
     let kind = match (error.code, error.data.is_none()) {
@@ -1663,6 +1738,90 @@ fn intersect_features(client: FeatureSet) -> Vec<&'static str> {
     .filter(|feature| client.contains(*feature) && SERVER_FEATURES.contains(feature))
     .map(Feature::as_str)
     .collect()
+}
+
+#[cfg(test)]
+mod cancel_gate {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
+    static OPEN: AtomicBool = AtomicBool::new(true);
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static WAKE: Notify = Notify::const_new();
+
+    /// One test closes the gate at a time. Held until parked callers have left `wait`.
+    pub(crate) struct Turn;
+
+    pub(crate) fn turn() -> Turn {
+        while BUSY.swap(true, Ordering::AcqRel) {
+            std::thread::yield_now();
+        }
+        Turn
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+
+    /// Closes the cancel gate until dropped, including when the witness panics.
+    pub(crate) struct Closed;
+
+    impl Closed {
+        pub(crate) fn new() -> Self {
+            OPEN.store(false, Ordering::Release);
+            Self
+        }
+    }
+
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            OPEN.store(true, Ordering::Release);
+            // Every parked caller. `notify_waiters` does not store a permit.
+            WAKE.notify_waiters();
+        }
+    }
+
+    /// Callers parked on a closed gate. Zero while the gate is open.
+    pub(crate) fn held() -> usize {
+        HELD.load(Ordering::Acquire)
+    }
+
+    /// Decrements [`HELD`] if the caller future is dropped while parked.
+    struct Holding;
+
+    impl Holding {
+        fn arm() -> Self {
+            HELD.fetch_add(1, Ordering::Release);
+            Self
+        }
+    }
+
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            HELD.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Parks only while [`Closed`] is alive. An open gate does not poll `WAKE`.
+    pub(crate) async fn wait() {
+        loop {
+            if OPEN.load(Ordering::Acquire) {
+                return;
+            }
+            // Creation subscribes to `notify_waiters` before this task parks.
+            let notified = WAKE.notified();
+            // A release between the first load and this one stores no permit.
+            if OPEN.load(Ordering::Acquire) {
+                return;
+            }
+            let _holding = Holding::arm();
+            notified.await;
+        }
+    }
 }
 
 #[cfg(test)]

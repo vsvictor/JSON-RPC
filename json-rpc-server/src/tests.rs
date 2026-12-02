@@ -1618,6 +1618,249 @@ fn non_null_rejects_null_and_keeps_other_json() {
     assert_eq!(parsed.value.into_inner(), json!(0));
 }
 
+struct StreamStop(Arc<AtomicUsize>);
+
+impl Drop for StreamStop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn finish_stream(server: RpcServer, context: TransportContext, body: &'static str) {
+    let (egress, _frames) = Egress::channel(4);
+    let outcome = SessionProtocol::on_message(&server, body.as_bytes(), &egress, &context)
+        .await
+        .expect("session");
+    assert!(outcome.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_cancel_gate_holds_the_leader_before_cancel() {
+    let _turn = super::cancel_gate::turn();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    let entered_handler = Arc::clone(&entered);
+    let stops_handler = Arc::clone(&stops);
+    server
+        .register_stream("logs", move |_params, sink| {
+            let entered_handler = Arc::clone(&entered_handler);
+            let stops_handler = Arc::clone(&stops_handler);
+            async move {
+                let _stop = StreamStop(stops_handler);
+                let out = sink.accept().await.expect("accept");
+                entered_handler.fetch_add(1, Ordering::SeqCst);
+                out.cancellation().cancelled().await;
+            }
+        })
+        .expect("register stream");
+    let context = context("cancel-gate");
+    server.session_opened(&context);
+    let plain = session_response(
+        &server,
+        &context,
+        br#"{"jsonrpc":"3.0","method":"logs","params":{},"id":9}"#,
+    )
+    .await;
+    assert_eq!(plain["error"]["code"], -32005);
+    assert_eq!(plain["error"]["data"]["reason"], "stream_unsupported");
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+
+    let stream = tokio::spawn(finish_stream(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":7,"options":{"stream":true}}"#,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while entered.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stream entered");
+
+    let gate = super::cancel_gate::Closed::new();
+    let leader_server = server.clone();
+    let leader_context = context.clone();
+    let leader = tokio::spawn(async move {
+        session_response(
+            &leader_server,
+            &leader_context,
+            br#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":1,"options":{"idempotencyKey":"retry-1"}}"#,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while super::cancel_gate::held() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("leader held");
+    assert_eq!(
+        stops.load(Ordering::SeqCst),
+        0,
+        "cancel ran before the waiter"
+    );
+    assert!(!leader.is_finished(), "leader finished before the waiter");
+
+    let waiter_server = server.clone();
+    let waiter_context = context.clone();
+    let mut waiter = tokio::spawn(async move {
+        session_response(
+            &waiter_server,
+            &waiter_context,
+            br#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":2,"options":{"idempotencyKey":"retry-1"}}"#,
+        )
+        .await
+    });
+    for _ in 0..64 {
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("waiter finished while the gate is closed"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(stops.load(Ordering::SeqCst), 0, "cancel ran before release");
+    assert!(!leader.is_finished(), "leader finished before release");
+    assert!(!waiter.is_finished(), "waiter finished before release");
+    drop(gate);
+
+    let first = leader.await.expect("leader");
+    let second = waiter.await.expect("waiter");
+    assert_eq!(first["result"], Value::Null);
+    assert!(first.get("error").is_none());
+    assert_eq!(second, first);
+    stream.await.expect("stream");
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+    let stream = tokio::spawn(finish_stream(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":7,"options":{"stream":true}}"#,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while entered.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement entered");
+    let third = session_response(
+        &server,
+        &context,
+        br#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":1,"options":{"idempotencyKey":"retry-1"}}"#,
+    )
+    .await;
+    assert_eq!(third, first);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+    server.session_closed(&context);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stops.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement cancelled by session close");
+    stream.await.expect("replacement");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_cancel_gate_releases_both_waiters() {
+    let _turn = super::cancel_gate::turn();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    let entered_handler = Arc::clone(&entered);
+    let stops_handler = Arc::clone(&stops);
+    server
+        .register_stream("logs", move |_params, sink| {
+            let entered_handler = Arc::clone(&entered_handler);
+            let stops_handler = Arc::clone(&stops_handler);
+            async move {
+                let _stop = StreamStop(stops_handler);
+                let out = sink.accept().await.expect("accept");
+                entered_handler.fetch_add(1, Ordering::SeqCst);
+                out.cancellation().cancelled().await;
+            }
+        })
+        .expect("register stream");
+    let context = context("cancel-gate-both");
+    server.session_opened(&context);
+    let stream = tokio::spawn(finish_stream(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":7,"options":{"stream":true}}"#,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while entered.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stream entered");
+
+    let gate = super::cancel_gate::Closed::new();
+    let keyed_server = server.clone();
+    let keyed_context = context.clone();
+    let mut keyed = tokio::spawn(async move {
+        session_response(
+            &keyed_server,
+            &keyed_context,
+            br#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":1,"options":{"idempotencyKey":"gate-a"}}"#,
+        )
+        .await
+    });
+    let plain_server = server.clone();
+    let plain_context = context.clone();
+    let mut plain = tokio::spawn(async move {
+        session_response(
+            &plain_server,
+            &plain_context,
+            br#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":2}"#,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while super::cancel_gate::held() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both held");
+    assert_eq!(stops.load(Ordering::SeqCst), 0, "cancel ran before release");
+    assert!(!keyed.is_finished(), "keyed cancel finished before release");
+    assert!(
+        !plain.is_finished(),
+        "unkeyed cancel finished before release"
+    );
+    drop(gate);
+
+    let keyed_done = tokio::time::timeout(Duration::from_secs(2), &mut keyed).await;
+    let plain_done = tokio::time::timeout(Duration::from_secs(2), &mut plain).await;
+    if keyed_done.is_err() || plain_done.is_err() {
+        keyed.abort();
+        plain.abort();
+        panic!("request.cancel stayed on the gate");
+    }
+    let keyed = keyed_done.expect("keyed").expect("keyed join");
+    let plain = plain_done.expect("plain").expect("plain join");
+    assert_eq!(keyed["id"], 1);
+    assert_eq!(keyed["result"], Value::Null);
+    assert!(keyed.get("error").is_none());
+    assert_eq!(plain["id"], 2);
+    assert_eq!(plain["result"], Value::Null);
+    assert!(plain.get("error").is_none());
+    assert_eq!(super::cancel_gate::held(), 0);
+    stream.await.expect("stream");
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn keep_null_preserves_a_present_null() {
     let missing: KeptNull = serde_json::from_value(json!({})).unwrap();

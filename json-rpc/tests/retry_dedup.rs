@@ -2,13 +2,17 @@
 
 use std::{
     net::UdpSocket,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use bytes::Bytes;
 use json_rpc::{
-    Egress, JsonRpcProtocol, RpcClientTransport, RpcServer, SessionProtocol, TransportContext,
+    Egress, JsonRpcProtocol, RpcClientTransport, RpcError, RpcServer, SessionProtocol,
+    TransportContext,
 };
 use json_rpc_quic::{QUIC_ALPN, QuicClientTransport, QuicProfile, apply_quic_profile, serve};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -127,6 +131,315 @@ async fn session_closed_forgets_the_key() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn overlapped_same_body_runs_the_handler_once() {
+    let _dispatch = enter_dispatch();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate, gate_rx) = tokio::sync::watch::channel(false);
+    let server = blocking_server(Arc::clone(&calls), gate_rx, json!("leader"));
+    let context = session_context("overlap-same");
+    server.session_opened(&context);
+    let leader = tokio::spawn(session_task(server.clone(), context.clone(), SAME));
+    wait_until(&calls, 1).await;
+    let mut waiter = tokio::spawn(session_task(server.clone(), context, AGAIN));
+    for _ in 0..64 {
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("waiter finished while the leader is still inside the handler"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate.send(true).expect("release");
+    let first = leader.await.expect("leader");
+    let second = waiter.await.expect("waiter");
+    assert_eq!(first["result"], "leader");
+    assert_eq!(second, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapped_handler_error_is_replayed() {
+    let _dispatch = enter_dispatch();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate, gate_rx) = tokio::sync::watch::channel(false);
+    let server = blocking_error(Arc::clone(&calls), gate_rx);
+    let context = session_context("overlap-error");
+    server.session_opened(&context);
+    let leader = tokio::spawn(session_task(server.clone(), context.clone(), SAME));
+    wait_until(&calls, 1).await;
+    let mut waiter = tokio::spawn(session_task(server.clone(), context.clone(), AGAIN));
+    for _ in 0..64 {
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("waiter finished while the leader is still inside the handler"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate.send(true).expect("release");
+    let first = leader.await.expect("leader");
+    let second = waiter.await.expect("waiter");
+    assert_eq!(first["error"]["code"], -32603);
+    assert_eq!(first["error"]["data"]["reason"], "handler_failed");
+    assert!(first.get("result").is_none());
+    assert_eq!(second, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let replay = session_response(&server, &context, SAME.as_bytes()).await;
+    assert_eq!(replay, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapped_different_body_conflicts_and_a_later_retry_replays() {
+    let _dispatch = enter_dispatch();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate, gate_rx) = tokio::sync::watch::channel(false);
+    let server = blocking_server(Arc::clone(&calls), gate_rx, json!("leader"));
+    let context = session_context("overlap-conflict");
+    server.session_opened(&context);
+    let leader = tokio::spawn(session_task(server.clone(), context.clone(), SAME));
+    wait_until(&calls, 1).await;
+    let conflict = tokio::time::timeout(
+        Duration::from_secs(2),
+        session_task(server.clone(), context.clone(), OTHER),
+    )
+    .await
+    .expect("conflict waited for the leader");
+    assert_eq!(conflict["error"]["code"], -32602);
+    assert_eq!(conflict["error"]["data"]["reason"], "idempotency_conflict");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate.send(true).expect("release");
+    let first = leader.await.expect("leader");
+    assert_eq!(first["result"], "leader");
+    let replay = session_response(&server, &context, AGAIN.as_bytes()).await;
+    assert_eq!(replay, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_closed_wakes_the_waiter_without_running_the_handler() {
+    let _dispatch = enter_dispatch();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate, gate_rx) = tokio::sync::watch::channel(false);
+    let server = blocking_server(Arc::clone(&calls), gate_rx, json!("leader"));
+    let context = session_context("overlap-close");
+    server.session_opened(&context);
+    let leader = tokio::spawn(session_task(server.clone(), context.clone(), SAME));
+    wait_until(&calls, 1).await;
+    let mut waiter = tokio::spawn(session_task(server.clone(), context.clone(), AGAIN));
+    for _ in 0..64 {
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("waiter finished before session_closed"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    server.session_closed(&context);
+    let woken = waiter.await.expect("waiter");
+    assert_eq!(woken["error"]["code"], -32030);
+    assert_eq!(woken["error"]["data"]["reason"], "connection_failure");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate.send(true).expect("release");
+    let first = leader.await.expect("leader");
+    assert_eq!(first["result"], "leader");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let after_close = session_response(&server, &context, SAME.as_bytes()).await;
+    assert_eq!(after_close["result"], "leader");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn calls_without_a_key_both_run_the_handler() {
+    let _dispatch = enter_dispatch();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate, gate_rx) = tokio::sync::watch::channel(false);
+    let server = blocking_server(Arc::clone(&calls), gate_rx, json!("ran"));
+    let context = session_context("no-key");
+    server.session_opened(&context);
+    let first = tokio::spawn(session_task(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":1}"#,
+    ));
+    let second = tokio::spawn(session_task(
+        server,
+        context,
+        r#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2}"#,
+    ));
+    wait_until(&calls, 2).await;
+    gate.send(true).expect("release");
+    let first = first.await.expect("first");
+    let second = second.await.expect("second");
+    assert_eq!(first["result"], "ran");
+    assert_eq!(second["result"], "ran");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapped_cancel_publishes_the_null_result() {
+    let _dispatch = enter_dispatch();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    let entered_handler = Arc::clone(&entered);
+    let stops_handler = Arc::clone(&stops);
+    server
+        .register_stream("logs", move |_params, sink| {
+            let entered_handler = Arc::clone(&entered_handler);
+            let stops_handler = Arc::clone(&stops_handler);
+            async move {
+                let _stop = StopCount(stops_handler);
+                let out = sink.accept().await.expect("accept");
+                entered_handler.fetch_add(1, Ordering::SeqCst);
+                out.cancellation().cancelled().await;
+            }
+        })
+        .expect("register stream");
+    let context = session_context("overlap-cancel");
+    server.session_opened(&context);
+    let plain = session_response(
+        &server,
+        &context,
+        br#"{"jsonrpc":"3.0","method":"logs","params":{},"id":9}"#,
+    )
+    .await;
+    assert_eq!(plain["error"]["code"], -32005);
+    assert_eq!(plain["error"]["data"]["reason"], "stream_unsupported");
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+    let stream = tokio::spawn(drive_stream(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":7,"options":{"stream":true}}"#,
+    ));
+    wait_until(&entered, 1).await;
+    let leader = tokio::spawn(session_task(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":1,"options":{"idempotencyKey":"retry-1"}}"#,
+    ));
+    let waiter = tokio::spawn(session_task(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":2,"options":{"idempotencyKey":"retry-1"}}"#,
+    ));
+    let first = leader.await.expect("leader");
+    let second = waiter.await.expect("waiter");
+    assert_eq!(first["result"], Value::Null);
+    assert!(first.get("error").is_none());
+    assert_eq!(second, first);
+    assert!(stream.await.expect("stream").is_none());
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+    let stream = tokio::spawn(drive_stream(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":7,"options":{"stream":true}}"#,
+    ));
+    wait_until(&entered, 2).await;
+    let third = session_response(
+        &server,
+        &context,
+        br#"{"jsonrpc":"3.0","method":"request.cancel","params":{"id":7},"id":1,"options":{"idempotencyKey":"retry-1"}}"#,
+    )
+    .await;
+    assert_eq!(third, first);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+    server.session_closed(&context);
+    wait_until(&stops, 2).await;
+    assert!(stream.await.expect("replacement").is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unary_stream_method_with_a_key_takes_no_slot() {
+    let _dispatch = enter_dispatch();
+    let streams = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    let recorded_streams = Arc::clone(&streams);
+    server
+        .register_stream("logs", move |_params, sink| {
+            let recorded_streams = Arc::clone(&recorded_streams);
+            async move {
+                recorded_streams.fetch_add(1, Ordering::SeqCst);
+                let _ = sink.accept().await;
+            }
+        })
+        .expect("register stream");
+    let recorded_calls = Arc::clone(&calls);
+    server
+        .register("charge", move |_params| {
+            let recorded_calls = Arc::clone(&recorded_calls);
+            async move {
+                recorded_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!("ok"))
+            }
+        })
+        .expect("register");
+    let context = session_context("stream-key");
+    server.session_opened(&context);
+    let mut stored = Vec::with_capacity(1024);
+    for index in 0..1024 {
+        let body = format!(
+            r#"{{"jsonrpc":"3.0","method":"charge","params":{{"n":{index}}},"id":1,"options":{{"idempotencyKey":"k{index}"}}}}"#
+        );
+        let response = session_response(&server, &context, body.as_bytes()).await;
+        assert_eq!(response["result"], "ok");
+        stored.push(body);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1024);
+
+    let first = tokio::spawn(session_task(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":1,"options":{"idempotencyKey":"slot"}}"#,
+    ));
+    let second = tokio::spawn(session_task(
+        server.clone(),
+        context.clone(),
+        r#"{"jsonrpc":"3.0","method":"logs","params":{},"id":2,"options":{"idempotencyKey":"slot"}}"#,
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("first waited on a slot")
+        .expect("first");
+    let second = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second waited on a slot")
+        .expect("second");
+    assert_eq!(first["id"], 1);
+    assert_eq!(second["id"], 2);
+    assert_eq!(first["error"]["code"], -32602);
+    assert_eq!(first["error"]["data"]["reason"], "idempotency_stream");
+    assert_eq!(second["error"]["code"], -32602);
+    assert_eq!(second["error"]["data"]["reason"], "idempotency_stream");
+    assert_eq!(streams.load(Ordering::SeqCst), 0);
+
+    for body in &stored {
+        let response = session_response(&server, &context, body.as_bytes()).await;
+        assert_eq!(response["result"], "ok");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1024);
+    let charge = tokio::time::timeout(
+        Duration::from_secs(2),
+        session_response(
+            &server,
+            &context,
+            br#"{"jsonrpc":"3.0","method":"charge","params":{"n":0},"id":3,"options":{"idempotencyKey":"slot"}}"#,
+        ),
+    )
+    .await
+    .expect("charge waited on the stream key");
+    assert_eq!(charge["result"], "ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1025);
+    assert_eq!(streams.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn debug_log_keeps_method_and_id_and_redacts_before_truncation() {
     let _dispatch = enter_dispatch();
     let password = "PWSECRET".repeat(80);
@@ -180,6 +493,97 @@ async fn debug_log_keeps_method_and_id_and_redacts_before_truncation() {
     assert!(!info_text.contains("PWSECRET"), "{info_text}");
     assert!(!info_text.contains("TKSECRET"), "{info_text}");
     assert!(!info_text.contains(&note[..64]), "{info_text}");
+}
+
+fn session_context(id: &str) -> TransportContext {
+    TransportContext {
+        transport: "quic".to_owned(),
+        connection_id: id.to_owned(),
+    }
+}
+
+fn blocking_server(
+    calls: Arc<AtomicUsize>,
+    gate_rx: tokio::sync::watch::Receiver<bool>,
+    result: Value,
+) -> RpcServer {
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    server
+        .register("charge", move |_params| {
+            let calls = Arc::clone(&calls);
+            let mut gate_rx = gate_rx.clone();
+            let result = result.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                while !*gate_rx.borrow() {
+                    if gate_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(result)
+            }
+        })
+        .expect("register");
+    server
+}
+
+fn blocking_error(
+    calls: Arc<AtomicUsize>,
+    gate_rx: tokio::sync::watch::Receiver<bool>,
+) -> RpcServer {
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    server
+        .register("charge", move |_params| {
+            let calls = Arc::clone(&calls);
+            let mut gate_rx = gate_rx.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                while !*gate_rx.borrow() {
+                    if gate_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Err(RpcError::internal_error().with_data(json!({ "reason": "handler_failed" })))
+            }
+        })
+        .expect("register");
+    server
+}
+
+async fn wait_until(calls: &AtomicUsize, target: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < target {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("handler entered {target} times"));
+}
+
+async fn session_task(server: RpcServer, context: TransportContext, body: &str) -> Value {
+    session_response(&server, &context, body.as_bytes()).await
+}
+
+async fn drive_stream(
+    server: RpcServer,
+    context: TransportContext,
+    body: &'static str,
+) -> Option<Bytes> {
+    let (egress, _frames) = Egress::channel(4);
+    SessionProtocol::on_message(&server, body.as_bytes(), &egress, &context)
+        .await
+        .expect("session")
+}
+
+/// Counts one stream handler that has ended, including cancellation.
+struct StopCount(Arc<AtomicUsize>);
+
+impl Drop for StopCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 async fn session_response(server: &RpcServer, context: &TransportContext, body: &[u8]) -> Value {
