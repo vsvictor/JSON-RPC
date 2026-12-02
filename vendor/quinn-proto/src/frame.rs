@@ -164,9 +164,6 @@ pub(crate) enum Frame {
     AckFrequency(AckFrequency),
     ImmediateAck,
     HandshakeDone,
-    /// RFC 10069 multipath frame. Carried only in 1-RTT. Path 0 stays the
-    /// JSON-RPC stream.
-    Multipath { type_id: u64, path_id: u64 },
 }
 
 impl Frame {
@@ -208,7 +205,6 @@ impl Frame {
             AckFrequency(_) => FrameType::ACK_FREQUENCY,
             ImmediateAck => FrameType::IMMEDIATE_ACK,
             HandshakeDone => FrameType::HANDSHAKE_DONE,
-            Multipath { type_id, .. } => FrameType(type_id),
         }
     }
 
@@ -699,7 +695,6 @@ impl Iter {
                 reordering_threshold: self.bytes.get()?,
             }),
             FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
-            ty if is_multipath_frame(ty.0) => read_multipath(ty.0, &mut self.bytes)?,
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {
@@ -766,67 +761,7 @@ impl From<InvalidFrame> for TransportError {
     }
 }
 
-/// Validate exactly `n` ACK ranges in `buf` and return the number of bytes they cover
-fn is_multipath_frame(ty: u64) -> bool {
-    matches!(
-        ty,
-        0x3e | 0x3f | 0x3e75 | 0x3e76 | 0x3e77 | 0x3e78 | 0x3e79 | 0x3e7a | 0x3e7b | 0x3e7c
-    )
-}
-
-fn read_multipath(ty: u64, bytes: &mut Bytes) -> Result<Frame, IterErr> {
-    let path_id = match ty {
-        0x3e | 0x3f => {
-            let path_id = bytes.get_var()?;
-            let largest = bytes.get_var()?;
-            let _delay = bytes.get_var()?;
-            let extra = bytes.get_var()? as usize;
-            let n = scan_ack_blocks(bytes, largest, extra)?;
-            bytes.advance(n);
-            if ty == 0x3f {
-                let _ect0 = bytes.get_var()?;
-                let _ect1 = bytes.get_var()?;
-                let _ce = bytes.get_var()?;
-            }
-            path_id
-        }
-        0x3e75 | 0x3e76 | 0x3e77 | 0x3e79 => {
-            let path_id = bytes.get_var()?;
-            let _second = bytes.get_var()?;
-            path_id
-        }
-        0x3e78 => {
-            let path_id = bytes.get_var()?;
-            let sequence = bytes.get_var()?;
-            let retire_prior_to = bytes.get_var()?;
-            if retire_prior_to > sequence {
-                return Err(IterErr::Malformed);
-            }
-            let length = bytes.get::<u8>()? as usize;
-            if length == 0 || length > MAX_CID_SIZE || length > bytes.remaining() {
-                return Err(IterErr::Malformed);
-            }
-            bytes.advance(length);
-            if bytes.remaining() < RESET_TOKEN_SIZE {
-                return Err(IterErr::UnexpectedEnd);
-            }
-            bytes.advance(RESET_TOKEN_SIZE);
-            path_id
-        }
-        0x3e7a | 0x3e7b => bytes.get_var()?,
-        0x3e7c => {
-            let path_id = bytes.get_var()?;
-            let _next = bytes.get_var()?;
-            path_id
-        }
-        _ => return Err(IterErr::InvalidFrameId),
-    };
-    Ok(Frame::Multipath {
-        type_id: ty,
-        path_id,
-    })
-}
-
+/// Validate exactly `n` ACK ranges in `buf` and return the number of bytes they cover.
 fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: usize) -> Result<usize, IterErr> {
     let total_len = buf.remaining();
     let first_block = buf.get_var()?;
@@ -1069,5 +1004,22 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    #[test]
+    fn multipath_frame_types_are_an_unknown_frame() {
+        for ty in [
+            0x3e, 0x3f, 0x3e75, 0x3e76, 0x3e77, 0x3e78, 0x3e79, 0x3e7a, 0x3e7b, 0x3e7c,
+        ] {
+            let mut buf = Vec::new();
+            FrameType(ty).encode(&mut buf);
+            let err = Iter::new(Bytes::from(buf))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.reason, "invalid frame ID");
+            assert_eq!(err.ty, Some(FrameType(ty)));
+        }
     }
 }

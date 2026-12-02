@@ -444,11 +444,9 @@ async fn start_extra(
             datagram(json_rpc_datagram::serve_ws_udplite(addr, Arc::clone(server)).await)
         }
         TransportKind::Dccp => {
-            reject_substituted_dccp()?;
             datagram(json_rpc_datagram::serve_dccp(addr, Arc::clone(server)).await)
         }
         TransportKind::WebSocketDccp => {
-            reject_substituted_dccp()?;
             datagram(json_rpc_datagram::serve_ws_dccp(addr, Arc::clone(server)).await)
         }
         TransportKind::Sctp => {
@@ -497,23 +495,6 @@ async fn start_extra(
 fn dccp_name_skipped(kind: TransportKind, message: &str) -> bool {
     matches!(kind, TransportKind::Dccp | TransportKind::WebSocketDccp)
         && message == json_rpc_datagram::DCCP_UNAVAILABLE
-}
-
-/// The macOS test substitutes this text before `serve_dccp`. Production
-/// returns `Ok` and opens the kernel socket on Linux and Android, or the
-/// portable UDP socket on macOS and Windows.
-fn reject_substituted_dccp() -> Result<(), ListenError> {
-    #[cfg(test)]
-    if let Some(message) = DCCP_REFUSAL.with(|cell| cell.get()) {
-        return Err(ListenError::new(message));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-thread_local! {
-    static DCCP_REFUSAL: std::cell::Cell<Option<&'static str>> =
-        const { std::cell::Cell::new(None) };
 }
 
 fn datagram(
@@ -611,94 +592,107 @@ impl ExtraListener {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{Ipv4Addr, SocketAddr},
-        sync::Arc,
-    };
-
-    use json_rpc_server::RpcServer;
-
-    use super::{DCCP_REFUSAL, ListenPlan, listen, prepare_pem};
     use crate::TransportKind;
 
-    struct Guard;
-
-    impl Guard {
-        fn arm(message: &'static str) -> Self {
-            DCCP_REFUSAL.with(|cell| cell.set(Some(message)));
-            Self
-        }
+    #[test]
+    fn dccp_unavailable_is_the_only_skipped_text() {
+        assert!(super::dccp_name_skipped(
+            TransportKind::Dccp,
+            json_rpc_datagram::DCCP_UNAVAILABLE
+        ));
+        assert!(super::dccp_name_skipped(
+            TransportKind::WebSocketDccp,
+            json_rpc_datagram::DCCP_UNAVAILABLE
+        ));
+        assert!(!super::dccp_name_skipped(
+            TransportKind::Dccp,
+            "Permission denied (os error 13)"
+        ));
+        assert!(!super::dccp_name_skipped(
+            TransportKind::Udp,
+            json_rpc_datagram::DCCP_UNAVAILABLE
+        ));
+        assert!(!super::dccp_name_skipped(
+            TransportKind::UdpLite,
+            json_rpc_datagram::UDP_LITE_UNAVAILABLE
+        ));
     }
 
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            DCCP_REFUSAL.with(|cell| cell.set(None));
-        }
-    }
-
-    fn loopback() -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-    }
-
-    fn plan(extras: Vec<(TransportKind, SocketAddr)>) -> ListenPlan {
-        let address = loopback();
-        ListenPlan {
-            tcp: address,
-            udp: address,
-            tls: address,
-            quic: address,
-            extras,
-            srt_passphrase: None,
-        }
-    }
-
-    fn crypto() -> super::PreparedCrypto {
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        prepare_pem(
-            identity.cert.pem().as_bytes(),
-            identity.key_pair.serialize_pem().as_bytes(),
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn dccp_refusal_leaves_the_sibling_listener() {
-        let _guard = Guard::arm(json_rpc_datagram::DCCP_UNAVAILABLE);
-        let server = Arc::new(RpcServer::new());
-        let handle = listen(
-            server,
-            plan(vec![
-                (TransportKind::Dccp, loopback()),
-                (TransportKind::WebSocketDccp, loopback()),
-            ]),
-            crypto(),
-        )
-        .await
-        .unwrap();
-        assert_ne!(handle.tcp_addr().port(), 0);
-        assert_ne!(handle.udp_addr().port(), 0);
-        assert!(handle.listener_addr(TransportKind::Dccp).is_none());
-        assert!(handle.listener_addr(TransportKind::WebSocketDccp).is_none());
-        handle.close().await;
-    }
-
-    #[tokio::test]
-    async fn dccp_refusal_with_another_text_stops_the_set() {
-        let _guard = Guard::arm("Permission denied (os error 13)");
-        let server = Arc::new(RpcServer::new());
-        let started = listen(
-            server,
-            plan(vec![(TransportKind::Dccp, loopback())]),
-            crypto(),
-        )
-        .await;
-        let error = match started {
-            Ok(handle) => {
-                handle.close().await;
-                panic!("another DCCP error kept the listeners");
-            }
-            Err(error) => error,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    mod refusal {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::Arc,
         };
-        assert_eq!(error.to_string(), "Permission denied (os error 13)");
+
+        use json_rpc_server::RpcServer;
+
+        use super::super::{ListenPlan, listen, prepare_pem};
+        use crate::TransportKind;
+
+        fn loopback() -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        }
+
+        fn plan(extras: Vec<(TransportKind, SocketAddr)>) -> ListenPlan {
+            let address = loopback();
+            ListenPlan {
+                tcp: address,
+                udp: address,
+                tls: address,
+                quic: address,
+                extras,
+                srt_passphrase: None,
+            }
+        }
+
+        fn crypto() -> super::super::PreparedCrypto {
+            let identity =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            prepare_pem(
+                identity.cert.pem().as_bytes(),
+                identity.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn dccp_refusal_leaves_the_sibling_listener() {
+            let server = Arc::new(RpcServer::new());
+            let handle = listen(
+                server,
+                plan(vec![
+                    (TransportKind::Dccp, loopback()),
+                    (TransportKind::WebSocketDccp, loopback()),
+                ]),
+                crypto(),
+            )
+            .await
+            .unwrap();
+            assert_ne!(handle.tcp_addr().port(), 0);
+            assert_ne!(handle.udp_addr().port(), 0);
+            assert!(handle.listener_addr(TransportKind::Dccp).is_none());
+            assert!(handle.listener_addr(TransportKind::WebSocketDccp).is_none());
+            handle.close().await;
+        }
+
+        #[tokio::test]
+        async fn udplite_refusal_stops_the_set() {
+            let server = Arc::new(RpcServer::new());
+            let started = listen(
+                server,
+                plan(vec![(TransportKind::UdpLite, loopback())]),
+                crypto(),
+            )
+            .await;
+            let error = match started {
+                Ok(handle) => {
+                    handle.close().await;
+                    panic!("udplite kept the listeners");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(error.to_string(), json_rpc_datagram::UDP_LITE_UNAVAILABLE);
+        }
     }
 }

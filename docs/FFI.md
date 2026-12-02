@@ -40,7 +40,6 @@ fn request_observed(
 
 ## Носії
 
-Linux і Android лишають сокет ядра для UDP-Lite і DCCP. macOS і Windows лишають
-носій крейта.
+UDP-Lite і DCCP доступні лише на Linux і Android, як `sctp`.
 
 `sctp` і `ws-sctp` доступні лише на Linux і Android.

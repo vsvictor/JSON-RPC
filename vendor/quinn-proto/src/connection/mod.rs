@@ -247,16 +247,6 @@ pub struct Connection {
     version: u32,
     /// Version of the client's first flight. Stays put when `version` changes.
     original_version: u32,
-    /// RFC 10069 path 1. The socket is local. JSON-RPC stays on path 0.
-    path_one: Option<PathOne>,
-}
-
-struct PathOne {
-    socket: std::net::UdpSocket,
-    next_packet_number: u64,
-    largest_acked: Option<u64>,
-    lost_packets: u64,
-    cwnd: u64,
 }
 
 impl Connection {
@@ -376,7 +366,6 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
             original_version: version,
-            path_one: None,
         };
         if path_validated {
             this.on_path_validated();
@@ -2822,8 +2811,7 @@ impl Connection {
             if packet.header.is_0rtt() {
                 match frame {
                     Frame::Crypto(_)
-                    | Frame::Close(Close::Application(_))
-                    | Frame::Multipath { .. } => {
+                    | Frame::Close(Close::Application(_)) => {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "illegal frame type in 0-RTT",
                         ));
@@ -3044,9 +3032,6 @@ impl Connection {
                     self.spaces[SpaceId::Data]
                         .pending_acks
                         .set_immediate_ack_required();
-                }
-                Frame::Multipath { type_id, path_id } => {
-                    let _ = (type_id, path_id);
                 }
                 Frame::HandshakeDone => {
                     if self.side.is_server() {
@@ -3603,42 +3588,12 @@ impl Connection {
         Ok(())
     }
 
+    /// Path 1 stays closed. A successful profile does not send `initial_max_path_id`.
     fn open_path_one(&mut self) {
-        let Some(local) = self.config.initial_max_path_id else {
-            return;
-        };
-        let Some(peer) = self.peer_params.initial_max_path_id else {
-            return;
-        };
-        if local.0 == 0 || peer.0 == 0 || self.path_one.is_some() {
-            return;
-        }
-        let bind_to = match self.path.remote {
-            SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-            SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
-        };
-        let Ok(socket) = std::net::UdpSocket::bind(bind_to) else {
-            return;
-        };
-        let _ = socket.set_nonblocking(true);
-        self.path_one = Some(PathOne {
-            socket,
-            next_packet_number: 0,
-            largest_acked: None,
-            lost_packets: 0,
-            cwnd: u64::from(self.config.initial_mtu).saturating_mul(10),
-        });
-        if let Some(path) = self.path_one.as_ref() {
-            let local = path.socket.local_addr().ok();
-            trace!(
-                ?local,
-                pn = path.next_packet_number,
-                lost = path.lost_packets,
-                acked = ?path.largest_acked,
-                cwnd = path.cwnd,
-                "path 1 is open and stays idle"
-            );
-        }
+        let _ = (
+            self.config.initial_max_path_id,
+            self.peer_params.initial_max_path_id,
+        );
     }
 
     fn set_peer_params(&mut self, params: TransportParameters) {

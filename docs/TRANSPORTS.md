@@ -35,4 +35,6 @@
 | `ws-udplite` | `UnorderedDuplex` |
 | `ws-dccp` | `UnorderedDuplex` |
 
+`udplite`, `ws-udplite`, `dccp` і `ws-dccp` доступні лише на Linux і Android.
+
 `http1` і `http3` несуть потік `"3.0"` і `"4.0"` рядками JSON в одному тілі. Датаграмні імена лишаються `UnorderedDuplex`: порядок кадрів там збирає `seq`, а не носій.
