@@ -26,7 +26,6 @@
 ## Дрібне, окремого завдання немає
 
 - `docs/JSON-RPC-4.md` називає тест `json-rpc-core/src/params/tests.rs`. Такого файлу немає. Свідки коду storage — `json-rpc-core/src/dialect/tests.rs` (`for_dialect_keeps_v2_storage_and_remaps_v4`) і `json-rpc-core/tests/wire_profiles.rs`. Шлях виправити в тій самій правці документа, що й речення про `InFlight`.
-- Тест `http1_stays_unary_and_the_byte_streams_are_ordered` у `json-rpc-ffi` вже очікує `OrderedDuplex`. Ім'я старе, твердження чинне. У завдання 1 цей файл не входить.
 
 ## Завдання 1. Одна виконувана спроба на ключ ідемпотентності
 

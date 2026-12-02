@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn http1_stays_unary_and_the_byte_streams_are_ordered() {
+    fn catalog_names_are_ordered_or_unordered_duplex() {
         assert_eq!(
             TransportKind::Http1.capabilities().message_flow,
             MessageFlow::OrderedDuplex
