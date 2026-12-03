@@ -8,7 +8,7 @@ use std::{
 use assert_matches::assert_matches;
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
 use aws_lc_rs::hmac;
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use hex_literal::hex;
 use rand::Rng;
 #[cfg(feature = "ring")]
@@ -25,6 +25,7 @@ use rustls::{
 use tracing::info;
 
 use super::*;
+use crate::coding::BufMutExt;
 use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
@@ -4562,4 +4563,126 @@ fn preferred_address() {
 
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
+}
+
+/// A datagram for path 1 does not migrate path 0, and its packet number stays out of PATH_ACK 0.
+#[test]
+fn a_foreign_path_does_not_migrate_and_acks_its_own_number() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport.initial_max_path_id(Some(VarInt::from_u32(1)));
+    server_config.transport = Arc::new(server_transport);
+
+    let mut client_cfg = client_config();
+    let mut client_transport = TransportConfig::default();
+    client_transport.initial_max_path_id(Some(VarInt::from_u32(1)));
+    client_cfg.transport = Arc::new(client_transport);
+
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+
+    let server_local = pair
+        .server_conn_mut(server_ch)
+        .path_local_cid(1)
+        .expect("server path 1 cid");
+    let client_saw = pair
+        .client_conn_mut(client_ch)
+        .path_peer_cid(1)
+        .expect("client saw the server path 1 cid");
+    assert_eq!(server_local, client_saw);
+    let client_local = pair
+        .client_conn_mut(client_ch)
+        .path_local_cid(1)
+        .expect("client path 1 cid");
+    let server_saw = pair
+        .server_conn_mut(server_ch)
+        .path_peer_cid(1)
+        .expect("server saw the client path 1 cid");
+    assert_eq!(client_local, server_saw);
+
+    let kept = pair.server_conn_mut(server_ch).primary_path_remote();
+    let acks_before = pair.server_conn_mut(server_ch).data_pending_ack_ranges();
+
+    let newer = ConnectionId::new(&[4, 4, 4, 4, 4, 4, 4, 4]);
+    let mut payload = Vec::new();
+    payload.write(FrameType::PATH_NEW_CONNECTION_ID);
+    payload.write_var(1);
+    payload.write_var(4);
+    payload.write_var(0);
+    payload.write(newer.len() as u8);
+    payload.put_slice(&newer);
+    payload.put_slice(&[7u8; 16]);
+    payload.write(FrameType::PATH_RETIRE_CONNECTION_ID);
+    payload.write_var(1);
+    payload.write_var(1);
+
+    let datagram = pair
+        .client_conn_mut(client_ch)
+        .seal_1rtt_on_path(1, server_local, &payload);
+    let foreign = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 5), 9));
+    let now = pair.time;
+    pair.server_conn_mut(server_ch)
+        .handle_test_datagram(now, foreign, &datagram);
+
+    assert_eq!(pair.server_conn_mut(server_ch).primary_path_remote(), kept);
+    assert!(!pair.server_conn_mut(server_ch).path_validated(1));
+    assert_eq!(
+        pair.server_conn_mut(server_ch).path_peer_cid(1),
+        Some(newer)
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch).data_pending_ack_ranges(),
+        acks_before
+    );
+
+    let mut buf = Vec::new();
+    let transmit = pair
+        .server_conn_mut(server_ch)
+        .poll_transmit(now, 1, &mut buf)
+        .expect("path 1 acknowledgement");
+    assert_eq!(transmit.destination, foreign);
+    // The forged CID is the server's destination. The client opens it only
+    // once that CID is a local CID of path 1.
+    pair.client_conn_mut(client_ch)
+        .grant_test_local_cid(1, newer);
+    let (pn, opened) = pair
+        .client_conn_mut(client_ch)
+        .decode_datagram(&buf[..transmit.size])
+        .expect("client opens the server packet");
+    assert_eq!(pn, 0);
+    let mut saw_path_ack = false;
+    let mut saw_plain_ack = false;
+    for frame in crate::frame::Iter::with_multipath(Bytes::copy_from_slice(&opened), true)
+        .expect("frames")
+    {
+        match frame.expect("frame") {
+            crate::frame::Frame::PathAck { path_id, ack } => {
+                assert_eq!(path_id, 1);
+                assert!(ack.iter().any(|range| range.contains(&0)));
+                saw_path_ack = true;
+            }
+            crate::frame::Frame::Ack(_) => saw_plain_ack = true,
+            _ => {}
+        }
+    }
+    assert!(saw_path_ack);
+    assert!(!saw_plain_ack);
+
+    pair.client_conn_mut(client_ch)
+        .open_path(1, now)
+        .expect("client opens path 1");
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+    let client_remote = pair.client_conn_mut(client_ch).primary_path_remote();
+    let mut client_buf = Vec::new();
+    if let Some(sent) = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut client_buf)
+    {
+        assert_eq!(sent.destination, client_remote);
+    }
+    assert!(pair
+        .server_conn_mut(server_ch)
+        .open_path(1, now)
+        .is_err());
 }

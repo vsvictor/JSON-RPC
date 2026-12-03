@@ -73,14 +73,22 @@ pub(super) fn decrypt_packet_body(
     conn_key_phase: bool,
     prev_crypto: Option<&PrevCrypto>,
     next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
+    path_id: Option<u32>,
+    number_base: Option<u64>,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
     if !packet.header.is_protected() {
         // Unprotected packets also don't have packet numbers
         return Ok(None);
     }
     let space = packet.header.space();
-    let rx_packet = spaces[space].rx_packet;
-    let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
+    let space_rx = spaces[space].rx_packet;
+    // A path id above 0 has its own number space. Expanding against the Data
+    // space turns a truncated 0 into another number once path 0 has moved on.
+    let number = packet
+        .header
+        .number()
+        .ok_or(None)?
+        .expand(number_base.unwrap_or(space_rx) + 1);
     let packet_key_phase = packet.header.key_phase();
 
     let mut crypto_update = false;
@@ -105,7 +113,7 @@ pub(super) fn decrypt_packet_body(
     };
 
     crypto
-        .decrypt(number, &packet.header_data, &mut packet.payload)
+        .decrypt_on_path(path_id, number, &packet.header_data, &mut packet.payload)
         .map_err(|_| {
             trace!("decryption failed with packet number {}", number);
             None
@@ -126,7 +134,7 @@ pub(super) fn decrypt_packet_body(
 
     if crypto_update {
         // Validate incoming key update
-        if number <= rx_packet || prev_crypto.is_some_and(|x| x.update_unacked) {
+        if number <= space_rx || prev_crypto.is_some_and(|x| x.update_unacked) {
             return Err(Some(TransportError::KEY_UPDATE_ERROR("")));
         }
     }

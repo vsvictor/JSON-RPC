@@ -53,8 +53,11 @@ pub(crate) enum EndpointEventInner {
     Drained,
     /// The reset token and/or address eligible for generating resets has been updated
     ResetToken(SocketAddr, ResetToken),
-    /// The connection needs connection identifiers
-    NeedIdentifiers(Instant, u64),
+    /// The connection needs connection identifiers.
+    ///
+    /// `None` is a path-0 `NEW_CONNECTION_ID`. `Some` is a path id above 0 and
+    /// must not consume a path-0 sequence number.
+    NeedIdentifiers(Instant, u64, Option<u32>),
     /// Stop routing connection ID for this sequence number to the connection
     /// When `bool == true`, a new connection ID will be issued to peer
     RetireConnectionId(Instant, u64, bool),

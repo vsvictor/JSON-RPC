@@ -110,8 +110,8 @@ impl Endpoint {
     ) -> Option<ConnectionEvent> {
         use EndpointEventInner::*;
         match event.0 {
-            NeedIdentifiers(now, n) => {
-                return Some(self.send_new_identifiers(now, ch, n));
+            NeedIdentifiers(now, n, path_id) => {
+                return Some(self.send_new_identifiers(now, ch, n, path_id));
             }
             ResetToken(remote, token) => {
                 if let Some(old) = self.connections[ch].reset_token.replace((remote, token)) {
@@ -126,7 +126,7 @@ impl Endpoint {
                     trace!("peer retired CID {}: {}", seq, cid);
                     self.index.retire(cid);
                     if allow_more_cids {
-                        return Some(self.send_new_identifiers(now, ch, 1));
+                        return Some(self.send_new_identifiers(now, ch, 1, None));
                     }
                 }
             }
@@ -420,14 +420,25 @@ impl Endpoint {
         now: Instant,
         ch: ConnectionHandle,
         num: u64,
+        path_id: Option<u32>,
     ) -> ConnectionEvent {
         let mut ids = vec![];
         for _ in 0..num {
             let id = self.new_cid(ch);
             let meta = &mut self.connections[ch];
-            let sequence = meta.cids_issued;
-            meta.cids_issued += 1;
-            meta.loc_cids.insert(sequence, id);
+            // A path id above 0 is announced with PATH_NEW_CONNECTION_ID and a
+            // path-local sequence. Counting it in `cids_issued` skips a
+            // NEW_CONNECTION_ID sequence. The peer's window then rejects the
+            // next path-0 CID with CONNECTION_ID_LIMIT_ERROR.
+            let sequence = if path_id.is_none() {
+                let sequence = meta.cids_issued;
+                meta.cids_issued += 1;
+                meta.loc_cids.insert(sequence, id);
+                sequence
+            } else {
+                meta.extra_loc_cids.push(id);
+                0
+            };
             ids.push(IssuedCid {
                 sequence,
                 id,
@@ -894,6 +905,7 @@ impl Endpoint {
             init_cid,
             cids_issued,
             loc_cids,
+            extra_loc_cids: Vec::new(),
             addresses,
             side,
             reset_token: None,
@@ -932,7 +944,11 @@ impl Endpoint {
             INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
         frame::Close::from(reason).encode(buf, max_len);
         buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
-        partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
+        partial_encode.finish(
+            buf,
+            &*crypto.header.local,
+            Some((0, None, &*crypto.packet.local)),
+        );
         Transmit {
             destination: addresses.remote,
             ecn: None,
@@ -1120,6 +1136,9 @@ impl ConnectionIndex {
         for cid in conn.loc_cids.values() {
             self.connection_ids.remove(cid);
         }
+        for cid in &conn.extra_loc_cids {
+            self.connection_ids.remove(cid);
+        }
         self.incoming_connection_remotes.remove(&conn.addresses);
         self.outgoing_connection_remotes
             .remove(&conn.addresses.remote);
@@ -1165,6 +1184,9 @@ pub(crate) struct ConnectionMeta {
     /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
     cids_issued: u64,
     loc_cids: FxHashMap<u64, ConnectionId>,
+    /// Local CIDs of a path id above 0. Routed like `loc_cids`, but outside the
+    /// NEW_CONNECTION_ID sequence space.
+    extra_loc_cids: Vec<ConnectionId>,
     /// Remote/local addresses the connection began with
     ///
     /// Only needed to support connections with zero-length CIDs, which cannot migrate, so we don't

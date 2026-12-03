@@ -1066,6 +1066,20 @@ mod test {
     }
 
     #[test]
+    fn initial_max_path_id_above_u32_max_is_illegal() {
+        let params = TransportParameters {
+            initial_max_path_id: Some(VarInt::from_u64(1 << 32).unwrap()),
+            ..TransportParameters::default()
+        };
+        let mut buf = Vec::new();
+        params.write(&mut buf);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Err(Error::IllegalValue)
+        );
+    }
+
+    #[test]
     fn read_length_mismatch() {
         // `max_datagram_frame_size` claims three bytes of value but encodes a one-byte `VarInt`,
         // so a whole `disable_active_migration` parameter fits inside its declared length.

@@ -282,10 +282,20 @@ impl PacketBuilder {
         buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
+        // 1-RTT after both peers advertised initial_max_path_id uses path id 0.
+        // 0-RTT, Initial, and Handshake keep the RFC 9001 nonce.
+        let path_id = if self.space == SpaceId::Data
+            && conn.spaces[self.space].crypto.is_some()
+            && conn.multipath.active()
+        {
+            Some(0)
+        } else {
+            None
+        };
         self.partial_encode.finish(
             packet_buf,
             header_crypto,
-            Some((self.exact_number, packet_crypto)),
+            Some((self.exact_number, path_id, packet_crypto)),
         );
 
         let len = buffer.len() - encode_start;

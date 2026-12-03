@@ -1,10 +1,12 @@
 //! QUIC extension profile for the existing `quinn` 0.11 endpoint.
 //!
 //! JSON-RPC stays on one bidirectional stream on path 0. RFC 9221 datagrams are
-//! a side channel: they carry no JSON-RPC document and no `seq`. Version 2,
-//! compatible negotiation, and one extra idle path are installed on the patched
-//! `quinn-proto`. A keep-alive outside 15 seconds inclusive and strictly below
-//! 30 seconds is refused before any setter runs.
+//! a side channel: they carry no JSON-RPC document and no `seq`. Version 2 and
+//! compatible negotiation are installed on the patched `quinn-proto`. Multipath
+//! stays off unless the profile sets it. `multipath: true` advertises
+//! `initial_max_path_id` 1 and does not open path 1. A keep-alive outside
+//! 15 seconds inclusive and strictly below 30 seconds is refused before any
+//! setter runs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,7 +111,8 @@ pub struct QuicProfile {
     pub version_2: bool,
     /// RFC 9368 parameter `0x11`. `false` omits it.
     pub compatible_version_negotiation: bool,
-    /// RFC 10069 parameter `0x3e`. `false` omits it.
+    /// RFC 10069 parameter `0x3e`. `true` sets `initial_max_path_id` to 1 and
+    /// does not open path 1. `false` omits the parameter.
     pub multipath: bool,
     /// BBR. `true` installs `BbrConfig` and the report names [`QuicCongestion::Bbr`].
     pub bbr: bool,
@@ -283,23 +286,22 @@ impl std::error::Error for QuicDatagramError {}
 /// parameter `0x11`. Idle timeout and path MTU discovery stay as `quinn` built
 /// them. `bbr` installs BBR in place of Cubic or NewReno. ACK frequency is set
 /// only when that switch is on. qlog is attached only when crate feature `qlog`
-/// is enabled, and this function does not open a file. A successful profile
-/// leaves `initial_max_path_id` unset, so parameter `0x3e` is not sent.
+/// is enabled, and this function does not open a file. A successful default
+/// profile leaves `initial_max_path_id` unset, so parameter `0x3e` is not sent.
+/// `multipath: true` sets `initial_max_path_id` to 1 (path 0 and one extra) and
+/// does not open path 1.
 ///
 /// # Errors
 ///
-/// [`QuicProfileError`] when `multipath` is set, before any setter runs.
 /// [`QuicProfileError`] when `keep_alive` is set and is outside 15 seconds
-/// inclusive and strictly below 30 seconds. `endpoint` and `transport` are
-/// left as they were passed in, and this function does not build an endpoint.
+/// inclusive and strictly below 30 seconds. The check runs before any setter.
+/// `endpoint` and `transport` are left as they were passed in, and this
+/// function does not build an endpoint.
 pub fn apply_quic_profile(
     endpoint: &mut EndpointConfig,
     transport: &mut TransportConfig,
     profile: &QuicProfile,
 ) -> Result<QuicEndpointReport, QuicProfileError> {
-    if profile.multipath {
-        return Err(QuicProfileError::multipath());
-    }
     if profile
         .keep_alive
         .is_some_and(|interval| !keep_alive_fits(interval))
@@ -310,7 +312,12 @@ pub fn apply_quic_profile(
     endpoint.supported_versions(versions.clone());
     endpoint.grease_quic_bit(profile.grease_quic_bit);
     transport.send_version_information(profile.compatible_version_negotiation);
-    transport.initial_max_path_id(None);
+    let path_id = if profile.multipath {
+        Some(quinn::VarInt::from_u32(1))
+    } else {
+        None
+    };
+    transport.initial_max_path_id(path_id);
     if profile.datagrams {
         transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
         transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
@@ -368,17 +375,10 @@ pub struct QuicProfileError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProfileRefusal {
-    Multipath,
     KeepAlive,
 }
 
 impl QuicProfileError {
-    fn multipath() -> Self {
-        Self {
-            kind: ProfileRefusal::Multipath,
-        }
-    }
-
     fn keep_alive() -> Self {
         Self {
             kind: ProfileRefusal::KeepAlive,
@@ -389,7 +389,6 @@ impl QuicProfileError {
 impl std::fmt::Display for QuicProfileError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self.kind {
-            ProfileRefusal::Multipath => "QUIC multipath is not a profile",
             ProfileRefusal::KeepAlive => {
                 "QUIC keep-alive does not fit between the UDP minimum and the idle timeout"
             }
@@ -746,16 +745,29 @@ mod tests {
         };
         let mut endpoint = EndpointConfig::default();
         let mut transport = TransportConfig::default();
+        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let transport_text = format!("{transport:?}");
+        assert!(transport_text.contains("initial_max_path_id: Some(1)"));
+        assert!(!report.unsupported().contains(&QuicExtension::Multipath));
+        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
+
+        let refused = QuicProfile {
+            multipath: true,
+            keep_alive: Some(Duration::from_secs(14)),
+            ..QuicProfile::default()
+        };
+        let mut endpoint = EndpointConfig::default();
+        let mut transport = TransportConfig::default();
         let before_endpoint = format!("{endpoint:?}");
         let before_transport = format!("{transport:?}");
         let error =
-            apply_quic_profile(&mut endpoint, &mut transport, &profile).expect_err("rejected");
-        assert_eq!(error.to_string(), "QUIC multipath is not a profile");
-        assert!(!error.to_string().contains("keep-alive"));
+            apply_quic_profile(&mut endpoint, &mut transport, &refused).expect_err("rejected");
+        assert_eq!(
+            error.to_string(),
+            "QUIC keep-alive does not fit between the UDP minimum and the idle timeout"
+        );
         assert_eq!(format!("{endpoint:?}"), before_endpoint);
         assert_eq!(format!("{transport:?}"), before_transport);
-        assert!(before_transport.contains("initial_max_path_id: None"));
-        assert!(!before_transport.contains("initial_max_path_id: Some"));
     }
 
     #[test]

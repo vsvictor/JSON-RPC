@@ -639,9 +639,26 @@ pub(crate) fn initial_keys(
 
 impl crypto::PacketKey for Box<dyn PacketKey> {
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+        self.encrypt_on_path(None, packet, buf, header_len);
+    }
+
+    fn encrypt_on_path(
+        &self,
+        path_id: Option<u32>,
+        packet: u64,
+        buf: &mut [u8],
+        header_len: usize,
+    ) {
         let (header, payload_tag) = buf.split_at_mut(header_len);
         let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
-        let tag = self.encrypt_in_place(packet, &*header, payload).unwrap();
+        // rustls `Nonce::for_path` is the §2.4 XOR. A missing path id stays on
+        // `Nonce::new`, which does not mix a path id in.
+        let tag = match path_id {
+            Some(path_id) => self
+                .encrypt_in_place_for_path(path_id, packet, &*header, payload)
+                .unwrap(),
+            None => self.encrypt_in_place(packet, &*header, payload).unwrap(),
+        };
         tag_storage.copy_from_slice(tag.as_ref());
     }
 
@@ -651,9 +668,21 @@ impl crypto::PacketKey for Box<dyn PacketKey> {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        let plain = self
-            .decrypt_in_place(packet, header, payload.as_mut())
-            .map_err(|_| CryptoError)?;
+        self.decrypt_on_path(None, packet, header, payload)
+    }
+
+    fn decrypt_on_path(
+        &self,
+        path_id: Option<u32>,
+        packet: u64,
+        header: &[u8],
+        payload: &mut BytesMut,
+    ) -> Result<(), CryptoError> {
+        let plain = match path_id {
+            Some(path_id) => self.decrypt_in_place_for_path(path_id, packet, header, payload.as_mut()),
+            None => self.decrypt_in_place(packet, header, payload.as_mut()),
+        }
+        .map_err(|_| CryptoError)?;
         let plain_len = plain.len();
         payload.truncate(plain_len);
         Ok(())
@@ -732,5 +761,48 @@ mod version_tests {
             interpret_version(0x6b33_43cf).unwrap(),
             Version::V2
         ));
+    }
+
+    #[test]
+    fn path_nonce_round_trips_only_for_the_named_path() {
+        let cid = ConnectionId::new(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]);
+        let suite = initial_suite_from_provider(&configured_provider()).expect("aes-128-gcm");
+        let client = initial_keys(Version::V1, cid, Side::Client, &suite);
+        let server = initial_keys(Version::V1, cid, Side::Server, &suite);
+        let header = [0x40u8, 0x01];
+        let plain = b"path-nonce";
+
+        let seal = |path: Option<u32>| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&header);
+            buf.extend_from_slice(plain);
+            buf.resize(buf.len() + client.packet.local.tag_len(), 0);
+            client
+                .packet
+                .local
+                .encrypt_on_path(path, 54321, &mut buf, header.len());
+            buf
+        };
+
+        let plain_ct = seal(None);
+        let path0 = seal(Some(0));
+        let path3 = seal(Some(3));
+        // Path 0 does not change the RFC 9001 ciphertext. Path 3 does.
+        assert_eq!(path0, plain_ct);
+        assert_ne!(path3, plain_ct);
+
+        let open = |bytes: &[u8], path: Option<u32>| {
+            let mut payload = BytesMut::from(&bytes[header.len()..]);
+            server
+                .packet
+                .remote
+                .decrypt_on_path(path, 54321, &header, &mut payload)
+                .map(|()| payload.to_vec())
+        };
+        assert_eq!(open(&plain_ct, None).unwrap(), plain);
+        assert_eq!(open(&path0, Some(0)).unwrap(), plain);
+        assert!(open(&path3, None).is_err());
+        assert!(open(&path3, Some(0)).is_err());
+        assert_eq!(open(&path3, Some(3)).unwrap(), plain);
     }
 }

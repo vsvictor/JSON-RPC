@@ -482,7 +482,7 @@ impl PartialEncode {
         self,
         buf: &mut [u8],
         header_crypto: &dyn crypto::HeaderKey,
-        crypto: Option<(u64, &dyn crypto::PacketKey)>,
+        crypto: Option<(u64, Option<u32>, &dyn crypto::PacketKey)>,
     ) {
         let Self { header_len, pn, .. } = self;
         let (pn_len, write_len) = match pn {
@@ -498,8 +498,9 @@ impl PartialEncode {
             slice.put_u16(len as u16 | (0b01 << 14));
         }
 
-        if let Some((number, crypto)) = crypto {
-            crypto.encrypt(number, buf, header_len);
+        if let Some((number, path_id, crypto)) = crypto {
+            // `None` keeps the RFC 9001 nonce. `Some` is the RFC 10069 §2.4 nonce.
+            crypto.encrypt_on_path(path_id, number, buf, header_len);
         }
 
         debug_assert!(
@@ -1043,7 +1044,7 @@ mod tests {
         encode.finish(
             &mut buf,
             &*client.header.local,
-            Some((0, &*client.packet.local)),
+            Some((0, None, &*client.packet.local)),
         );
 
         for byte in &buf {

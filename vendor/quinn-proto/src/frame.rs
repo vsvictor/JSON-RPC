@@ -130,6 +130,17 @@ frame_types! {
     CONNECTION_CLOSE = 0x1c,
     APPLICATION_CLOSE = 0x1d,
     HANDSHAKE_DONE = 0x1e,
+    // RFC 10069. These types are parsed only after initial_max_path_id is negotiated.
+    PATH_ACK = 0x3e,
+    PATH_ACK_ECN = 0x3f,
+    PATH_ABANDON = 0x3e75,
+    PATH_STATUS_BACKUP = 0x3e76,
+    PATH_STATUS_AVAILABLE = 0x3e77,
+    PATH_NEW_CONNECTION_ID = 0x3e78,
+    PATH_RETIRE_CONNECTION_ID = 0x3e79,
+    MAX_PATH_ID = 0x3e7a,
+    PATHS_BLOCKED = 0x3e7b,
+    PATH_CIDS_BLOCKED = 0x3e7c,
     // ACK Frequency
     ACK_FREQUENCY = 0xaf,
     IMMEDIATE_ACK = 0x1f,
@@ -164,6 +175,21 @@ pub(crate) enum Frame {
     AckFrequency(AckFrequency),
     ImmediateAck,
     HandshakeDone,
+    PathAck { path_id: u64, ack: Ack },
+    PathAbandon { path_id: u64, error_code: u64 },
+    PathStatus {
+        path_id: u64,
+        sequence: u64,
+        backup: bool,
+    },
+    PathNewConnectionId {
+        path_id: u64,
+        inner: NewConnectionId,
+    },
+    PathRetireConnectionId { path_id: u64, sequence: u64 },
+    MaxPathId { limit: u64 },
+    PathsBlocked { limit: u64 },
+    PathCidsBlocked { path_id: u64, next_sequence: u64 },
 }
 
 impl Frame {
@@ -205,11 +231,29 @@ impl Frame {
             AckFrequency(_) => FrameType::ACK_FREQUENCY,
             ImmediateAck => FrameType::IMMEDIATE_ACK,
             HandshakeDone => FrameType::HANDSHAKE_DONE,
+            PathAck { ref ack, .. } => {
+                if ack.ecn.is_some() {
+                    FrameType::PATH_ACK_ECN
+                } else {
+                    FrameType::PATH_ACK
+                }
+            }
+            PathAbandon { .. } => FrameType::PATH_ABANDON,
+            PathStatus { backup: true, .. } => FrameType::PATH_STATUS_BACKUP,
+            PathStatus { backup: false, .. } => FrameType::PATH_STATUS_AVAILABLE,
+            PathNewConnectionId { .. } => FrameType::PATH_NEW_CONNECTION_ID,
+            PathRetireConnectionId { .. } => FrameType::PATH_RETIRE_CONNECTION_ID,
+            MaxPathId { .. } => FrameType::MAX_PATH_ID,
+            PathsBlocked { .. } => FrameType::PATHS_BLOCKED,
+            PathCidsBlocked { .. } => FrameType::PATH_CIDS_BLOCKED,
         }
     }
 
     pub(crate) fn is_ack_eliciting(&self) -> bool {
-        !matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
+        !matches!(
+            *self,
+            Self::Ack(_) | Self::PathAck { .. } | Self::Padding | Self::Close(_)
+        )
     }
 }
 
@@ -384,15 +428,31 @@ impl Ack {
         ecn: Option<&EcnCounts>,
         buf: &mut W,
     ) {
+        Self::encode_for_path(None, delay, ranges, ecn, buf);
+    }
+
+    /// `path_id` of `None` is an ACK frame. `Some` is a PATH_ACK for that path id.
+    pub fn encode_for_path<W: BufMut>(
+        path_id: Option<u64>,
+        delay: u64,
+        ranges: &ArrayRangeSet,
+        ecn: Option<&EcnCounts>,
+        buf: &mut W,
+    ) {
         let mut rest = ranges.iter().rev();
         let first = rest.next().unwrap();
         let largest = first.end - 1;
         let first_size = first.end - first.start;
-        buf.write(if ecn.is_some() {
-            FrameType::ACK_ECN
-        } else {
-            FrameType::ACK
-        });
+        let ty = match (path_id.is_some(), ecn.is_some()) {
+            (false, false) => FrameType::ACK,
+            (false, true) => FrameType::ACK_ECN,
+            (true, false) => FrameType::PATH_ACK,
+            (true, true) => FrameType::PATH_ACK_ECN,
+        };
+        buf.write(ty);
+        if let Some(path_id) = path_id {
+            buf.write_var(path_id);
+        }
         buf.write_var(largest);
         buf.write_var(delay);
         buf.write_var(ranges.len() as u64 - 1);
@@ -545,10 +605,19 @@ impl NewToken {
 pub(crate) struct Iter {
     bytes: Bytes,
     last_ty: Option<FrameType>,
+    /// RFC 10069 frames are recognized only when this is set.
+    multipath: bool,
 }
 
 impl Iter {
     pub(crate) fn new(payload: Bytes) -> Result<Self, TransportError> {
+        Self::with_multipath(payload, false)
+    }
+
+    /// `multipath` is true only for 1-RTT payload on a connection that negotiated
+    /// `initial_max_path_id`. [`Self::new`] leaves it false, so those types stay
+    /// an unknown frame id.
+    pub(crate) fn with_multipath(payload: Bytes, multipath: bool) -> Result<Self, TransportError> {
         if payload.is_empty() {
             // "An endpoint MUST treat receipt of a packet containing no frames as a
             // connection error of type PROTOCOL_VIOLATION."
@@ -561,6 +630,36 @@ impl Iter {
         Ok(Self {
             bytes: payload,
             last_ty: None,
+            multipath,
+        })
+    }
+
+    fn read_path_id(&mut self) -> Result<u64, IterErr> {
+        let id = self.bytes.get_var()?;
+        if id > u64::from(u32::MAX) {
+            return Err(IterErr::Malformed);
+        }
+        Ok(id)
+    }
+
+    fn read_ack(&mut self, ecn: bool) -> Result<Ack, IterErr> {
+        let largest = self.bytes.get_var()?;
+        let delay = self.bytes.get_var()?;
+        let extra_blocks = self.bytes.get_var()? as usize;
+        let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
+        Ok(Ack {
+            delay,
+            largest,
+            additional: self.bytes.split_to(n),
+            ecn: if !ecn {
+                None
+            } else {
+                Some(EcnCounts {
+                    ect0: self.bytes.get_var()?,
+                    ect1: self.bytes.get_var()?,
+                    ce: self.bytes.get_var()?,
+                })
+            },
         })
     }
 
@@ -631,25 +730,74 @@ impl Iter {
                 sequence: self.bytes.get_var()?,
             },
             FrameType::ACK | FrameType::ACK_ECN => {
-                let largest = self.bytes.get_var()?;
-                let delay = self.bytes.get_var()?;
-                let extra_blocks = self.bytes.get_var()? as usize;
-                let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
-                Frame::Ack(Ack {
-                    delay,
-                    largest,
-                    additional: self.bytes.split_to(n),
-                    ecn: if ty != FrameType::ACK_ECN {
-                        None
-                    } else {
-                        Some(EcnCounts {
-                            ect0: self.bytes.get_var()?,
-                            ect1: self.bytes.get_var()?,
-                            ce: self.bytes.get_var()?,
-                        })
-                    },
-                })
+                Frame::Ack(self.read_ack(ty == FrameType::ACK_ECN)?)
             }
+            FrameType::PATH_ACK | FrameType::PATH_ACK_ECN if self.multipath => {
+                let path_id = self.read_path_id()?;
+                Frame::PathAck {
+                    path_id,
+                    ack: self.read_ack(ty == FrameType::PATH_ACK_ECN)?,
+                }
+            }
+            FrameType::PATH_ABANDON if self.multipath => Frame::PathAbandon {
+                path_id: self.read_path_id()?,
+                error_code: self.bytes.get_var()?,
+            },
+            FrameType::PATH_STATUS_BACKUP | FrameType::PATH_STATUS_AVAILABLE if self.multipath => {
+                Frame::PathStatus {
+                    path_id: self.read_path_id()?,
+                    sequence: self.bytes.get_var()?,
+                    backup: ty == FrameType::PATH_STATUS_BACKUP,
+                }
+            }
+            FrameType::PATH_NEW_CONNECTION_ID if self.multipath => {
+                let path_id = self.read_path_id()?;
+                let sequence = self.bytes.get_var()?;
+                let retire_prior_to = self.bytes.get_var()?;
+                if retire_prior_to > sequence {
+                    return Err(IterErr::Malformed);
+                }
+                let length = self.bytes.get::<u8>()? as usize;
+                if length > MAX_CID_SIZE || length == 0 {
+                    return Err(IterErr::Malformed);
+                }
+                if length > self.bytes.remaining() {
+                    return Err(IterErr::UnexpectedEnd);
+                }
+                let mut stage = [0; MAX_CID_SIZE];
+                self.bytes.copy_to_slice(&mut stage[0..length]);
+                let id = ConnectionId::new(&stage[..length]);
+                if self.bytes.remaining() < RESET_TOKEN_SIZE {
+                    return Err(IterErr::UnexpectedEnd);
+                }
+                let mut reset_token = [0; RESET_TOKEN_SIZE];
+                self.bytes.copy_to_slice(&mut reset_token);
+                Frame::PathNewConnectionId {
+                    path_id,
+                    inner: NewConnectionId {
+                        sequence,
+                        retire_prior_to,
+                        id,
+                        reset_token: reset_token.into(),
+                    },
+                }
+            }
+            FrameType::PATH_RETIRE_CONNECTION_ID if self.multipath => {
+                Frame::PathRetireConnectionId {
+                    path_id: self.read_path_id()?,
+                    sequence: self.bytes.get_var()?,
+                }
+            }
+            FrameType::MAX_PATH_ID if self.multipath => Frame::MaxPathId {
+                limit: self.bytes.get_var()?,
+            },
+            FrameType::PATHS_BLOCKED if self.multipath => Frame::PathsBlocked {
+                limit: self.bytes.get_var()?,
+            },
+            FrameType::PATH_CIDS_BLOCKED if self.multipath => Frame::PathCidsBlocked {
+                path_id: self.read_path_id()?,
+                next_sequence: self.bytes.get_var()?,
+            },
             FrameType::PATH_CHALLENGE => Frame::PathChallenge(self.bytes.get()?),
             FrameType::PATH_RESPONSE => Frame::PathResponse(self.bytes.get()?),
             FrameType::NEW_CONNECTION_ID => {
@@ -942,8 +1090,9 @@ impl AckFrequency {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::coding::Codec;
+    use crate::coding::{BufMutExt, Codec};
     use assert_matches::assert_matches;
+    use bytes::BufMut;
 
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
         Iter::new(Bytes::from(buf))
@@ -1021,5 +1170,168 @@ mod test {
             assert_eq!(err.reason, "invalid frame ID");
             assert_eq!(err.ty, Some(FrameType(ty)));
         }
+    }
+
+    fn multipath_frames(buf: Vec<u8>) -> Vec<Frame> {
+        Iter::with_multipath(Bytes::from(buf), true)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn negotiated_multipath_frames_round_trip_and_stay_unknown_otherwise() {
+        let mut ack_ranges = ArrayRangeSet::new();
+        ack_ranges.insert(3..4);
+        let mut path_ack = Vec::new();
+        Ack::encode_for_path(Some(0), 0, &ack_ranges, None, &mut path_ack);
+        assert_eq!(path_ack[0], 0x3e);
+        let mut plain_ack = Vec::new();
+        Ack::encode(0, &ack_ranges, None, &mut plain_ack);
+        assert_eq!(plain_ack[0], 0x02);
+
+        let mut abandon = Vec::new();
+        FrameType::PATH_ABANDON.encode(&mut abandon);
+        abandon.write_var(1);
+        // 0x3e here is the PATH_ABANDON error code, not a nested PATH_ACK.
+        abandon.write_var(0x3e);
+
+        let mut backup = Vec::new();
+        FrameType::PATH_STATUS_BACKUP.encode(&mut backup);
+        backup.write_var(1);
+        backup.write_var(4);
+
+        let mut available = Vec::new();
+        FrameType::PATH_STATUS_AVAILABLE.encode(&mut available);
+        available.write_var(1);
+        available.write_var(5);
+
+        let mut new_cid = Vec::new();
+        FrameType::PATH_NEW_CONNECTION_ID.encode(&mut new_cid);
+        new_cid.write_var(1);
+        new_cid.write_var(0);
+        new_cid.write_var(0);
+        new_cid.put_u8(4);
+        new_cid.extend_from_slice(&[9, 9, 9, 9]);
+        new_cid.extend_from_slice(&[7; RESET_TOKEN_SIZE]);
+
+        let mut retire = Vec::new();
+        FrameType::PATH_RETIRE_CONNECTION_ID.encode(&mut retire);
+        retire.write_var(1);
+        retire.write_var(0);
+
+        let mut max_path = Vec::new();
+        FrameType::MAX_PATH_ID.encode(&mut max_path);
+        max_path.write_var(4);
+
+        let mut blocked = Vec::new();
+        FrameType::PATHS_BLOCKED.encode(&mut blocked);
+        blocked.write_var(1);
+
+        let mut cids_blocked = Vec::new();
+        FrameType::PATH_CIDS_BLOCKED.encode(&mut cids_blocked);
+        cids_blocked.write_var(1);
+        cids_blocked.write_var(0);
+
+        for buf in [
+            &path_ack,
+            &abandon,
+            &backup,
+            &available,
+            &new_cid,
+            &retire,
+            &max_path,
+            &blocked,
+            &cids_blocked,
+        ] {
+            let err = Iter::new(Bytes::from(buf.clone()))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.reason, "invalid frame ID");
+        }
+
+        match &multipath_frames(path_ack)[0] {
+            Frame::PathAck { path_id, ack } => {
+                assert_eq!(*path_id, 0);
+                assert_eq!(ack.largest, 3);
+            }
+            other => panic!("path ack {other:?}"),
+        }
+        match &multipath_frames(plain_ack)[0] {
+            Frame::Ack(ack) => assert_eq!(ack.largest, 3),
+            other => panic!("ack means path 0, got {other:?}"),
+        }
+        match &multipath_frames(abandon)[0] {
+            Frame::PathAbandon {
+                path_id,
+                error_code,
+            } => {
+                assert_eq!(*path_id, 1);
+                assert_eq!(*error_code, 0x3e);
+            }
+            other => panic!("abandon {other:?}"),
+        }
+        match &multipath_frames(backup)[0] {
+            Frame::PathStatus {
+                path_id,
+                sequence,
+                backup,
+            } => {
+                assert_eq!(*path_id, 1);
+                assert_eq!(*sequence, 4);
+                assert!(*backup);
+            }
+            other => panic!("backup {other:?}"),
+        }
+        match &multipath_frames(available)[0] {
+            Frame::PathStatus { backup: false, sequence, .. } => assert_eq!(*sequence, 5),
+            other => panic!("available {other:?}"),
+        }
+        match &multipath_frames(new_cid)[0] {
+            Frame::PathNewConnectionId { path_id, inner } => {
+                assert_eq!(*path_id, 1);
+                assert_eq!(inner.sequence, 0);
+                assert_eq!(inner.id.len(), 4);
+            }
+            other => panic!("new cid {other:?}"),
+        }
+        match &multipath_frames(retire)[0] {
+            Frame::PathRetireConnectionId { path_id, sequence } => {
+                assert_eq!(*path_id, 1);
+                assert_eq!(*sequence, 0);
+            }
+            other => panic!("retire {other:?}"),
+        }
+        match &multipath_frames(max_path)[0] {
+            Frame::MaxPathId { limit } => assert_eq!(*limit, 4),
+            other => panic!("max path {other:?}"),
+        }
+        match &multipath_frames(blocked)[0] {
+            Frame::PathsBlocked { limit } => assert_eq!(*limit, 1),
+            other => panic!("paths blocked {other:?}"),
+        }
+        match &multipath_frames(cids_blocked)[0] {
+            Frame::PathCidsBlocked {
+                path_id,
+                next_sequence,
+            } => {
+                assert_eq!(*path_id, 1);
+                assert_eq!(*next_sequence, 0);
+            }
+            other => panic!("cids blocked {other:?}"),
+        }
+
+        let mut over = Vec::new();
+        FrameType::PATH_ABANDON.encode(&mut over);
+        over.write_var(1u64 << 32);
+        over.write_var(0);
+        let err = Iter::with_multipath(Bytes::from(over), true)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.reason, "malformed");
     }
 }

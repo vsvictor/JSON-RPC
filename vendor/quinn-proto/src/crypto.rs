@@ -155,6 +155,20 @@ pub trait ServerConfig: Send + Sync {
 pub trait PacketKey: Send + Sync {
     /// Encrypt the packet payload with the given packet number
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize);
+    /// Encrypt one 1-RTT packet.
+    ///
+    /// `path_id` of `None` keeps the RFC 9001 nonce. `Some` uses the RFC 10069
+    /// §2.4 nonce. Path id 0 is the same XOR as RFC 9001.
+    fn encrypt_on_path(
+        &self,
+        path_id: Option<u32>,
+        packet: u64,
+        buf: &mut [u8],
+        header_len: usize,
+    ) {
+        let _ = path_id;
+        self.encrypt(packet, buf, header_len);
+    }
     /// Decrypt the packet payload with the given packet number
     fn decrypt(
         &self,
@@ -162,6 +176,17 @@ pub trait PacketKey: Send + Sync {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError>;
+    /// Decrypt one 1-RTT packet. `None` keeps the RFC 9001 nonce.
+    fn decrypt_on_path(
+        &self,
+        path_id: Option<u32>,
+        packet: u64,
+        header: &[u8],
+        payload: &mut BytesMut,
+    ) -> Result<(), CryptoError> {
+        let _ = path_id;
+        self.decrypt(packet, header, payload)
+    }
     /// The length of the AEAD tag appended to packets on encryption
     fn tag_len(&self) -> usize;
     /// Maximum number of packets that may be sent using a single key
@@ -215,6 +240,35 @@ pub trait AeadKey {
     ) -> Result<&'a mut [u8], CryptoError>;
 }
 
+/// RFC 9001 or RFC 10069 §2.4 AEAD nonce.
+///
+/// `multipath` is true only after both peers have advertised
+/// `initial_max_path_id`. The 96-bit path-and-packet number is the 32-bit
+/// path id, two zero bits, and the low 62 bits of the packet number. An IV
+/// longer than 96 bits left-pads that block with zeros before the XOR.
+/// Without `multipath` the path id is not mixed in, which is RFC 9001.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn aead_nonce(iv: &[u8], multipath: bool, path_id: u32, packet_number: u64) -> Vec<u8> {
+    let pn = packet_number & ((1u64 << 62) - 1);
+    let mut block = [0u8; 12];
+    if multipath {
+        block[..4].copy_from_slice(&path_id.to_be_bytes());
+    }
+    block[4..].copy_from_slice(&pn.to_be_bytes());
+    let material: &[u8] = if multipath { &block } else { &block[4..] };
+    let mut out = vec![0u8; iv.len()];
+    let n = material.len().min(iv.len());
+    if n > 0 {
+        let out_at = iv.len() - n;
+        let mat_at = material.len() - n;
+        out[out_at..].copy_from_slice(&material[mat_at..]);
+    }
+    for (byte, iv_byte) in out.iter_mut().zip(iv) {
+        *byte ^= iv_byte;
+    }
+    out
+}
+
 /// Generic crypto errors
 #[derive(Debug)]
 pub struct CryptoError;
@@ -226,5 +280,44 @@ pub struct UnsupportedVersion;
 impl From<UnsupportedVersion> for ConnectError {
     fn from(_: UnsupportedVersion) -> Self {
         Self::UnsupportedVersion
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aead_nonce;
+
+    /// RFC 10069 Figure 3. The same inputs without the extension leave the path id out.
+    #[test]
+    fn figure_3_nonce_mixes_the_path_id_only_when_multipath_is_negotiated() {
+        let iv = [
+            0x6b, 0x26, 0x11, 0x4b, 0x9c, 0xba, 0x2b, 0x63, 0xa9, 0xe8, 0xdd, 0x4f,
+        ];
+        let negotiated = aead_nonce(&iv, true, 3, 54321);
+        assert_eq!(
+            negotiated,
+            [
+                0x6b, 0x26, 0x11, 0x48, 0x9c, 0xba, 0x2b, 0x63, 0xa9, 0xe8, 0x09, 0x7e,
+            ]
+        );
+        let plain = aead_nonce(&iv, false, 3, 54321);
+        assert_eq!(
+            plain,
+            [
+                0x6b, 0x26, 0x11, 0x4b, 0x9c, 0xba, 0x2b, 0x63, 0xa9, 0xe8, 0x09, 0x7e,
+            ]
+        );
+        assert_ne!(negotiated, plain);
+        // Path 0 under the extension is the RFC 9001 nonce.
+        assert_eq!(aead_nonce(&iv, true, 0, 54321), plain);
+        // The two bits between the path id and the packet number stay zero.
+        assert_eq!(aead_nonce(&iv, true, 3, (1u64 << 62) | 54321), negotiated);
+
+        let mut long_iv = [0u8; 16];
+        long_iv[0..4].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        long_iv[4..].copy_from_slice(&iv);
+        let long = aead_nonce(&long_iv, true, 3, 54321);
+        assert_eq!(&long[..4], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&long[4..], negotiated.as_slice());
     }
 }
