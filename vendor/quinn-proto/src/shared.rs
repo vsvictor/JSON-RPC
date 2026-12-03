@@ -12,8 +12,12 @@ pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
     Datagram(DatagramConnectionEvent),
-    /// New connection identifiers have been issued for the Connection
-    NewIdentifiers(Vec<IssuedCid>, Instant),
+    /// New connection identifiers have been issued for the Connection.
+    ///
+    /// `None` is a path-0 `NEW_CONNECTION_ID`. `Some` is the path id the
+    /// endpoint was asked to issue, and it travels with the event. A retire
+    /// does not consult a side queue to discover it.
+    NewIdentifiers(Vec<IssuedCid>, Instant, Option<u32>),
 }
 
 /// Variant of [`ConnectionEventInner`].

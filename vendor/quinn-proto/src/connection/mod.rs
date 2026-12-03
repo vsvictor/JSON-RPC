@@ -146,9 +146,6 @@ pub struct Connection {
     path: PathData,
     /// RFC 10069 automaton. Inactive until both peers advertise `initial_max_path_id`.
     multipath: multipath::Multipath,
-    /// FIFO of path ids for `NeedIdentifiers` still waiting on the endpoint.
-    /// `None` is path 0. An empty queue is also path 0, because a retire can issue a CID.
-    cid_batches: VecDeque<Option<u32>>,
     /// Incremented every time we see a new path
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
@@ -299,7 +296,6 @@ impl Connection {
             ),
             path: PathData::new(remote, allow_mtud, None, 0, now, &config),
             multipath: multipath::Multipath::inactive(),
-            cid_batches: VecDeque::new(),
             path_counter: 0,
             allow_mtud,
             local_ip,
@@ -1116,6 +1112,7 @@ impl Connection {
             }
         };
         let sent_challenge = outbound.challenge.is_some();
+        let acked_through = outbound.acks.max();
         let abandons = mem::take(&mut outbound.abandons);
         drop(outbound);
 
@@ -1148,7 +1145,11 @@ impl Connection {
             pn,
             now,
             u16::try_from(size).unwrap_or(u16::MAX),
+            acked_through,
         );
+        if acked_through.is_some() {
+            self.multipath.acks_sent(path_id);
+        }
         for (abandon_id, _) in &abandons {
             self.multipath.mark_abandon_sent(*abandon_id);
         }
@@ -1319,9 +1320,9 @@ impl Connection {
                     self.set_loss_detection_timer(now);
                 }
             }
-            NewIdentifiers(ids, now) => {
-                // Empty queue: the endpoint issued this CID itself, so it stays path 0.
-                let path_id = self.cid_batches.pop_front().flatten();
+            NewIdentifiers(ids, now, path_id) => {
+                // The path id is the one the endpoint issued against. A retire
+                // carries None and must not consume a path-1 request.
                 if let Some(path_id) = path_id {
                     for issued in ids {
                         if let Ok(sequence) = self.multipath.grant_local_cid(path_id, issued.id) {
@@ -3296,8 +3297,12 @@ impl Connection {
 
         // Path id above 0 must not land in the Data number space. Both spaces
         // start at 0, so `number == rx_packet` is not enough to tell them apart.
-        let on_path_zero = !self.multipath.active()
-            || self.multipath.path_of_local_cid(dst_cid).unwrap_or(0) == 0;
+        let path_id = if self.multipath.active() {
+            self.multipath.path_of_local_cid(dst_cid).unwrap_or(0)
+        } else {
+            0
+        };
+        let on_path_zero = path_id == 0;
         if on_path_zero {
             let space = &mut self.spaces[SpaceId::Data];
             if space
@@ -3308,6 +3313,8 @@ impl Connection {
                     .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
                 self.next_bundled_ack_time = Some(now);
             }
+        } else if ack_eliciting {
+            self.multipath.note_ack_eliciting(path_id);
         }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
@@ -3433,9 +3440,8 @@ impl Connection {
         self.request_cids(now, n, None);
     }
 
-    /// Pair a CID request with the path id that will own the issued identifiers.
+    /// Ask the endpoint for `n` CIDs. `path_id` comes back on `NewIdentifiers`.
     fn request_cids(&mut self, now: Instant, n: u64, path_id: Option<u32>) {
-        self.cid_batches.push_back(path_id);
         self.endpoint_events
             .push_back(EndpointEventInner::NeedIdentifiers(now, n, path_id));
     }
@@ -4176,12 +4182,24 @@ impl Connection {
         dst_cid: ConnectionId,
         payload: &[u8],
     ) -> Vec<u8> {
+        self.seal_1rtt_numbered(path_id, dst_cid, 0, payload)
+    }
+
+    /// Seal one 1-RTT packet as `pn` on `path_id`.
+    #[cfg(test)]
+    pub(crate) fn seal_1rtt_numbered(
+        &self,
+        path_id: u32,
+        dst_cid: ConnectionId,
+        pn: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let crypto = self.spaces[SpaceId::Data]
             .crypto
             .as_ref()
             .expect("1-RTT keys");
         let mut buf = Vec::new();
-        let number = PacketNumber::new(0, 0);
+        let number = PacketNumber::new(pn, 0);
         let header = Header::Short {
             dst_cid,
             number,
@@ -4201,7 +4219,7 @@ impl Connection {
         partial.finish(
             &mut buf,
             &*crypto.header.local,
-            Some((0, Some(path_id), &*crypto.packet.local)),
+            Some((pn, Some(path_id), &*crypto.packet.local)),
         );
         buf
     }
@@ -4262,6 +4280,32 @@ impl Connection {
                 remaining,
             },
         )));
+    }
+
+    /// Ask the endpoint for CIDs. The path id returns on `NewIdentifiers`.
+    #[cfg(test)]
+    pub(crate) fn request_test_cids(&mut self, now: Instant, n: u64, path_id: Option<u32>) {
+        self.request_cids(now, n, path_id);
+    }
+
+    /// Queue the same retirement a `RETIRE_CONNECTION_ID` frame would queue.
+    #[cfg(test)]
+    pub(crate) fn queue_local_cid_retirement(&mut self, sequence: u64, now: Instant) {
+        let allow_more = self
+            .local_cid_state
+            .on_cid_retirement(sequence, self.peer_params.issue_cids_limit())
+            .expect("retire");
+        self.endpoint_events
+            .push_back(EndpointEventInner::RetireConnectionId(
+                now,
+                sequence,
+                allow_more,
+            ));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owns_local_cid(&self, path_id: u32, cid: ConnectionId) -> bool {
+        self.multipath.path_of_local_cid(cid) == Some(path_id)
     }
 
     /// The witness forges a peer CID the client never issued. The reply is

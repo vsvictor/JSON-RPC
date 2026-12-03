@@ -87,6 +87,9 @@ struct Path {
     rx_packet: u64,
     received: ArrayRangeSet,
     pending_acks: ArrayRangeSet,
+    /// A new ack-eliciting packet has arrived since the last PATH_ACK we sent.
+    /// Ranges themselves stay until the peer acknowledges the packet that carried them.
+    ack_pending: bool,
     /// PATH_RESPONSE token owed on this path. It is not written on the path-0 socket.
     response: Option<u64>,
     validation_deadline: Option<Instant>,
@@ -108,6 +111,8 @@ struct Path {
 struct Sent {
     time: Instant,
     size: u16,
+    /// Largest received number this packet acknowledged. `None` when it carried no PATH_ACK.
+    largest_acked: Option<u64>,
 }
 
 struct PathBooks {
@@ -162,6 +167,7 @@ impl Path {
             rx_packet: 0,
             received: ArrayRangeSet::new(),
             pending_acks: ArrayRangeSet::new(),
+            ack_pending: false,
             response: None,
             validation_deadline: None,
             validated: false,
@@ -526,7 +532,10 @@ impl Multipath {
         if path.abandoned || sequence < path.retired_peer_below {
             return Ok(());
         }
-        path.retired_peer_below = retire_prior_to;
+        // A smaller retire_prior_to must not drop a floor a PATH_RETIRE already raised.
+        if retire_prior_to > path.retired_peer_below {
+            path.retired_peer_below = retire_prior_to;
+        }
         path.peer_has_cid = sequence >= retire_prior_to;
         if path.peer_has_cid && path.peer_cid_seq.is_none_or(|current| sequence >= current) {
             path.peer_cid = Some(id);
@@ -644,14 +653,28 @@ impl Multipath {
         Ok(number)
     }
 
-    pub(super) fn note_sent(&mut self, path_id: u32, pn: u64, now: Instant, size: u16) {
+    pub(super) fn note_sent(
+        &mut self,
+        path_id: u32,
+        pn: u64,
+        now: Instant,
+        size: u16,
+        largest_acked: Option<u64>,
+    ) {
         let Some(path) = self.paths.get_mut(&path_id) else {
             return;
         };
         let Some(books) = path.books.as_mut() else {
             return;
         };
-        path.sent.insert(pn, Sent { time: now, size });
+        path.sent.insert(
+            pn,
+            Sent {
+                time: now,
+                size,
+                largest_acked,
+            },
+        );
         let bytes = u64::from(size);
         books.in_flight = books.in_flight.saturating_add(bytes);
         books.congestion.on_sent(now, bytes, pn);
@@ -687,13 +710,18 @@ impl Multipath {
         let mut acked = Vec::new();
         for range in ack.iter() {
             for (&pn, sent) in path.sent.range(range.clone()) {
-                acked.push((pn, sent.time, sent.size));
+                acked.push((pn, sent.time, sent.size, sent.largest_acked));
             }
         }
 
         let mut books = path.books.take().expect("books checked");
-        for (pn, sent_at, size) in acked {
+        for (pn, sent_at, size, covered) in acked {
             path.sent.remove(&pn);
+            // The peer has the ranges this packet carried. A packet that carried
+            // none does not cut them. Loss does not either: that entry is dropped below.
+            if let Some(covered) = covered {
+                path.pending_acks.remove(0..(covered + 1));
+            }
             let bytes = u64::from(size);
             books.in_flight = books.in_flight.saturating_sub(bytes);
             books
@@ -827,6 +855,22 @@ impl Multipath {
         true
     }
 
+    /// An ack-eliciting packet is a reason to send PATH_ACK. The ranges stay either way.
+    pub(super) fn note_ack_eliciting(&mut self, path_id: u32) {
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            if !path.abandoned {
+                path.ack_pending = true;
+            }
+        }
+    }
+
+    /// A PATH_ACK left in a packet. Further dedicated frames wait for a new reason.
+    pub(super) fn acks_sent(&mut self, path_id: u32) {
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            path.ack_pending = false;
+        }
+    }
+
     /// Bytes still allowed before validation. `usize::MAX` when the limit does not apply.
     pub(super) fn allowance(&self, path_id: u32) -> usize {
         self.paths.get(&path_id).map(send_budget).unwrap_or(0)
@@ -910,11 +954,10 @@ impl Multipath {
             if path.books.is_none() {
                 return None;
             }
-            let has_work = path.challenge.is_some()
-                || path.response.is_some()
-                || path.pending_acks.len() != 0
-                || send_abandons;
-            if !has_work || send_budget(path) == 0 {
+            let other = path.challenge.is_some() || path.response.is_some() || send_abandons;
+            // Ranges that are still live are not themselves a reason to send.
+            let dedicated_ack = path.ack_pending && path.pending_acks.len() != 0;
+            if (!other && !dedicated_ack) || send_budget(path) == 0 {
                 return None;
             }
             Some(*id)
@@ -924,7 +967,12 @@ impl Multipath {
         let dst_cid = path.peer_cid?;
         let challenge = path.challenge.take();
         let response = path.response.take();
-        let acks = std::mem::take(&mut path.pending_acks);
+        let piggyback = challenge.is_some() || response.is_some() || send_abandons;
+        let acks = if path.pending_acks.len() != 0 && (path.ack_pending || piggyback) {
+            path.pending_acks.clone()
+        } else {
+            ArrayRangeSet::new()
+        };
         let abandons = if send_abandons {
             self.abandon_queue.drain(..).collect()
         } else {
@@ -948,9 +996,6 @@ impl Multipath {
             }
             if path.response.is_none() {
                 path.response = taken.response;
-            }
-            for range in taken.acks.iter() {
-                path.pending_acks.insert(range);
             }
         }
         for item in taken.abandons.into_iter().rev() {
@@ -1322,7 +1367,7 @@ mod tests {
         assert!(mp.congestion_window(0).is_none());
         let pn = mp.allocate_packet_number(1).unwrap();
         assert_eq!(pn, 0);
-        mp.note_sent(1, pn, now, 1200);
+        mp.note_sent(1, pn, now, 1200, None);
         mp.on_path_ack(1, &ack_one(0), now, 3).unwrap();
         assert!(mp.congestion_window(1).unwrap() > before);
         assert!(mp.congestion_window(0).is_none());
@@ -1344,7 +1389,7 @@ mod tests {
             .unwrap();
         for pn in 0..4 {
             assert_eq!(mp.allocate_packet_number(1).unwrap(), pn);
-            mp.note_sent(1, pn, now, 100);
+            mp.note_sent(1, pn, now, 100, None);
         }
         mp.on_path_ack(1, &ack_one(3), now, 3).unwrap();
         assert!(!mp.has_sent(1, 3));
@@ -1364,5 +1409,21 @@ mod tests {
         assert_eq!(mp.peer_cid_at(1), Some(newer));
         mp.retire_peer_cid(1, 4).unwrap();
         assert!(mp.peer_cid_at(1).is_none());
+    }
+
+    #[test]
+    fn a_smaller_retire_prior_to_does_not_lower_the_floor() {
+        let mut mp = negotiated();
+        let first = ConnectionId::new(&[1, 1, 1, 1]);
+        let kept = ConnectionId::new(&[2, 2, 2, 2]);
+        let below = ConnectionId::new(&[3, 3, 3, 3]);
+        mp.grant_peer_cid(1, 4, 0, first).unwrap();
+        mp.retire_peer_cid(1, 4).unwrap();
+        assert!(mp.peer_cid_at(1).is_none());
+        // retire_prior_to 0 is below the floor the retire just raised.
+        mp.grant_peer_cid(1, 6, 0, kept).unwrap();
+        assert_eq!(mp.peer_cid_at(1), Some(kept));
+        mp.grant_peer_cid(1, 4, 0, below).unwrap();
+        assert_eq!(mp.peer_cid_at(1), Some(kept));
     }
 }

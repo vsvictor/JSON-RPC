@@ -4686,3 +4686,229 @@ fn a_foreign_path_does_not_migrate_and_acks_its_own_number() {
         .open_path(1, now)
         .is_err());
 }
+
+fn multipath_pair() -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut server_config = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport.initial_max_path_id(Some(VarInt::from_u32(1)));
+    server_config.transport = Arc::new(server_transport);
+
+    let mut client_cfg = client_config();
+    let mut client_transport = TransportConfig::default();
+    client_transport.initial_max_path_id(Some(VarInt::from_u32(1)));
+    client_cfg.transport = Arc::new(client_transport);
+
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    let handles = pair.connect_with(client_cfg);
+    (pair, handles.0, handles.1)
+}
+
+fn path_ack_covers(payload: &[u8], path_id: u64, numbers: &[u64]) -> bool {
+    let mut saw = false;
+    for frame in crate::frame::Iter::with_multipath(Bytes::copy_from_slice(payload), true)
+        .expect("frames")
+    {
+        match frame.expect("frame") {
+            crate::frame::Frame::PathAck {
+                path_id: got,
+                ack,
+            } => {
+                assert_ne!(got, 0, "path 0 ack must not carry path 1 numbers");
+                if got == path_id {
+                    assert!(numbers.iter().all(|n| ack.iter().any(|range| range.contains(n))));
+                    saw = true;
+                }
+            }
+            crate::frame::Frame::Ack(_) => {
+                panic!("plain ACK would number path 1 as path 0");
+            }
+            _ => {}
+        }
+    }
+    saw
+}
+
+#[test]
+fn a_lost_path_ack_is_rebuilt_with_the_new_number() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair();
+    let server_local = pair
+        .server_conn_mut(server_ch)
+        .path_local_cid(1)
+        .expect("server path 1 cid");
+    let foreign = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 5), 9));
+    let now = pair.time;
+    let acks_before = pair.server_conn_mut(server_ch).data_pending_ack_ranges();
+
+    let mut ping = Vec::new();
+    ping.write(FrameType::PING);
+    let first = pair
+        .client_conn_mut(client_ch)
+        .seal_1rtt_on_path(1, server_local, &ping);
+    pair.server_conn_mut(server_ch)
+        .handle_test_datagram(now, foreign, &first);
+
+    let mut buf = Vec::new();
+    let sent = pair
+        .server_conn_mut(server_ch)
+        .poll_transmit(now, 1, &mut buf)
+        .expect("path 1 acknowledgement");
+    assert_eq!(sent.destination, foreign);
+    let (_, opened) = pair
+        .client_conn_mut(client_ch)
+        .decode_datagram(&buf[..sent.size])
+        .expect("client opens the first acknowledgement");
+    assert!(path_ack_covers(&opened, 1, &[0]));
+
+    // The acknowledgement is dropped. Live ranges are not a reason to send again.
+    for _ in 0..4 {
+        let mut quiet = Vec::new();
+        if let Some(extra) = pair
+            .server_conn_mut(server_ch)
+            .poll_transmit(now, 1, &mut quiet)
+        {
+            assert_ne!(extra.destination, foreign);
+        }
+    }
+
+    let second = pair.client_conn_mut(client_ch).seal_1rtt_numbered(
+        1,
+        server_local,
+        1,
+        &ping,
+    );
+    pair.server_conn_mut(server_ch)
+        .handle_test_datagram(now, foreign, &second);
+    buf.clear();
+    let sent = pair
+        .server_conn_mut(server_ch)
+        .poll_transmit(now, 1, &mut buf)
+        .expect("rebuilt path 1 acknowledgement");
+    assert_eq!(sent.destination, foreign);
+    let (_, opened) = pair
+        .client_conn_mut(client_ch)
+        .decode_datagram(&buf[..sent.size])
+        .expect("client opens the rebuilt acknowledgement");
+    assert!(path_ack_covers(&opened, 1, &[0, 1]));
+    assert_eq!(
+        pair.server_conn_mut(server_ch).data_pending_ack_ranges(),
+        acks_before
+    );
+}
+
+#[test]
+fn a_retire_ahead_of_a_path_cid_does_not_swap_them() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair();
+    let now = pair.time;
+    let handshake_cid = pair
+        .client_conn_mut(client_ch)
+        .path_local_cid(1)
+        .expect("client path 1 cid");
+    assert_eq!(
+        pair.server_conn_mut(server_ch).path_peer_cid(1),
+        Some(handshake_cid)
+    );
+
+    pair.client_conn_mut(client_ch)
+        .request_test_cids(now, 1, Some(1));
+    let path_request = pair
+        .client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .poll_endpoint_events()
+        .expect("path 1 cid request");
+
+    let sequence = pair.client_conn_mut(client_ch).active_local_cid_seq().0;
+    pair.client_conn_mut(client_ch)
+        .queue_local_cid_retirement(sequence, now);
+    let retire_request = pair
+        .client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .poll_endpoint_events()
+        .expect("path 0 retirement");
+
+    // The retirement event is delivered first. It must not take the path-1 request.
+    let retire_event = pair
+        .client
+        .endpoint
+        .handle_event(client_ch, retire_request)
+        .expect("replacement cid");
+    let path_event = pair
+        .client
+        .endpoint
+        .handle_event(client_ch, path_request)
+        .expect("path 1 cid");
+    let (retire_path, retire_cid) = issued_path(&retire_event);
+    let (path_id, path_cid) = issued_path(&path_event);
+    assert!(retire_path.is_none());
+    assert_eq!(path_id, Some(1));
+    assert_ne!(retire_cid, path_cid);
+
+    pair.client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .handle_event(retire_event);
+    pair.client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .handle_event(path_event);
+
+    let mut saw_path = false;
+    let mut saw_retire = false;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        let Some(sent) = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now, 1, &mut buf)
+        else {
+            break;
+        };
+        let bytes = buf[..sent.size].to_vec();
+        let Some((_, payload)) = pair.server_conn_mut(server_ch).decode_datagram(&bytes) else {
+            continue;
+        };
+        for frame in crate::frame::Iter::with_multipath(Bytes::copy_from_slice(&payload), true)
+            .expect("frames")
+        {
+            match frame.expect("frame") {
+                crate::frame::Frame::PathNewConnectionId { path_id, inner } => {
+                    assert_eq!(path_id, 1);
+                    assert_eq!(inner.id, path_cid);
+                    saw_path = true;
+                }
+                crate::frame::Frame::NewConnectionId(inner) => {
+                    assert_ne!(inner.id, path_cid);
+                    if inner.id == retire_cid {
+                        saw_retire = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_path, "path 1 cid leaves as PATH_NEW_CONNECTION_ID");
+    assert!(saw_retire, "retired cid leaves as NEW_CONNECTION_ID");
+    assert!(pair
+        .client_conn_mut(client_ch)
+        .owns_local_cid(1, handshake_cid));
+    assert_eq!(
+        pair.server_conn_mut(server_ch).path_peer_cid(1),
+        Some(handshake_cid)
+    );
+}
+
+fn issued_path(event: &ConnectionEvent) -> (Option<u32>, ConnectionId) {
+    match &event.0 {
+        crate::shared::ConnectionEventInner::NewIdentifiers(ids, _, path_id) => {
+            assert_eq!(ids.len(), 1);
+            (*path_id, ids[0].id)
+        }
+        _ => panic!("expected new identifiers"),
+    }
+}
