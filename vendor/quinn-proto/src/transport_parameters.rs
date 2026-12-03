@@ -706,6 +706,19 @@ impl VersionInformation {
         self.available[..self.available_len as usize].contains(&version)
     }
 
+    /// Chosen version plus the available list, for the RFC 9368 witness.
+    #[cfg(test)]
+    pub(crate) fn for_witness(chosen: u32, available: &[u32]) -> Self {
+        assert!(available.len() <= VERSION_LIST_CAP);
+        let mut slots = [0; VERSION_LIST_CAP];
+        slots[..available.len()].copy_from_slice(available);
+        Self {
+            chosen,
+            available: slots,
+            available_len: available.len() as u8,
+        }
+    }
+
     fn wire_len(self) -> usize {
         4 * (1 + self.available_len as usize)
     }

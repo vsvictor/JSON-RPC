@@ -591,4 +591,30 @@ mod tests {
             assert!(bytes.len() <= MAX_PACKET);
         }
     }
+
+    #[test]
+    fn a_gapped_block_row_is_not_a_document() {
+        let mut assembly = BlockAssembly::default();
+        let zero = Block {
+            num: 0,
+            more: true,
+            szx: 4,
+        };
+        let two = Block {
+            num: 2,
+            more: false,
+            szx: 4,
+        };
+        let one = Block {
+            num: 1,
+            more: true,
+            szx: 4,
+        };
+        assert!(assembly.push(&zero, b"aa".to_vec()).is_none());
+        assert!(assembly.push(&two, b"cc".to_vec()).is_none());
+        let joined = assembly.push(&one, b"bb".to_vec()).expect("gap filled");
+        assert_eq!(joined, b"aabbcc");
+        let again = assembly.push(&two, b"zz".to_vec()).expect("same end");
+        assert_eq!(again, b"aabbcc");
+    }
 }

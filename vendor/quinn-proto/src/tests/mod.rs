@@ -4355,6 +4355,183 @@ fn ack_bundled_with_datagrams() {
 }
 
 #[test]
+fn first_client_initial_uses_version_1_salt() {
+    use crate::crypto::rustls::{configured_provider, initial_keys, initial_suite_from_provider};
+    use crate::packet::{FixedLengthConnectionIdParser, Header, PartialDecode};
+    use rustls::quic::Version;
+
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    let mut versions = crate::DEFAULT_SUPPORTED_VERSIONS.to_vec();
+    versions.push(crate::QUIC_VERSION_2);
+    assert!(versions.contains(&crate::QUIC_VERSION_2));
+    endpoint_config.supported_versions(versions);
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
+    let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+    let now = Instant::now();
+    let mut client = client_config();
+    client.version(crate::QUIC_VERSION_2);
+    let (_, mut conn) = endpoint
+        .connect(now, client, remote, "localhost")
+        .expect("connect");
+    let mut buf = Vec::new();
+    let transmit = conn.poll_transmit(now, 1, &mut buf).expect("initial");
+    let datagram = &buf[..transmit.size];
+    assert!(datagram[0] & 0x80 != 0, "first flight is a long header");
+    assert_eq!(&datagram[1..5], &crate::QUIC_VERSION_1.to_be_bytes());
+    assert_ne!(&datagram[1..5], &crate::QUIC_VERSION_2.to_be_bytes());
+
+    let supported = [crate::QUIC_VERSION_1, crate::QUIC_VERSION_2];
+    let suite = initial_suite_from_provider(&configured_provider()).expect("aes-128-gcm");
+    let (partial, _) = PartialDecode::new(
+        BytesMut::from(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &supported,
+        true,
+    )
+    .expect("decode");
+    let dcid = *partial.dst_cid();
+    let v1 = initial_keys(Version::V1, dcid, Side::Server, &suite);
+    let mut packet = partial
+        .finish(Some(&*v1.header.remote))
+        .expect("v1 header protection");
+    let pn = match &packet.header {
+        Header::Initial(header) => {
+            assert_eq!(header.version, crate::QUIC_VERSION_1);
+            header.number.expand(0)
+        }
+        _ => panic!("first flight is an Initial"),
+    };
+    v1.packet
+        .remote
+        .decrypt(pn, &packet.header_data, &mut packet.payload)
+        .expect("v1 salt opens the first Initial");
+
+    let (partial, _) = PartialDecode::new(
+        BytesMut::from(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &supported,
+        true,
+    )
+    .expect("decode");
+    let v2 = initial_keys(Version::V2, dcid, Side::Server, &suite);
+    let v2_opens = match partial.finish(Some(&*v2.header.remote)) {
+        Ok(mut packet) => {
+            let pn = match &packet.header {
+                Header::Initial(header) => header.number.expand(0),
+                _ => 0,
+            };
+            v2.packet
+                .remote
+                .decrypt(pn, &packet.header_data, &mut packet.payload)
+                .is_ok()
+        }
+        Err(_) => false,
+    };
+    assert!(!v2_opens, "v2 salt must not open the first Initial");
+}
+
+#[test]
+fn negotiate_version_checks_the_first_flight_and_the_long_header() {
+    use crate::transport_parameters::VersionInformation;
+
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(vec![crate::QUIC_VERSION_1, crate::QUIC_VERSION_2]);
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
+    let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+    let now = Instant::now();
+    let (_, mut conn) = endpoint
+        .connect(now, client_config(), remote, "localhost")
+        .expect("connect");
+    let server = Arc::new(server_config());
+
+    let mismatch = |chosen| {
+        let mut params = TransportParameters::default();
+        params.version_information = Some(VersionInformation::for_witness(
+            chosen,
+            &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+        ));
+        params
+    };
+
+    let server_flight = conn
+        .negotiate_version_witness(
+            Some(Arc::clone(&server)),
+            true,
+            &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+            crate::QUIC_VERSION_1,
+            crate::QUIC_VERSION_1,
+            &mismatch(crate::QUIC_VERSION_2),
+        )
+        .expect_err("chosen version must match the first flight");
+    assert_eq!(server_flight.code, TransportErrorCode::VERSION_NEGOTIATION_ERROR);
+    assert_eq!(
+        server_flight.reason,
+        "client chosen version does not match the first flight"
+    );
+
+    let long_header = conn
+        .negotiate_version_witness(
+            None,
+            true,
+            &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+            crate::QUIC_VERSION_1,
+            crate::QUIC_VERSION_1,
+            &mismatch(crate::QUIC_VERSION_2),
+        )
+        .expect_err("chosen version must match the long header");
+    assert_eq!(long_header.code, TransportErrorCode::VERSION_NEGOTIATION_ERROR);
+    assert_eq!(
+        long_header.reason,
+        "server chosen version disagrees with the long header"
+    );
+
+    let unannounced = conn
+        .negotiate_version_witness(
+            None,
+            true,
+            &[crate::QUIC_VERSION_1],
+            crate::QUIC_VERSION_1,
+            crate::QUIC_VERSION_2,
+            &mismatch(crate::QUIC_VERSION_2),
+        )
+        .expect_err("version 2 is accepted only when the endpoint announces it");
+    assert_eq!(
+        unannounced.reason,
+        "server chosen version disagrees with the long header"
+    );
+    conn.negotiate_version_witness(
+        None,
+        false,
+        &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+        crate::QUIC_VERSION_1,
+        crate::QUIC_VERSION_2,
+        &mismatch(crate::QUIC_VERSION_2),
+    )
+    .expect_err("version information has to be offered with the announcement");
+
+    conn.negotiate_version_witness(
+        None,
+        true,
+        &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+        crate::QUIC_VERSION_1,
+        crate::QUIC_VERSION_2,
+        &mismatch(crate::QUIC_VERSION_2),
+    )
+    .expect("announced version 2 matches the long header");
+    conn.negotiate_version_witness(
+        None,
+        false,
+        &[crate::QUIC_VERSION_1],
+        crate::QUIC_VERSION_1,
+        crate::QUIC_VERSION_1,
+        &mismatch(crate::QUIC_VERSION_1),
+    )
+    .expect("version 1 does not require a version 2 announcement");
+}
+
+#[test]
 fn reject_short_idcid() {
     let _guard = subscribe();
     let client_addr = "[::2]:7890".parse().unwrap();

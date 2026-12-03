@@ -722,4 +722,15 @@ mod version_tests {
         assert_eq!(packet[0], 0xd7);
         assert_eq!(&packet[18..22], &[0xa0, 0xc9, 0x5e, 0x82]);
     }
+
+    #[test]
+    fn provisional_709a50c4_is_not_a_supported_version() {
+        assert_eq!(crate::QUIC_VERSION_2, 0x6b33_43cf);
+        assert!(!crate::DEFAULT_SUPPORTED_VERSIONS.contains(&0x709a_50c4));
+        assert!(interpret_version(0x709a_50c4).is_err());
+        assert!(matches!(
+            interpret_version(0x6b33_43cf).unwrap(),
+            Version::V2
+        ));
+    }
 }

@@ -3588,6 +3588,52 @@ impl Connection {
         Ok(())
     }
 
+    /// Records [`Self::negotiate_version`] without changing the negotiation.
+    ///
+    /// `as_server` swaps the side for one call. Versions and the two switches
+    /// are restored with the side, so a witness can reuse one connection.
+    #[cfg(test)]
+    pub(crate) fn negotiate_version_witness(
+        &mut self,
+        as_server: Option<Arc<ServerConfig>>,
+        send_version_information: bool,
+        supported_versions: &[u32],
+        original_version: u32,
+        long_header_version: u32,
+        params: &TransportParameters,
+    ) -> Result<(), TransportError> {
+        let saved_side = as_server.map(|server_config| {
+            mem::replace(
+                &mut self.side,
+                ConnectionSide::Server { server_config },
+            )
+        });
+        let saved_config = Arc::clone(&self.config);
+        let saved_endpoint = Arc::clone(&self.endpoint_config);
+        let saved_original = self.original_version;
+        let saved_version = self.version;
+
+        let mut transport = TransportConfig::default();
+        transport.send_version_information(send_version_information);
+        self.config = Arc::new(transport);
+        let mut endpoint = EndpointConfig::default();
+        endpoint.supported_versions(supported_versions.to_vec());
+        self.endpoint_config = Arc::new(endpoint);
+        self.original_version = original_version;
+        self.version = long_header_version;
+
+        let result = self.negotiate_version(params);
+
+        self.config = saved_config;
+        self.endpoint_config = saved_endpoint;
+        self.original_version = saved_original;
+        self.version = saved_version;
+        if let Some(side) = saved_side {
+            self.side = side;
+        }
+        result
+    }
+
     /// Path 1 stays closed. A successful profile does not send `initial_max_path_id`.
     fn open_path_one(&mut self) {
         let _ = (
