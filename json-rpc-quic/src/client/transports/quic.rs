@@ -105,9 +105,11 @@ impl QuicClientTransport {
 
     /// Connect with `profile` and start reading unidirectional pushes.
     ///
+    /// The default profile does not call [`quinn::Connecting::into_0rtt`].
     /// When `profile.zero_rtt` is set and session resumption has early-data keys,
-    /// the returned connection can carry the first document before the handshake
-    /// finishes. A rejection sends that document once more after the handshake.
+    /// one allowed document may be written before the handshake finishes. A
+    /// rejection writes that same document once more after the handshake. A
+    /// disallowed buffer waits until the handshake is confirmed.
     ///
     /// # Errors
     ///
@@ -309,7 +311,8 @@ async fn open_documented_stream(
     message: &[u8],
     cancel: Option<&CancellationToken>,
 ) -> Result<(SendStream, RecvStream), TransportError> {
-    if early.already_rejected().await {
+    if early.already_rejected().await || !crate::profile::early_document_allowed(message) {
+        let _ = early.rejected_after_write().await;
         return write_bi(connection, message, cancel)
             .await
             .map_err(fail_into_transport);

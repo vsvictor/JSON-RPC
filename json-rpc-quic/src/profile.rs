@@ -127,7 +127,7 @@ impl Default for QuicProfile {
             congestion: QuicCongestion::Cubic,
             spin: true,
             keep_alive: None,
-            zero_rtt: true,
+            zero_rtt: false,
             version_2: true,
             compatible_version_negotiation: true,
             multipath: false,
@@ -501,6 +501,42 @@ fn push_side_channels(
     }
 }
 
+/// One unary `"3.0"` or `"4.0"` request that may be written before the handshake
+/// is confirmed.
+///
+/// The buffer has to pass [`json_rpc_core::decode_message`] as a single request.
+/// It needs `options.idempotencyKey`, it must not set `options.stream`, and the
+/// method must not be `rpc.negotiate`. A second JSON value, `"2.0"`, a `WSU2`
+/// frame, and a stream fail the check. `"2.0"` with `options` is `-32600` from
+/// that decoder.
+pub(crate) fn early_document_allowed(bytes: &[u8]) -> bool {
+    let mut allowed = json_rpc_core::DialectSet::empty();
+    allowed.insert(json_rpc_core::Dialect::V2);
+    allowed.insert(json_rpc_core::Dialect::V3);
+    allowed.insert(json_rpc_core::Dialect::V4);
+    let Ok(json_rpc_core::Message::Request(request)) =
+        json_rpc_core::decode_message(bytes, allowed)
+    else {
+        return false;
+    };
+    if !matches!(
+        request.dialect,
+        json_rpc_core::Dialect::V3 | json_rpc_core::Dialect::V4
+    ) {
+        return false;
+    }
+    if !matches!(request.options().stream(), json_rpc_core::StreamOption::Off) {
+        return false;
+    }
+    if request.options().idempotency_key().is_none() {
+        return false;
+    }
+    let Some(method) = request.method.as_deref() else {
+        return false;
+    };
+    method != "rpc.negotiate"
+}
+
 pub(crate) fn map_send_datagram(error: SendDatagramError) -> QuicDatagramError {
     match error {
         SendDatagramError::UnsupportedByPeer => QuicDatagramError::UnsupportedByPeer,
@@ -537,7 +573,7 @@ mod tests {
 
     use super::{
         FIXED_UNSUPPORTED, GREASE_VERSIONS, QUIC_VERSION_1, QUIC_VERSION_2, QuicCongestion,
-        QuicExtension, QuicProfile, advertised_versions, apply_quic_profile,
+        QuicExtension, QuicProfile, advertised_versions, apply_quic_profile, early_document_allowed,
     };
     use quinn::{EndpointConfig, TransportConfig};
 
@@ -548,7 +584,7 @@ mod tests {
         assert!(profile.datagrams);
         assert!(profile.spin);
         assert!(profile.keep_alive.is_none());
-        assert!(profile.zero_rtt);
+        assert!(!profile.zero_rtt);
         assert!(profile.version_2);
         assert!(profile.compatible_version_negotiation);
         assert!(!profile.multipath);
@@ -573,6 +609,7 @@ mod tests {
         assert_eq!(report.versions(), versions.as_slice());
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Multipath);
+        expected.push(QuicExtension::ZeroRtt);
         assert_eq!(report.unsupported(), expected.as_slice());
         assert!(
             !report
@@ -581,7 +618,7 @@ mod tests {
         );
         assert!(!report.unsupported().contains(&QuicExtension::Version2));
         assert!(report.unsupported().contains(&QuicExtension::Multipath));
-        assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
+        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
         assert!(!report.unsupported().contains(&QuicExtension::Datagram));
         assert!(!report.unsupported().contains(&QuicExtension::GreaseQuicBit));
         assert!(!report.unsupported().contains(&QuicExtension::SpinBit));
@@ -601,6 +638,43 @@ mod tests {
         assert!(transport_text.contains("initial_max_path_id: None"));
         assert!(transport_text.contains("ack_frequency_config: None"));
         assert_transport_keeps_idle_and_mtu(&transport_text);
+    }
+
+    #[test]
+    fn early_data_allows_one_keyed_unary_3_or_4() {
+        let allowed_3 =
+            br#"{"jsonrpc":"3.0","method":"charge","id":1,"options":{"idempotencyKey":"retry-1"}}"#;
+        let allowed_4 =
+            br#"{"jsonrpc":"4.0","method":"charge","id":1,"options":{"idempotencyKey":"retry-1"}}"#;
+        assert!(early_document_allowed(allowed_3));
+        assert!(early_document_allowed(allowed_4));
+
+        let version_2 = br#"{"jsonrpc":"2.0","method":"charge","id":1,"options":{"idempotencyKey":"retry-1"}}"#;
+        let mut dialects = json_rpc_core::DialectSet::empty();
+        dialects.insert(json_rpc_core::Dialect::V2);
+        dialects.insert(json_rpc_core::Dialect::V3);
+        dialects.insert(json_rpc_core::Dialect::V4);
+        let error = json_rpc_core::decode_message(version_2, dialects).unwrap_err();
+        assert_eq!(error.code, -32600);
+        assert!(!early_document_allowed(version_2));
+        assert!(!early_document_allowed(
+            br#"{"jsonrpc":"2.0","method":"charge","id":1}"#
+        ));
+
+        let mut second = allowed_3.to_vec();
+        second.extend_from_slice(allowed_3);
+        assert!(!early_document_allowed(&second));
+        assert!(!early_document_allowed(
+            br#"{"jsonrpc":"3.0","method":"charge","id":1,"options":{"stream":true,"idempotencyKey":"retry-1"}}"#
+        ));
+        assert!(!early_document_allowed(
+            br#"{"jsonrpc":"3.0","method":"rpc.negotiate","id":1,"options":{"idempotencyKey":"retry-1"}}"#
+        ));
+        assert!(!early_document_allowed(
+            br#"{"jsonrpc":"3.0","method":"charge","id":1}"#
+        ));
+        assert!(!early_document_allowed(b"WSU2\x01\x01\x00\x00\x00\x02{}"));
+        assert!(!early_document_allowed(crate::CONTROL_PING));
     }
 
     #[test]
@@ -653,6 +727,7 @@ mod tests {
         assert!(!report.datagrams());
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Multipath);
+        expected.push(QuicExtension::ZeroRtt);
         expected.push(QuicExtension::Datagram);
         expected.push(QuicExtension::GreaseQuicBit);
         assert_eq!(report.unsupported(), expected.as_slice());
@@ -780,6 +855,7 @@ mod tests {
         assert_eq!(report.congestion(), QuicCongestion::Bbr);
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Multipath);
+        expected.push(QuicExtension::ZeroRtt);
         assert_eq!(report.unsupported(), expected.as_slice());
         let _ = (endpoint, transport);
     }
@@ -795,6 +871,7 @@ mod tests {
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Multipath);
+        expected.push(QuicExtension::ZeroRtt);
         assert_eq!(report.unsupported(), expected.as_slice());
         assert!(format!("{transport:?}").contains("ack_frequency_config: Some"));
         let _ = endpoint;
@@ -812,6 +889,7 @@ mod tests {
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Multipath);
+        expected.push(QuicExtension::ZeroRtt);
         expected.push(QuicExtension::Qlog);
         assert_eq!(report.unsupported(), expected.as_slice());
         let _ = (endpoint, transport);
@@ -829,6 +907,7 @@ mod tests {
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Multipath);
+        expected.push(QuicExtension::ZeroRtt);
         assert_eq!(report.unsupported(), expected.as_slice());
         assert!(!report.unsupported().contains(&QuicExtension::Qlog));
         let _ = (endpoint, transport);

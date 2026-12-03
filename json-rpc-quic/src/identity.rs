@@ -74,8 +74,9 @@ pub fn quic_endpoint(
 /// Bind `addr` and build a server [`quinn::Endpoint`] that advertises `alpn`.
 ///
 /// [`apply_quic_profile`] runs with [`QuicProfile::default`] before
-/// [`quinn::Endpoint::new`]. The default profile enables early data, so the
-/// TLS config sets `max_early_data_size` to [`u32::MAX`]. TLS 1.3 is the only
+/// [`quinn::Endpoint::new`]. That profile leaves early data off, so the TLS
+/// config sets `max_early_data_size` to 0. `u32::MAX` is used only when the
+/// profile that builds the endpoint has `zero_rtt` set. TLS 1.3 is the only
 /// protocol version. The socket is a nonblocking [`std::net::UdpSocket`]
 /// passed to [`quinn::Endpoint::new`].
 ///
@@ -104,16 +105,13 @@ pub fn quic_endpoint_with_alpn(
     .with_single_cert(identity.certs, identity.key)
     .map_err(|error| QuicPemError::new(error.to_string()))?;
     tls.alpn_protocols = vec![alpn.to_vec()];
-    tls.max_early_data_size = u32::MAX;
+    let profile = QuicProfile::default();
+    tls.max_early_data_size = early_data_limit(profile.zero_rtt);
 
     let mut endpoint_config = quinn::EndpointConfig::default();
     let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(
-        &mut endpoint_config,
-        &mut transport,
-        &QuicProfile::default(),
-    )
-    .map_err(|error| QuicPemError::new(error.to_string()))?;
+    apply_quic_profile(&mut endpoint_config, &mut transport, &profile)
+        .map_err(|error| QuicPemError::new(error.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|error| QuicPemError::new(error.to_string()))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -128,6 +126,10 @@ pub fn quic_endpoint_with_alpn(
         .map_err(|error| QuicPemError::new(error.to_string()))?;
     quinn::Endpoint::new(endpoint_config, Some(server_config), socket, runtime)
         .map_err(|error| QuicPemError::new(error.to_string()))
+}
+
+fn early_data_limit(zero_rtt: bool) -> u32 {
+    if zero_rtt { u32::MAX } else { 0 }
 }
 
 fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, QuicPemError> {
@@ -157,13 +159,22 @@ mod tests {
 
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-    use super::{QuicIdentity, quic_endpoint_with_alpn, quic_identity_from_pem};
+    use super::{QuicIdentity, early_data_limit, quic_endpoint_with_alpn, quic_identity_from_pem};
+    use crate::QuicProfile;
 
     #[test]
     fn empty_pem_is_an_error_before_a_socket() {
         assert_empty(b"", b"");
         assert_empty(b"", b"not-empty");
         assert_empty(b"not-empty", b"");
+    }
+
+    #[test]
+    fn default_profile_sets_early_data_limit_to_zero() {
+        let profile = QuicProfile::default();
+        assert!(!profile.zero_rtt);
+        assert_eq!(early_data_limit(profile.zero_rtt), 0);
+        assert_eq!(early_data_limit(true), u32::MAX);
     }
 
     #[test]

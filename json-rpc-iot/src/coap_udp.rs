@@ -3,14 +3,16 @@
 //! Observe, Uri-Path, Content-Format, Block1, and Block2 sit on the CoAP
 //! header. The `WSU2` frame stays the payload. A unary call is one confirmable
 //! POST and one piggybacked Content (or an empty acknowledgement). A body that
-//! does not fit in 4096 bytes is split into Block1 or Block2 and joined before
+//! does not fit in 1152 bytes is split into Block1 or Block2 and joined before
 //! the dispatcher sees it. A stream keeps that POST's token. The first frame
 //! may ride the POST acknowledgement. Each later frame is a confirmable
-//! message with the same token and a larger message id. One body is one JSON
-//! document. A confirmable packet is repeated every 50 ms, five more times
-//! after the first send. The listener answers a repeated message id from a
-//! 30 s cache and does not call the dispatcher again. An empty ping accepts an
-//! empty acknowledgement or an empty Reset. The listener does not send Reset.
+//! message with the same token and a larger message id. Option 6 is not
+//! written. One body is one JSON document. A confirmable packet follows RFC
+//! 7252 §4.8: the first timeout is drawn from 2 s to 3 s and then doubles, and
+//! the fourth retransmission is the last. The listener answers a repeated
+//! message id from an exchange-lifetime cache (247 s on those constants) and
+//! does not call the dispatcher again. An empty ping accepts an empty
+//! acknowledgement or an empty Reset. The listener does not send Reset.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -42,10 +44,11 @@ use crate::coap::{
 };
 use crate::wsu2::{self, Frame};
 
-const RETRY_INTERVAL: Duration = Duration::from_millis(50);
-const EXTRA_ATTEMPTS: u32 = 5;
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_RETRANSMIT: u32 = 4;
+const MAX_LATENCY: Duration = Duration::from_secs(100);
+const DRAW_SCALE: u16 = 1000;
 const CACHE_CAP: usize = 4096;
-const CACHE_TTL: Duration = Duration::from_secs(30);
 const INBOX_CAP: usize = 64;
 
 struct Inner {
@@ -232,13 +235,7 @@ impl Inner {
 
     async fn ping(&self) -> Result<(), TransportError> {
         let response = self
-            .deliver(
-                CODE_EMPTY,
-                &[],
-                false,
-                WireOptions::default(),
-                Duration::from_millis(50),
-            )
+            .deliver(CODE_EMPTY, &[], false, WireOptions::default())
             .await?;
         if !empty_ping_reply(&response) {
             return Err(TransportError::new("CoAP ping body"));
@@ -249,13 +246,7 @@ impl Inner {
     async fn send(&self, message: Bytes) -> Result<Option<Bytes>, TransportError> {
         let payload = self.prepare(&message)?;
         let response = self
-            .deliver(
-                CODE_POST,
-                &payload,
-                true,
-                document_options(&message, None),
-                Duration::from_secs(2),
-            )
+            .deliver(CODE_POST, &payload, true, document_options(&message))
             .await?;
         if response.ty == TYPE_RST {
             return Err(TransportError::new("CoAP reset"));
@@ -307,7 +298,7 @@ impl Inner {
         frames: mpsc::Sender<Result<Bytes, TransportError>>,
     ) -> Result<(), TransportError> {
         let payload = self.prepare(&message)?;
-        let options = document_options(&message, Some(0));
+        let options = document_options(&message);
         let first_id = self.alloc_id();
         let token = first_id.to_be_bytes().to_vec();
         let pieces = split_body(token.len(), options, &payload, true)?;
@@ -340,7 +331,9 @@ impl Inner {
                 Ok(bytes) if bytes.len() <= MAX_PACKET => bytes,
                 Ok(_) => {
                     self.remove_stream(&token);
-                    return Err(TransportError::new("CoAP packet exceeds 4096 bytes"));
+                    return Err(TransportError::new(format!(
+                        "CoAP packet exceeds {MAX_PACKET} bytes"
+                    )));
                 }
                 Err(error) => {
                     self.remove_stream(&token);
@@ -348,16 +341,14 @@ impl Inner {
                 }
             };
             if index != last {
-                if let Err(error) = self
-                    .exchange_packet(id, &token, &bytes, RETRY_INTERVAL)
-                    .await
-                {
+                if let Err(error) = self.exchange_packet(id, &token, &bytes).await {
                     self.remove_stream(&token);
                     return Err(error);
                 }
                 continue;
             }
-            let mut attempts = 0_u32;
+            let draw = production_draw();
+            let mut retransmits_sent = 0_u32;
             loop {
                 let (done_tx, done_rx) = oneshot::channel();
                 {
@@ -375,7 +366,12 @@ impl Inner {
                     lock(&self.state).pending.remove(&id);
                     return Err(failed(error));
                 }
-                match timeout(RETRY_INTERVAL, done_rx).await {
+                let Some(wait) = retransmit_delay(ACK_TIMEOUT, draw, retransmits_sent) else {
+                    self.remove_stream(&token);
+                    lock(&self.state).pending.remove(&id);
+                    return Err(TransportError::new("CoAP response timed out"));
+                };
+                match timeout(wait, done_rx).await {
                     Ok(Ok(Ok(()))) => return Ok(()),
                     Ok(Ok(Err(error))) => {
                         self.remove_stream(&token);
@@ -390,11 +386,12 @@ impl Inner {
                         state.pending.remove(&id);
                     }
                 }
-                if attempts == EXTRA_ATTEMPTS {
+                let next = retransmits_sent.saturating_add(1);
+                if retransmit_delay(ACK_TIMEOUT, draw, next).is_none() {
                     self.remove_stream(&token);
                     return Err(TransportError::new("CoAP response timed out"));
                 }
-                attempts += 1;
+                retransmits_sent = next;
             }
         }
         self.remove_stream(&token);
@@ -413,7 +410,6 @@ impl Inner {
         payload: &[u8],
         with_token: bool,
         options: WireOptions,
-        wait: Duration,
     ) -> Result<Packet, TransportError> {
         let message_id = self.alloc_id();
         let token = if with_token {
@@ -422,7 +418,6 @@ impl Inner {
             Vec::new()
         };
         let pieces = split_body(token.len(), options, payload, code == CODE_POST)?;
-        let last = pieces.len().saturating_sub(1);
         let mut response = None;
         for (index, (opts, chunk)) in pieces.iter().enumerate() {
             let id = if index == 0 {
@@ -432,10 +427,11 @@ impl Inner {
             };
             let bytes = encode_with(TYPE_CON, code, id, &token, opts, chunk)?;
             if bytes.len() > MAX_PACKET {
-                return Err(TransportError::new("CoAP packet exceeds 4096 bytes"));
+                return Err(TransportError::new(format!(
+                    "CoAP packet exceeds {MAX_PACKET} bytes"
+                )));
             }
-            let piece_wait = if index == last { wait } else { RETRY_INTERVAL };
-            response = Some(self.exchange_packet(id, &token, &bytes, piece_wait).await?);
+            response = Some(self.exchange_packet(id, &token, &bytes).await?);
         }
         response.ok_or_else(|| TransportError::new("CoAP response timed out"))
     }
@@ -445,9 +441,9 @@ impl Inner {
         message_id: u16,
         token: &[u8],
         bytes: &[u8],
-        wait: Duration,
     ) -> Result<Packet, TransportError> {
-        let mut attempts = 0_u32;
+        let draw = production_draw();
+        let mut retransmits_sent = 0_u32;
         loop {
             let (tx, rx) = oneshot::channel();
             {
@@ -464,6 +460,10 @@ impl Inner {
                 lock(&self.state).pending.remove(&message_id);
                 return Err(failed(error));
             }
+            let Some(wait) = retransmit_delay(ACK_TIMEOUT, draw, retransmits_sent) else {
+                lock(&self.state).pending.remove(&message_id);
+                return Err(TransportError::new("CoAP response timed out"));
+            };
             match timeout(wait, rx).await {
                 Ok(Ok(response)) => return Ok(response),
                 Ok(Err(_)) => return Err(TransportError::new("CoAP response timed out")),
@@ -472,10 +472,11 @@ impl Inner {
                     state.pending.remove(&message_id);
                 }
             }
-            if attempts == EXTRA_ATTEMPTS {
+            let next = retransmits_sent.saturating_add(1);
+            if retransmit_delay(ACK_TIMEOUT, draw, next).is_none() {
                 return Err(TransportError::new("CoAP response timed out"));
             }
-            attempts += 1;
+            retransmits_sent = next;
         }
     }
 
@@ -814,9 +815,9 @@ fn next_message_id(id: u16) -> u16 {
     }
 }
 
-fn document_options(document: &[u8], observe: Option<u32>) -> WireOptions {
+fn document_options(document: &[u8]) -> WireOptions {
     WireOptions {
-        observe,
+        observe: None,
         uri_path: method_bytes(document),
         content_format_json: !document.is_empty()
             && serde_json::from_slice::<serde_json::Value>(document).is_ok(),
@@ -1116,7 +1117,6 @@ async fn drive_stream<P>(
     let mut last_id = request_id;
     let mut first = true;
     let mut sent_any = false;
-    let mut frame_no = 0_u32;
     loop {
         if pending.is_none()
             && let Some(frame) = ready.pop_front()
@@ -1132,7 +1132,6 @@ async fn drive_stream<P>(
                 &mut first,
                 &mut pending,
                 &mut sent_any,
-                &mut frame_no,
                 &frame,
             )
             .await
@@ -1155,7 +1154,6 @@ async fn drive_stream<P>(
                     &mut first,
                     &mut pending,
                     &mut sent_any,
-                    &mut frame_no,
                     &document,
                 )
                 .await
@@ -1209,12 +1207,13 @@ async fn drive_stream<P>(
                 let Some(item) = pending.as_mut() else {
                     continue;
                 };
-                if item.attempts == EXTRA_ATTEMPTS {
+                let next = item.retransmits_sent.saturating_add(1);
+                let Some(pause) = retransmit_delay(ACK_TIMEOUT, item.draw, next) else {
                     egress.cancel();
                     break;
-                }
-                item.attempts += 1;
-                item.deadline = Instant::now() + RETRY_INTERVAL;
+                };
+                item.retransmits_sent = next;
+                item.deadline = Instant::now() + pause;
                 let bytes = item.bytes.clone();
                 if socket.send_to(&bytes, peer).await.is_err() {
                     egress.cancel();
@@ -1242,7 +1241,8 @@ async fn drive_stream<P>(
 struct PendingPush {
     id: u16,
     bytes: Vec<u8>,
-    attempts: u32,
+    retransmits_sent: u32,
+    draw: u16,
     deadline: Instant,
 }
 
@@ -1257,13 +1257,12 @@ async fn send_frame(
     first: &mut bool,
     pending: &mut Option<PendingPush>,
     sent_any: &mut bool,
-    frame_no: &mut u32,
     frame: &[u8],
 ) -> bool {
     let Some(payload) = frame_payload(frame, wsu2) else {
         return false;
     };
-    let options = document_options(frame, Some(*frame_no));
+    let options = document_options(frame);
     let Ok(pieces) = split_body(token.len(), options, &payload, false) else {
         return false;
     };
@@ -1302,17 +1301,19 @@ async fn send_frame(
     }
     *last_id = cursor;
     *sent_any = true;
-    *frame_no = frame_no.saturating_add(1);
     if let Some((id, bytes)) = encoded
         .iter()
         .rev()
         .find_map(|(ty, id, bytes)| (*ty == TYPE_CON).then_some((*id, bytes.clone())))
     {
+        let draw = production_draw();
+        let pause = retransmit_delay(ACK_TIMEOUT, draw, 0).unwrap_or(ACK_TIMEOUT);
         *pending = Some(PendingPush {
             id,
             bytes,
-            attempts: 0,
-            deadline: Instant::now() + RETRY_INTERVAL,
+            retransmits_sent: 0,
+            draw,
+            deadline: Instant::now() + pause,
         });
     }
     true
@@ -1369,7 +1370,7 @@ where
     {
         Some(body) => {
             let payload = frame_payload(&body, wsu2)?;
-            (payload, document_options(&body, None))
+            (payload, document_options(&body))
         }
         None => {
             let bytes = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"").ok()?;
@@ -1429,7 +1430,7 @@ impl Cache {
 
     fn store_all(&mut self, message_id: u16, packets: Vec<Vec<u8>>) {
         if let Some(slot) = self.slots.get_mut(&message_id) {
-            slot.expires = Instant::now() + CACHE_TTL;
+            slot.expires = Instant::now() + exchange_lifetime();
             slot.packets = packets;
             return;
         }
@@ -1443,7 +1444,7 @@ impl Cache {
         self.slots.insert(
             message_id,
             Slot {
-                expires: Instant::now() + CACHE_TTL,
+                expires: Instant::now() + exchange_lifetime(),
                 packets,
             },
         );
@@ -1452,6 +1453,37 @@ impl Cache {
 
 fn failed(error: impl std::fmt::Display) -> TransportError {
     TransportError::new(error.to_string())
+}
+
+/// Wait after a transmission.
+///
+/// `draw` is `0..=1000`. `0` is `ack_timeout`. `1000` is `ack_timeout * 3/2`.
+/// `retransmits_sent` is how many retransmissions have already gone out, so
+/// `0` is the wait after the initial send and `4` is the wait after the
+/// fourth retransmission. A fifth retransmission is not scheduled.
+fn retransmit_delay(ack_timeout: Duration, draw: u16, retransmits_sent: u32) -> Option<Duration> {
+    if retransmits_sent > MAX_RETRANSMIT {
+        return None;
+    }
+    let draw = u32::from(draw.min(DRAW_SCALE));
+    let extra = ack_timeout / 2u32;
+    let initial = ack_timeout.saturating_add(extra.saturating_mul(draw) / u32::from(DRAW_SCALE));
+    Some(initial.saturating_mul(1_u32 << retransmits_sent))
+}
+
+fn production_draw() -> u16 {
+    let mut bytes = [0_u8; 2];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return 0;
+    }
+    u16::from_le_bytes(bytes) % (DRAW_SCALE + 1)
+}
+
+/// `MAX_TRANSMIT_SPAN + 2 * MAX_LATENCY + PROCESSING_DELAY` at the production constants.
+fn exchange_lifetime() -> Duration {
+    let span = ACK_TIMEOUT.saturating_mul(15).saturating_mul(3) / 2u32;
+    span.saturating_add(MAX_LATENCY.saturating_mul(2))
+        .saturating_add(ACK_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -1471,7 +1503,10 @@ mod tests {
     };
     use tokio::{net::UdpSocket, time::timeout};
 
-    use super::{CoapClientTransport, WebSocketCoapClientTransport, serve_coap, serve_ws_coap};
+    use super::{
+        CoapClientTransport, DRAW_SCALE, WebSocketCoapClientTransport, exchange_lifetime,
+        retransmit_delay, serve_coap, serve_ws_coap,
+    };
     use crate::coap::{
         CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON, TYPE_RST,
         decode, encode,
@@ -1571,7 +1606,7 @@ mod tests {
         assert_eq!(first.message_id, 9);
         assert_eq!(first.token, token);
         assert_eq!(first.payload, br#"{"n":1}"#);
-        assert_eq!(first.observe, Some(0));
+        assert_eq!(first.observe, None);
         assert_eq!(first.content_format, Some(50));
         assert!(first.uri_path.is_none());
         assert!(first.block2.is_none());
@@ -1581,7 +1616,7 @@ mod tests {
         assert_eq!(second.token, token);
         assert!(second.message_id > first.message_id);
         assert_eq!(second.payload, br#"{"n":2}"#);
-        assert_eq!(second.observe, Some(1));
+        assert_eq!(second.observe, None);
         assert_eq!(second.content_format, Some(50));
         assert!(second.uri_path.is_none());
         assert!(second.block2.is_none());
@@ -1757,6 +1792,26 @@ mod tests {
         let response = pending.await.unwrap().unwrap().unwrap();
         assert_eq!(response.as_ref(), br#"{"method":"rpc"}"#);
         server.shutdown().await;
+    }
+
+    #[test]
+    fn schedule_doubles_and_stops_after_the_fourth_retransmit() {
+        let ack = Duration::from_millis(5);
+        assert_eq!(retransmit_delay(ack, 0, 0), Some(ack));
+        assert_eq!(retransmit_delay(ack, 0, 1), Some(ack.saturating_mul(2)));
+        assert_eq!(retransmit_delay(ack, 0, 2), Some(ack.saturating_mul(4)));
+        assert_eq!(retransmit_delay(ack, 0, 3), Some(ack.saturating_mul(8)));
+        assert_eq!(retransmit_delay(ack, 0, 4), Some(ack.saturating_mul(16)));
+        assert!(retransmit_delay(ack, 0, 5).is_none());
+
+        let wide = Duration::from_millis(10);
+        let full = retransmit_delay(wide, DRAW_SCALE, 0).unwrap();
+        assert_eq!(full, wide + wide / 2u32);
+        assert_eq!(
+            retransmit_delay(wide, DRAW_SCALE, 1).unwrap(),
+            full.saturating_mul(2)
+        );
+        assert_eq!(exchange_lifetime(), Duration::from_secs(247));
     }
 
     async fn recv_packet(socket: &UdpSocket) -> Packet {

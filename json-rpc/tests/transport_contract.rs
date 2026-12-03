@@ -163,6 +163,13 @@ fn stream_server() -> RpcServer {
     server
 }
 
+fn echo_only_server() -> RpcServer {
+    RpcServer::builder()
+        .register("echo", |params| async move { Ok(params) })
+        .unwrap()
+        .build()
+}
+
 async fn connect_client(
     endpoint: quinn::Endpoint,
     address: SocketAddr,
@@ -654,13 +661,14 @@ async fn quic_datagrams_disabled_still_echoes() {
         );
         assert!(!report.unsupported().contains(&QuicExtension::Version2));
         assert!(report.unsupported().contains(&QuicExtension::Multipath));
-        assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
+        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
         let address = endpoint.local_addr().unwrap();
         let running = serve(endpoint, Arc::new(server)).unwrap();
         let transport =
             QuicClientTransport::connect_with(client_endpoint, address, "localhost", &profile)
                 .await
                 .unwrap();
+        assert!(!transport.attempted_early_data());
         let connection = transport.connection_report();
         assert!(!connection.datagrams());
         assert_eq!(connection.version(), 0x6b33_43cf);
@@ -775,7 +783,7 @@ async fn quic_rejected_early_data_is_one_repeated_document() {
         let (issuer, _) = bind_server(cert.clone(), &key_der, &profile, true);
         let client = bind_client(cert.clone(), &profile, true);
         let issuer_address = issuer.local_addr().unwrap();
-        let running = serve(issuer, Arc::new(stream_server())).unwrap();
+        let running = serve(issuer, Arc::new(echo_only_server())).unwrap();
         let transport = QuicClientTransport::connect(client.clone(), issuer_address, "localhost")
             .await
             .unwrap();
@@ -797,16 +805,20 @@ async fn quic_rejected_early_data_is_one_repeated_document() {
 
         let (rejector, _) = bind_server(cert, &key_der, &profile, false);
         let rejector_address = rejector.local_addr().unwrap();
-        let running = serve(rejector, Arc::new(stream_server())).unwrap();
-        let transport = QuicClientTransport::connect(client, rejector_address, "localhost")
-            .await
-            .unwrap();
+        let running = serve(rejector, Arc::new(echo_only_server())).unwrap();
+        let early = QuicProfile {
+            zero_rtt: true,
+            ..QuicProfile::default()
+        };
+        let transport =
+            QuicClientTransport::connect_with(client, rejector_address, "localhost", &early)
+                .await
+                .unwrap();
         assert!(transport.attempted_early_data());
-        let response = transport.send(request).await.unwrap().unwrap();
-        let value: Value = serde_json::from_slice(&response).unwrap();
-        assert_eq!(value["jsonrpc"], "2.0");
-        assert_eq!(value["result"], json!(["ticket"]));
-        assert!(!response.contains(&b'\n'));
+        let early_request = Bytes::from_static(
+            br#"{"jsonrpc":"3.0","method":"echo","params":["ticket"],"id":9,"options":{"idempotencyKey":"retry-1"}}"#,
+        );
+        transport.send(early_request).await.unwrap().unwrap();
         assert_eq!(running.metrics().snapshot().streams_opened, 1);
         drop(transport);
         shutdown(running).await;

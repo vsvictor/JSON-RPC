@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use json_rpc_transport::TransportError;
 
-pub(crate) const MAX_PACKET: usize = 4096;
+pub(crate) const MAX_PACKET: usize = 1152;
 pub(crate) const CODE_EMPTY: u8 = 0;
 pub(crate) const CODE_POST: u8 = 2;
 pub(crate) const CODE_CONTENT: u8 = 69;
@@ -147,7 +147,7 @@ pub(crate) fn encode_with(
     Ok(out)
 }
 
-/// Splits `payload` only when one frame would pass `4096`.
+/// Splits `payload` only when one frame would pass 1152 bytes.
 ///
 /// NUM starts at 0. M is set on every frame except the last. SZX is the
 /// largest value in `0..=6` whose frame still fits.
@@ -194,7 +194,9 @@ pub(crate) fn split_body(
             return Ok(pieces);
         }
     }
-    Err(TransportError::new("CoAP packet exceeds 4096 bytes"))
+    Err(TransportError::new(format!(
+        "CoAP packet exceeds {MAX_PACKET} bytes"
+    )))
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
@@ -577,5 +579,16 @@ mod tests {
             joined = assembly.push(&block, packet.payload);
         }
         assert_eq!(joined.as_deref(), Some(body.as_slice()));
+    }
+
+    #[test]
+    fn a_body_over_1152_is_not_one_datagram() {
+        let body = vec![b'x'; 1152];
+        let pieces = split_body(0, WireOptions::default(), &body, true).unwrap();
+        assert!(pieces.len() > 1);
+        for (options, chunk) in &pieces {
+            let bytes = encode_with(TYPE_CON, CODE_POST, 1, &[], options, chunk).unwrap();
+            assert!(bytes.len() <= MAX_PACKET);
+        }
     }
 }

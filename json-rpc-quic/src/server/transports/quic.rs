@@ -9,7 +9,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -21,7 +21,7 @@ use json_rpc_transport::{
 use quinn::{Connection, Endpoint, SendStream, VarInt};
 use serde_json::Value;
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc},
     task::JoinHandle,
 };
 
@@ -146,15 +146,21 @@ pub fn serve<P>(endpoint: Endpoint, protocol: Arc<P>) -> std::io::Result<Running
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
-    serve_with(endpoint, protocol, true)
+    serve_with(endpoint, protocol, false)
 }
 
 /// Accept connections on `endpoint` until [`RunningQuic::shutdown`].
 ///
-/// `zero_rtt` follows [`crate::QuicProfile::zero_rtt`]. When it is set, the
-/// listener accepts through early data and runs the handler only after the
-/// handshake is confirmed. When it is clear, the listener waits for the
-/// handshake without that path.
+/// `serve` passes `false`, so a default listener does not take early data.
+/// `serve_with(..., true)` is for an endpoint whose profile set `zero_rtt`
+/// and whose TLS `max_early_data_size` is [`u32::MAX`]. An allowed document
+/// is handed to the dispatcher once, including before confirmation. A
+/// disallowed document waits until the handshake is confirmed, then is handed
+/// over once. The server ignores [`quinn::ZeroRttAccepted`]'s bool: quinn-proto
+/// sets `accepted_0rtt` only on the client, so the server future finishes
+/// `false` on a successful handshake. Confirmation is that future finishing
+/// while [`quinn::Connection::close_reason`] is empty. Rejected early data
+/// never reaches `accept_bi`.
 ///
 /// # Errors
 ///
@@ -245,28 +251,36 @@ async fn accept_loop<P>(
             let Ok(connecting) = incoming.accept() else {
                 return;
             };
-            let connection = if zero_rtt {
+            let (connection, handshake) = if zero_rtt {
                 match connecting.into_0rtt() {
                     Ok((connection, accepted)) => {
-                        // The server future completes when the handshake is
-                        // confirmed. Its bool does not say whether the peer's
-                        // early data was kept. Streams opened before this point
-                        // stay out of the handler.
-                        let _ = accepted.await;
-                        connection
+                        let handshake = HandshakeGate::pending();
+                        let gate = Arc::clone(&handshake);
+                        let watched = connection.clone();
+                        tokio::spawn(async move {
+                            // The bool is not a refusal. On the server it stays
+                            // false because `accepted_0rtt` is a client flag.
+                            let _ = accepted.await;
+                            if watched.close_reason().is_none() {
+                                gate.confirm();
+                            } else {
+                                gate.abandon();
+                            }
+                        });
+                        (connection, handshake)
                     }
                     Err(connecting) => match connecting.await {
-                        Ok(connection) => connection,
+                        Ok(connection) => (connection, HandshakeGate::confirmed()),
                         Err(_) => return,
                     },
                 }
             } else {
                 match connecting.await {
-                    Ok(connection) => connection,
+                    Ok(connection) => (connection, HandshakeGate::confirmed()),
                     Err(_) => return,
                 }
             };
-            serve_connection(connection, protocol, shutdown, push, bound).await;
+            serve_connection(connection, protocol, shutdown, push, bound, handshake).await;
         });
     }
     endpoint.close(VarInt::from_u32(QUIC_NO_ERROR), b"server shutdown");
@@ -279,6 +293,7 @@ async fn serve_connection<P>(
     shutdown: json_rpc_transport::CancellationToken,
     mut push: broadcast::Receiver<Bytes>,
     bound: Bound,
+    handshake: Arc<HandshakeGate>,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
@@ -312,8 +327,9 @@ async fn serve_connection<P>(
                 let context = context.clone();
                 let metrics = Arc::clone(&metrics);
                 let resets = resets.clone();
+                let handshake = Arc::clone(&handshake);
                 tokio::spawn(async move {
-                    drive_exchange(send, recv, protocol, context, metrics, resets).await;
+                    drive_exchange(send, recv, protocol, context, metrics, resets, handshake).await;
                 });
             }
             push = push.recv() => {
@@ -351,12 +367,21 @@ async fn drive_exchange<P>(
     context: TransportContext,
     metrics: Arc<RuntimeMetrics>,
     resets: mpsc::Sender<u32>,
+    handshake: Arc<HandshakeGate>,
 ) where
     P: SessionProtocol + JsonRpcProtocol,
 {
     let Ok(request) = recv.read_to_end(MAX_MESSAGE_BYTES).await else {
         return;
     };
+    if recv.is_0rtt() && !profile::early_document_allowed(&request) {
+        handshake.wait().await;
+        // Confirm delivers this document once below. Abandon is a closed
+        // connection, not a second discard after a successful handshake.
+        if handshake.abandoned() {
+            return;
+        }
+    }
     if request.as_slice() == CONTROL_PING {
         let _ = send.write_all(CONTROL_PONG).await;
         let _ = send.finish();
@@ -492,4 +517,50 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
 
 fn varint_u32(code: VarInt) -> u32 {
     u32::try_from(code.into_inner()).unwrap_or(u32::MAX)
+}
+
+struct HandshakeGate {
+    confirmed: AtomicBool,
+    abandoned: AtomicBool,
+    notify: Notify,
+}
+
+impl HandshakeGate {
+    fn confirmed() -> Arc<Self> {
+        Arc::new(Self {
+            confirmed: AtomicBool::new(true),
+            abandoned: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            confirmed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn confirm(&self) {
+        self.confirmed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+
+    async fn wait(&self) {
+        let notify = self.notify.notified();
+        if self.confirmed.load(Ordering::Acquire) || self.abandoned.load(Ordering::Acquire) {
+            return;
+        }
+        notify.await;
+    }
 }
