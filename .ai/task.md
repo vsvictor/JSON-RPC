@@ -2,9 +2,61 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрите завдання — фаза 4. Наступної фази немає.
+Відкрите завдання — 4.1. Фаза 4 не прийнята. Наступної фази немає.
+
+## Завдання 4.1. Оживити path id вище 0 на з’єднанні
+
+Позачергове. Дірка ламає контракт фази 4: `multipath: true` оголошує межу 1, а з’єднання шлях 1 не відкриває, не перевіряє і не нумерує. Nonce path 0, PATH_ACK path 0, таблиця кадрів, профіль і 0-RTT уже тримаються. Їх не переписувати.
+
+### Суть
+
+`open_path`, `allocate_packet_number`, `fail_validation`, `grant_local_cid`, `admit_send` і `note_sent` у `connection/multipath.rs` позначені `allow(dead_code)` і з `Connection` не викликаються. `PacketBuilder::finish` завжди запечатує 1-RTT як path id 0 і бере номер із простору Data.
+
+Датаграма з іншої адреси до розбору path id проходить фільтр `handle_event`. Клієнт її кидає, бо `remote_may_migrate` для клієнта є `false`. Сервер із типовим `migration: true` доходить до `migrate` і замінює єдиний `self.path`. JSON-RPC їде разом із цим шляхом.
+
+`PathChallenge` для path id вище 0 нічого не кладе. `observe_peer_path` адресу датаграми не приймає. `on_packet_authenticated` пише кожен номер у `pending_acks` простору Data, і `try_populate_acks` підтверджує його як PATH_ACK path 0. `Timer::PathValidation` відкочує міграцію path 0 і `fail_validation` не кличе.
+
+`retire_peer_cid` не пам’ятає sequence поточного CID. Будь-який PATH_RETIRE_CONNECTION_ID цього path id ставить `peer_cid = None`, включно зі старішим sequence, коли новіший CID уже записаний.
+
+### Структура
+
+Усе в `vendor/quinn-proto`. `json-rpc-quic` `serve` і `connect` не чіпати. BBR і ACK frequency не вмикати. Сокет не біндити. `127.0.0.1` не підставляти.
+
+- `handle_event` — датаграму з іншої адреси не кидати і `migrate` не кликати, якщо DCID уже наявного розбору належить path id вище 0. Інакше лишити нинішнє `remote_may_migrate` і `migrate` для path 0. Другий парсер заголовка не писати: DCID береться з наявного `PartialDecode`.
+- `process_payload` — path id вище 0 не замінює `self.path`. Номер цього пакета не потрапляє в `pending_acks` простору Data і не виходить PATH_ACK path 0. Підтвердження лишається в просторі цього path id. Кадри таблиці, як і зараз, оновлюють автомат.
+- `PathChallenge` path id 0 лишає `path_responses`. Path id вище 0 кладе токен у відповідь цього path id і на сокет path 0 її не пише.
+- `poll_transmit` перед path 0 шле окремий `Transmit` на `remote` цього path id. Адреса береться лише з датаграми, яку `observe_peer_path` записав. Порожньої адреси метод не вигадує. Номер бере `allocate_packet_number`, не простір Data. Пакет запечатує `encrypt_on_path(Some(path_id))`. PATH_CHALLENGE або PATH_RESPONSE цього path id їдуть туди. PATH_ACK цього path id пише `Ack::encode_for_path(Some(path_id), ...)`. `PacketBuilder::new` для цього пакета не кликати.
+- До перевірки обсяг вихідних байтів не більший за три отримані. Пакет із PATH_CHALLENGE доповнюється до 1200, коли бюджет це дозволяє. Датаграма коротша за 1200 шлях перевіреним не робить.
+- `poll_timeout` бачить дедлайн перевірки path id вище 0 поруч із наявними таймерами. `handle_timeout` на цьому дедлайні кличе наявний `fail_validation`. Path 0 цей виклик не чіпає. `Timer::PathValidation` лишається відкатом міграції path 0.
+- `retire_peer_cid` знімає CID лише коли sequence дорівнює збереженому `peer_cid_seq`. Старіший sequence піднімає `retired_peer_below` не вище за цей sequence і поточний CID лишає. `grant_peer_cid` записує `peer_cid_seq`.
+- Після `open_path_one`, коли локальна межа не нижча за 1, один новий CID іде як PATH_NEW_CONNECTION_ID path 1 через `grant_local_cid`. У `NEW_CONNECTION_ID` path 0 його не класти. Сервер після цього шлях 1 не відкриває.
+- Клієнтський `open_path` кличе наявний `Multipath::open_path` і шле PATH_CHALLENGE лише коли `remote` цього path id уже записаний. Без адреси шлях лишається неперевіреним. `serve` і `connect` цей метод не кличуть.
+- Якщо path 0 у таблиці `abandoned`, `poll_transmit` не шле дані застосунку на `self.path`. Відповідь PATH_ABANDON лишається на іншому відкритому шляху. Поки його немає, вже поставлений кадр path 0 лишається до споживання id.
+
+### Контракт
+
+Сервер шлях не відкриває. Клієнт відкриває path id лише коли обидва CID вже є, id вільний і не вищий за межу. Номер першого пакета path 1 дорівнює 0. Цей номер не входить у PATH_ACK path 0. Без PATH_RESPONSE `validated` лишається `false`, і path id споживається через `fail_validation`.
+
+Потік застосунку лишається одним станом з’єднання. Окрему карту потоків на path id не заводити. Відправник JSON-RPC path 1 не обирає.
+
+Не переписувати: nonce Figure 3, PATH_ACK path 0, `Iter` без прапора multipath, профіль `Some(1)` і відмову keep-alive, `init_0rtt` з `initial_max_path_id: None`, рядки `RFCS.md`, вектори RFC 9369 і RFC 9368.
+
+### Приймання
+
+Свідок на `Connection`: датаграма з іншої адреси і DCID path 1 не кличе `migrate`. Без PATH_RESPONSE `validated` є `false`. Номер першого пакета path 1 дорівнює 0 і в PATH_ACK path 0 не входить. Старіший PATH_RETIRE_CONNECTION_ID не знімає новіший CID того самого path id.
+
+Наявні 26 тестів латки і `multipath_true_leaves_the_config` з `keep_alive_outside_the_window_leaves_the_config` лишаються зеленими. Код виходу 0. Червоний тест поза цим контрактом не латати.
+
+### Ризики
+
+- Ранній вихід із `process_payload` після того, як номер уже ліг у простір Data, усе одно підтвердить path 1 як path 0.
+- Запис адреси не з датаграми повертає localhost, знятий у фазі 1.
+- CID path 1, покладений у `NEW_CONNECTION_ID`, лишається path 0, і peer шлях 1 не побачить.
+- `fail_validation` на `Timer::PathValidation` відкотить перевірений path 0.
 
 ## Фаза 4. Автомат RFC 10069
+
+Не прийнято. Рев’ю [NEEDS REFACTORING], 6/10. Доопрацювання — завдання 4.1. Path 0, профіль і 0-RTT не переписувати.
 
 Місце роботи — `vendor/quinn-proto`. `json-rpc-quic` лише вмикає перемикач після зелених векторів. JSON-RPC лишається одним двонаправленим потоком на path 0. Типовий профіль як і раніше не шле параметр `0x3e`.
 
