@@ -1017,6 +1017,13 @@ impl Multipath {
     }
 
     #[cfg(test)]
+    pub(super) fn retired_peer_below(&self, path_id: u32) -> Option<u64> {
+        self.paths
+            .get(&path_id)
+            .map(|path| path.retired_peer_below)
+    }
+
+    #[cfg(test)]
     fn test_ready(&mut self, path_id: u32) {
         let local = ConnectionId::new(&[1, 2, 3, 4, path_id as u8]);
         let remote = ConnectionId::new(&[5, 6, 7, 8, path_id as u8]);
@@ -1420,10 +1427,14 @@ mod tests {
         mp.grant_peer_cid(1, 4, 0, first).unwrap();
         mp.retire_peer_cid(1, 4).unwrap();
         assert!(mp.peer_cid_at(1).is_none());
+        // Retiring the current sequence raises the floor to sequence + 1.
+        assert_eq!(mp.retired_peer_below(1), Some(5));
         // retire_prior_to 0 is below the floor the retire just raised.
         mp.grant_peer_cid(1, 6, 0, kept).unwrap();
+        assert_eq!(mp.retired_peer_below(1), Some(5));
         assert_eq!(mp.peer_cid_at(1), Some(kept));
         mp.grant_peer_cid(1, 4, 0, below).unwrap();
+        assert_eq!(mp.retired_peer_below(1), Some(5));
         assert_eq!(mp.peer_cid_at(1), Some(kept));
     }
 }
