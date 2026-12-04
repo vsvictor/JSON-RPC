@@ -728,9 +728,11 @@ impl RpcServer {
             let cache_id = cache_id.clone();
             // Completion order matches the previous dispatcher, which joins as tasks finish.
             tasks.spawn(async move {
-                server
+                let response = server
                     .dispatch_object(raw.as_bytes(), &scope, None, cache_id)
-                    .await
+                    .await;
+                // The cache keeps the first bytes. This copy exists only in the batch array.
+                response.map(|bytes| server.stamp_batch_element(&raw, bytes))
             });
         }
         let mut responses = Vec::new();
@@ -1196,6 +1198,37 @@ impl RpcServer {
         result
     }
 
+    /// Replaces `id` on a copy of one batch element. A missing or null request
+    /// `id` leaves the bytes alone. The stored cache entry is not this copy.
+    fn stamp_batch_element(&self, request: &str, response: Vec<u8>) -> Vec<u8> {
+        let Some(request_id) = batch_request_id(request) else {
+            return response;
+        };
+        let Ok(mut value) = serde_json::from_slice::<Value>(&response) else {
+            return response;
+        };
+        let Some(object) = value.as_object_mut() else {
+            return response;
+        };
+        if object.get("id") == Some(&request_id) {
+            return response;
+        }
+        object.insert("id".to_owned(), request_id.clone());
+        match serde_json::to_vec(&value) {
+            Ok(bytes) => bytes,
+            Err(_) => self.stamp_internal(request, &request_id),
+        }
+    }
+
+    fn stamp_internal(&self, request: &str, request_id: &Value) -> Vec<u8> {
+        let dialect = match version_of(request) {
+            Version::Known(dialect) => dialect,
+            Version::Absent | Version::Unknown => Dialect::V2,
+        };
+        let id = serde_json::from_value(request_id.clone()).unwrap_or(RpcId::Null);
+        self.failure_bytes(dialect, &id, RpcError::internal_error())
+    }
+
     fn failure_bytes(&self, dialect: Dialect, id: &RpcId, error: RpcError) -> Vec<u8> {
         let error = adapt_application_error(dialect, error);
         if dialect == Dialect::V3 {
@@ -1604,6 +1637,13 @@ fn to_bytes<T: Serialize>(value: &T) -> Vec<u8> {
                 .to_vec()
         }
     }
+}
+
+/// `id` of one batch request. Null and a missing field do not stamp.
+fn batch_request_id(raw: &str) -> Option<Value> {
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let id = value.get("id")?;
+    if id.is_null() { None } else { Some(id.clone()) }
 }
 
 fn join_array(parts: &[Vec<u8>]) -> Vec<u8> {

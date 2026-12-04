@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use json_rpc::client::ClientTransportFuture;
 use json_rpc::{
-    CallEvent, Dialect, DialectPreference, DialectSet, Feature, FeatureSet, MessageFlow, Options,
-    RpcClient, RpcClientConfig, RpcClientError, RpcClientTransport, RpcError,
+    BatchElement, CallEvent, Dialect, DialectPreference, DialectSet, Feature, FeatureSet,
+    MessageFlow, Options, RpcClient, RpcClientConfig, RpcClientError, RpcClientTransport,
+    RpcError,
 };
 use serde_json::Value;
 
@@ -353,6 +354,44 @@ where
             }
         })
     }
+
+    /// One batch. The string is a JSON array of response objects in request order.
+    ///
+    /// `elements_json` is an array of objects with `method`, optional `params`
+    /// and `options`, and an optional `notification` flag. A notification does
+    /// not add a result element. [`Self::call`] stays one call.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`] when `elements_json` is not that array, an element has no
+    /// method, `options` is not usable, or [`RpcClient::batch`] fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn demo(client: &json_rpc_ffi::FfiClient<impl json_rpc::RpcClientTransport>) -> Result<(), json_rpc_ffi::FfiError> {
+    /// let results = client.batch(r#"[{"method":"echo"}]"#.to_owned())?;
+    /// # let _ = results;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn batch(&self, elements_json: String) -> Result<String, FfiError> {
+        let elements = parse_batch(&elements_json)?;
+        if lock(&self.session).is_none() {
+            self.start(DialectPreference::StayV2)?;
+        }
+        let client = lock(&self.session)
+            .clone()
+            .ok_or_else(|| FfiError::new("session is not open"))?;
+        self.runtime.block_on(async move {
+            let values = client
+                .batch(&elements)
+                .await
+                .map_err(|error| FfiError::new(error.to_string()))?;
+            serde_json::to_string(&Value::Array(values))
+                .map_err(|error| FfiError::new(error.to_string()))
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -520,6 +559,44 @@ fn parse_offer(object: &serde_json::Map<String, Value>) -> Result<DialectPrefere
         dialects: set,
         features,
     })
+}
+
+fn parse_batch(text: &str) -> Result<Vec<BatchElement>, FfiError> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| FfiError::new(error.to_string()))?;
+    let Some(items) = value.as_array() else {
+        return Err(FfiError::new("batch must be an array"));
+    };
+    let mut elements = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err(FfiError::new("batch element must be an object"));
+        };
+        let Some(method) = object.get("method").and_then(Value::as_str) else {
+            return Err(FfiError::new("batch element requires method"));
+        };
+        let params = object.get("params").cloned();
+        let options = match object.get("options") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                Options::from_json(value).map_err(|error| {
+                    FfiError::new(format!("{}: {}", error.code, error.message))
+                })?,
+            ),
+        };
+        let notification = match object.get("notification") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(FfiError::new("notification must be a boolean")),
+        };
+        elements.push(BatchElement {
+            method: method.to_owned(),
+            params,
+            options,
+            notification,
+        });
+    }
+    Ok(elements)
 }
 
 fn parse_params(text: Option<String>) -> Result<Option<Value>, FfiError> {
@@ -794,6 +871,40 @@ mod tests {
                 .is_err()
         );
         assert!(rejected.sent().is_empty());
+    }
+
+    #[test]
+    fn batch_returns_responses_in_request_order() {
+        let reply = document(json!([
+            {"jsonrpc": "2.0", "result": "third", "id": 2},
+            {"jsonrpc": "2.0", "result": "first", "id": 1}
+        ]));
+        let transport = Arc::new(Memory::duplex(vec![reply]));
+        let client = FfiClient::new(Arc::clone(&transport)).expect("client");
+        let text = client
+            .batch(
+                r#"[{"method":"first","params":["a"]},{"method":"note","notification":true},{"method":"third"}]"#
+                    .to_owned(),
+            )
+            .expect("batch");
+        let value: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value[0]["result"], "first");
+        assert_eq!(value[1]["result"], "third");
+        assert_eq!(value.as_array().expect("array").len(), 2);
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].as_array().expect("batch")[1].get("id").is_none());
+        assert_eq!(sent[0][0]["method"], "first");
+        assert_eq!(sent[0][2]["method"], "third");
+
+        let blocked = Arc::new(Memory::new(vec![]));
+        let client = FfiClient::new(Arc::clone(&blocked)).expect("client");
+        assert!(
+            client
+                .batch(r#"[{"method":"echo","options":{"idempotencyKey":"k"}}]"#.to_owned())
+                .is_err()
+        );
+        assert!(blocked.sent().is_empty());
     }
 
     #[test]

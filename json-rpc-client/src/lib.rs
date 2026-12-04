@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -98,6 +98,19 @@ impl std::fmt::Display for RpcClientError {
 }
 
 impl std::error::Error for RpcClientError {}
+
+/// One element of [`RpcClient::batch`]. The client assigns `id`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchElement {
+    /// Method name.
+    pub method: String,
+    /// Omitted on the wire when absent.
+    pub params: Option<Value>,
+    /// Omitted on the wire when absent. Rejected on dialect `"2.0"`.
+    pub options: Option<Options>,
+    /// A notification has no `id` and no result element.
+    pub notification: bool,
+}
 
 /// Client-side queue and in-flight caps.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,6 +416,8 @@ struct RpcClientState<T> {
     frequency: watch::Sender<Option<Duration>>,
     max_missed_pongs: Arc<AtomicU32>,
     stopped: Arc<Mutex<Option<TransportError>>>,
+    /// One batch occupies the connection until its document arrives.
+    batch_open: Arc<AtomicBool>,
 }
 
 /// Cloneable client. Clones share the session and the id sequence.
@@ -494,6 +509,7 @@ where
         let (frequency_tx, frequency_rx) = watch::channel(config.liveness.ping_frequency);
         let max_missed_pongs = Arc::new(AtomicU32::new(config.liveness.max_missed_pongs));
         let stopped = Arc::new(Mutex::new(None));
+        let batch_open = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(run_session(
             Arc::clone(&transport),
             rx,
@@ -526,6 +542,7 @@ where
                 frequency: frequency_tx,
                 max_missed_pongs,
                 stopped,
+                batch_open,
             }),
         }
     }
@@ -720,6 +737,150 @@ where
         Ok(events_rx)
     }
 
+    /// One JSON array. Results come back in request order.
+    ///
+    /// Each element is encoded by [`encode_call`] in the session dialect. A
+    /// notification omits `id` and produces no result element. `id` values
+    /// come from the client counter. An empty array is rejected here and is
+    /// not sent. A second call before this one finishes is
+    /// [`RpcClientError::InvalidResponse`] and is not sent.
+    ///
+    /// The whole array uses one in-flight permit and one `transport.send`.
+    /// Element ids are not inserted into the unary call table.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcClientError::InvalidResponse`] when the array is empty, another
+    /// batch is in flight, a notification carries options, options are set on
+    /// dialect `"2.0"`, or the response array has a foreign, repeated, or
+    /// missing id. [`RpcClientError::Remote`] when the peer returns one error
+    /// object for the whole array. [`RpcClientError::MissingResponse`] when a
+    /// batch that contains a request comes back with an empty body.
+    /// [`RpcClientError::Timeout`] names the method `batch`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # async fn demo(client: &json_rpc_client::RpcClient<impl json_rpc_client::RpcClientTransport>) -> Result<(), json_rpc_client::RpcClientError> {
+    /// use json_rpc_client::BatchElement;
+    /// let values = client
+    ///     .batch(&[BatchElement {
+    ///         method: "echo".to_owned(),
+    ///         params: None,
+    ///         options: None,
+    ///         notification: false,
+    ///     }])
+    ///     .await?;
+    /// # let _ = values;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn batch(&self, elements: &[BatchElement]) -> Result<Vec<Value>, RpcClientError> {
+        self.fail_if_stopped()?;
+        if elements.is_empty() {
+            return Err(RpcClientError::InvalidResponse("batch is empty".to_owned()));
+        }
+        if self
+            .state
+            .batch_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(RpcClientError::InvalidResponse(
+                "a batch is already in flight".to_owned(),
+            ));
+        }
+        let flight = BatchFlight {
+            flag: Arc::clone(&self.state.batch_open),
+        };
+        let result = self.dispatch_batch(elements).await;
+        drop(flight);
+        result
+    }
+
+    async fn dispatch_batch(
+        &self,
+        elements: &[BatchElement],
+    ) -> Result<Vec<Value>, RpcClientError> {
+        let dialect = self.dialect().await?;
+        let (payload, requests) = self.encode_batch(dialect, elements)?;
+        let expects = !requests.is_empty();
+        let (tx, rx) = oneshot::channel();
+        let token = self.state.next_token.fetch_add(1, Ordering::Relaxed);
+        self.enqueue(DispatchCommand {
+            token,
+            method: "batch".to_owned(),
+            id: None,
+            dialect,
+            payload: Bytes::from(payload),
+            timeout: self.state.config.request_timeout,
+            kind: PendingKind::UnaryWithAck,
+            waiter: Waiter::Value(tx),
+        })
+        .await?;
+        let body = PendingResponse {
+            token,
+            method: "batch".to_owned(),
+            session: self.state.commands.clone(),
+            receiver: Some(rx),
+            finished: false,
+        }
+        .wait()
+        .await?;
+        if !expects {
+            return Ok(Vec::new());
+        }
+        let Some(bytes) = body else {
+            return Err(RpcClientError::MissingResponse);
+        };
+        demux_batch(&bytes, &requests)
+    }
+
+    fn encode_batch(
+        &self,
+        dialect: Dialect,
+        elements: &[BatchElement],
+    ) -> Result<(Vec<u8>, Vec<RpcId>), RpcClientError> {
+        let mut items = Vec::with_capacity(elements.len());
+        let mut requests = Vec::new();
+        for element in elements {
+            if element.notification {
+                if element
+                    .options
+                    .as_ref()
+                    .is_some_and(|options| !options_are_empty(options))
+                {
+                    return Err(RpcClientError::InvalidResponse(
+                        "a notification does not carry options".to_owned(),
+                    ));
+                }
+                let bytes =
+                    encode_notification(dialect, &element.method, element.params.as_ref())?;
+                items.push(
+                    serde_json::from_slice(&bytes)
+                        .map_err(|error| RpcClientError::Serialization(error.to_string()))?,
+                );
+                continue;
+            }
+            let id = self.next_id();
+            let bytes = encode_call(
+                dialect,
+                &element.method,
+                element.params.as_ref(),
+                &id,
+                element.options.as_ref(),
+            )?;
+            items.push(
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| RpcClientError::Serialization(error.to_string()))?,
+            );
+            requests.push(id);
+        }
+        let payload = serde_json::to_vec(&Value::Array(items))
+            .map_err(|error| RpcClientError::Serialization(error.to_string()))?;
+        Ok((payload, requests))
+    }
+
     async fn dialect(&self) -> Result<Dialect, RpcClientError> {
         let mut startup = self.state.startup.clone();
         loop {
@@ -758,6 +919,16 @@ where
             Some(error) => Err(RpcClientError::Transport(error.clone())),
             None => Ok(()),
         }
+    }
+}
+
+struct BatchFlight {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for BatchFlight {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
     }
 }
 
@@ -1033,7 +1204,7 @@ async fn run_session<T>(
                 let transport = Arc::clone(&transport);
                 let tx = tx.clone();
                 let cancel_stream = CancellationToken::new();
-                if transport.message_flow() == MessageFlow::Unary {
+                if transport.message_flow() == MessageFlow::Unary || document_is_array(&payload) {
                     tokio::spawn(async move {
                         tokio::select! {
                             result = transport.send(payload) => {
@@ -1413,6 +1584,80 @@ fn feature_names(set: FeatureSet) -> Vec<&'static str> {
     .filter(|feature| set.contains(*feature))
     .map(Feature::as_str)
     .collect()
+}
+
+fn document_is_array(payload: &[u8]) -> bool {
+    payload
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .copied()
+        == Some(b'[')
+}
+
+fn encode_notification(
+    dialect: Dialect,
+    method: &str,
+    params: Option<&Value>,
+) -> Result<Vec<u8>, RpcClientError> {
+    let bytes = encode_call(dialect, method, params, &RpcId::number(0), None)?;
+    let mut value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| RpcClientError::Serialization(error.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("id");
+    }
+    serde_json::to_vec(&value).map_err(|error| RpcClientError::Serialization(error.to_string()))
+}
+
+fn demux_batch(bytes: &[u8], request_ids: &[RpcId]) -> Result<Vec<Value>, RpcClientError> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|error| RpcClientError::Serialization(error.to_string()))?;
+    if let Some(object) = value.as_object() {
+        if let Some(error) = object.get("error") {
+            let error = serde_json::from_value(error.clone())
+                .map_err(|failure| RpcClientError::Serialization(failure.to_string()))?;
+            return Err(RpcClientError::Remote(error));
+        }
+        return Err(RpcClientError::InvalidResponse(
+            "batch response is not an array".to_owned(),
+        ));
+    }
+    let Some(items) = value.as_array() else {
+        return Err(RpcClientError::InvalidResponse(
+            "batch response is not an array".to_owned(),
+        ));
+    };
+    let mut by_id = HashMap::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err(RpcClientError::InvalidResponse(
+                "batch response element is not an object".to_owned(),
+            ));
+        };
+        let Some(id) = response_id_value(object.get("id")) else {
+            return Err(RpcClientError::InvalidResponse(
+                "batch response element has no id".to_owned(),
+            ));
+        };
+        if !request_ids.contains(&id) {
+            return Err(RpcClientError::InvalidResponse(
+                "batch response has a foreign id".to_owned(),
+            ));
+        }
+        if by_id.insert(id, Value::Object(object.clone())).is_some() {
+            return Err(RpcClientError::InvalidResponse(
+                "batch response repeats an id".to_owned(),
+            ));
+        }
+    }
+    if by_id.len() != request_ids.len() {
+        return Err(RpcClientError::InvalidResponse(
+            "batch response is missing an id".to_owned(),
+        ));
+    }
+    Ok(request_ids
+        .iter()
+        .filter_map(|id| by_id.remove(id))
+        .collect())
 }
 
 fn encode_call(
@@ -2985,5 +3230,343 @@ mod tests {
         assert_eq!(reconnects.load(Ordering::Relaxed), 0);
         until_count(&reconnects, 1, period).await;
         assert_eq!(reconnects.load(Ordering::Relaxed), 1);
+    }
+
+    fn element(method: &str) -> BatchElement {
+        BatchElement {
+            method: method.to_owned(),
+            params: None,
+            options: None,
+            notification: false,
+        }
+    }
+
+    fn invalid(error: RpcClientError) -> String {
+        match error {
+            RpcClientError::InvalidResponse(message) => message,
+            other => panic!("expected InvalidResponse, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_reorders_responses_and_leaves_a_unary_call_alone() {
+        let transport = Split::new();
+        let client = RpcClient::new(Arc::clone(&transport));
+        let unary = client.request_value("echo", None);
+        let binding = [element("slow"), element("fast")];
+        let batch = client.batch(&binding);
+        let (unary, batch) = tokio::join!(unary, batch);
+        assert_eq!(unary.unwrap(), json!("unary"));
+        let batch = batch.unwrap();
+        let first = batch[0]["id"].as_u64().unwrap();
+        let second = batch[1]["id"].as_u64().unwrap();
+        assert!(first < second);
+        assert_eq!(batch[0]["result"], batch[0]["id"]);
+        assert_eq!(batch[1]["result"], batch[1]["id"]);
+        assert_eq!(transport.exchanges.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.batches.lock().expect("batches").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_batch_and_dialect_2_options_are_not_sent() {
+        let script = Arc::new(Scripted::new(vec![]));
+        let client = RpcClient::new(Arc::clone(&script));
+        assert_eq!(invalid(client.batch(&[]).await.unwrap_err()), "batch is empty");
+        let options = Options::with_idempotency_key(IdempotencyKey::try_from("retry-1").unwrap());
+        let error = client
+            .batch(&[BatchElement {
+                method: "echo".to_owned(),
+                params: None,
+                options: Some(options),
+                notification: false,
+            }])
+            .await
+            .unwrap_err();
+        assert!(invalid(error).contains("options require dialect 3.0 or 4.0"));
+        assert!(script.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_notification_batch_does_not_wait_for_a_body() {
+        let script = Arc::new(Scripted::new(vec![br#"{"not":"a body"}"#.to_vec()]));
+        let client = RpcClient::new(Arc::clone(&script));
+        let values = client
+            .batch(&[BatchElement {
+                method: "note".to_owned(),
+                params: Some(json!({"a": 1})),
+                options: None,
+                notification: true,
+            }])
+            .await
+            .unwrap();
+        assert!(values.is_empty());
+        let sent = script.seen();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0][0].get("id").is_none());
+        assert!(sent[0][0].get("options").is_none());
+        assert_eq!(script.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_puts_the_idempotency_key_on_the_element() {
+        let reply = serde_json::to_vec(&json!([
+            {"jsonrpc": "3.0", "result": {"n": 1}, "id": 1}
+        ]))
+        .unwrap();
+        let script = Arc::new(Scripted::new(vec![negotiated("3.0"), reply]));
+        let client = RpcClient::new_with_config(
+            Arc::clone(&script),
+            RpcClientConfig {
+                dialect: offer_all(),
+                ..RpcClientConfig::default()
+            },
+        )
+        .unwrap();
+        let options = Options::with_idempotency_key(IdempotencyKey::try_from("retry-1").unwrap());
+        let values = client
+            .batch(&[BatchElement {
+                method: "charge".to_owned(),
+                params: Some(json!({"a": 1})),
+                options: Some(options),
+                notification: false,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(values[0]["result"]["n"], 1);
+        let sent = script.seen();
+        assert_eq!(sent[0]["method"], "rpc.negotiate");
+        assert_eq!(sent[1][0]["jsonrpc"], "3.0");
+        assert_eq!(sent[1][0]["options"]["idempotencyKey"], "retry-1");
+        assert!(sent[1].get("options").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_duplicate_or_missing_id_fails_the_whole_batch() {
+        let foreign = serde_json::to_vec(&json!([
+            {"jsonrpc": "2.0", "result": "x", "id": 9}
+        ]))
+        .unwrap();
+        let duplicate = serde_json::to_vec(&json!([
+            {"jsonrpc": "2.0", "result": "a", "id": 1},
+            {"jsonrpc": "2.0", "result": "b", "id": 1}
+        ]))
+        .unwrap();
+        let missing = serde_json::to_vec(&json!([
+            {"jsonrpc": "2.0", "result": "a", "id": 1}
+        ]))
+        .unwrap();
+        let element_error = serde_json::to_vec(&json!([
+            {"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found"}, "id": 2},
+            {"jsonrpc": "2.0", "result": "ok", "id": 1}
+        ]))
+        .unwrap();
+        let whole = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request",
+                "data": {"reason": "batch_too_large"}
+            },
+            "id": null
+        }))
+        .unwrap();
+        let empty_body = Arc::new(Scripted::new(vec![]));
+        let client = RpcClient::new(Arc::clone(&empty_body));
+        assert!(matches!(
+            client.batch(&[element("echo")]).await.unwrap_err(),
+            RpcClientError::MissingResponse
+        ));
+
+        for (body, needle) in [
+            (foreign, "foreign id"),
+            (duplicate, "repeats an id"),
+            (missing, "missing an id"),
+        ] {
+            let script = Arc::new(Scripted::new(vec![body]));
+            let client = RpcClient::new(script);
+            let error = client
+                .batch(&[element("one"), element("two")])
+                .await
+                .unwrap_err();
+            assert!(invalid(error).contains(needle), "{needle}");
+        }
+
+        let script = Arc::new(Scripted::new(vec![element_error]));
+        let client = RpcClient::new(script);
+        let values = client
+            .batch(&[element("ok"), element("missing")])
+            .await
+            .unwrap();
+        assert_eq!(values[0]["result"], "ok");
+        assert_eq!(values[1]["error"]["code"], -32601);
+
+        let script = Arc::new(Scripted::new(vec![whole]));
+        let client = RpcClient::new(script);
+        match client.batch(&[element("echo")]).await.unwrap_err() {
+            RpcClientError::Remote(error) => {
+                assert_eq!(error.code, -32600);
+                assert_eq!(error.data.unwrap()["reason"], "batch_too_large");
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_batch_is_rejected_before_it_is_sent() {
+        let transport = Arc::new(Park::new());
+        let client = RpcClient::new(Arc::clone(&transport));
+        let first = {
+            let client = client.clone();
+            tokio::spawn(async move { client.batch(&[element("a"), element("b")]).await })
+        };
+        until(|| transport.sent.lock().expect("sent").len() == 1).await;
+        let error = client.batch(&[element("c")]).await.unwrap_err();
+        assert_eq!(invalid(error), "a batch is already in flight");
+        assert_eq!(transport.sent.lock().expect("sent").len(), 1);
+        transport
+            .gate
+            .lock()
+            .expect("gate")
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        let values = first.await.unwrap().unwrap();
+        assert_eq!(values[0]["result"], "a");
+        assert_eq!(values[1]["result"], "b");
+        assert!(values[0]["id"].as_u64().unwrap() < values[1]["id"].as_u64().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_timeout_names_the_method_batch() {
+        let client = RpcClient::new_with_config(
+            Pend,
+            RpcClientConfig {
+                request_timeout: Duration::from_millis(50),
+                ..RpcClientConfig::default()
+            },
+        )
+        .unwrap();
+        let call = {
+            let client = client.clone();
+            tokio::spawn(async move { client.batch(&[element("echo")]).await })
+        };
+        until(|| client.metrics().active_requests == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match call.await.unwrap().unwrap_err() {
+            RpcClientError::Timeout { method, timeout } => {
+                assert_eq!(method, "batch");
+                assert_eq!(timeout, Duration::from_millis(50));
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    struct Split {
+        exchanges: AtomicUsize,
+        batches: Mutex<Vec<Value>>,
+    }
+
+    impl Split {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                exchanges: AtomicUsize::new(0),
+                batches: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RpcClientTransport for Split {
+        fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
+            let value: Value = serde_json::from_slice(&message).unwrap_or(Value::Null);
+            self.batches
+                .lock()
+                .expect("batches")
+                .push(value.clone());
+            Box::pin(async move {
+                let Some(items) = value.as_array() else {
+                    return Ok(None);
+                };
+                let mut ids: Vec<Value> = items
+                    .iter()
+                    .filter_map(|item| item.get("id").cloned())
+                    .collect();
+                ids.reverse();
+                let body: Vec<Value> = ids
+                    .into_iter()
+                    .map(|id| json!({"jsonrpc": "2.0", "result": id.clone(), "id": id}))
+                    .collect();
+                Ok(Some(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            })
+        }
+
+        fn message_flow(&self) -> MessageFlow {
+            MessageFlow::OrderedDuplex
+        }
+
+        fn open_exchange<'a>(
+            &'a self,
+            message: Bytes,
+            _cancel: CancellationToken,
+            buffer: usize,
+        ) -> ExchangeFuture<'a> {
+            self.exchanges.fetch_add(1, Ordering::Relaxed);
+            let value: Value = serde_json::from_slice(&message).unwrap_or(Value::Null);
+            let id = value.get("id").cloned().unwrap_or(Value::Null);
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(buffer.max(1));
+                let body = json!({"jsonrpc": "2.0", "result": "unary", "id": id});
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .await;
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    struct Park {
+        sent: Mutex<Vec<Value>>,
+        gate: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl Park {
+        fn new() -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                gate: Mutex::new(None),
+            }
+        }
+    }
+
+    impl RpcClientTransport for Park {
+        fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
+            let value: Value = serde_json::from_slice(&message).unwrap_or(Value::Null);
+            self.sent.lock().expect("sent").push(value);
+            let (tx, rx) = oneshot::channel();
+            *self.gate.lock().expect("gate") = Some(tx);
+            Box::pin(async move {
+                let _ = rx.await;
+                let body = json!([
+                    {"jsonrpc": "2.0", "result": "b", "id": 2},
+                    {"jsonrpc": "2.0", "result": "a", "id": 1}
+                ]);
+                Ok(Some(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            })
+        }
+
+        fn message_flow(&self) -> MessageFlow {
+            MessageFlow::OrderedDuplex
+        }
+
+        fn open_exchange<'a>(
+            &'a self,
+            _message: Bytes,
+            _cancel: CancellationToken,
+            _buffer: usize,
+        ) -> ExchangeFuture<'a> {
+            Box::pin(async { Err(TransportError::new("batch must use send")) })
+        }
     }
 }

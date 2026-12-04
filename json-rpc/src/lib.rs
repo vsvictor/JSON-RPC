@@ -1,8 +1,8 @@
 //! Public facade.
 
 pub use json_rpc_client::{
-    CallEvent, ClientLimits, ClientLivenessConfig, ClientMetricsSnapshot, ReconnectPolicy,
-    ReconnectSupervisor, RpcClient, RpcClientConfig, RpcClientError,
+    BatchElement, CallEvent, ClientLimits, ClientLivenessConfig, ClientMetricsSnapshot,
+    ReconnectPolicy, ReconnectSupervisor, RpcClient, RpcClientConfig, RpcClientError,
 };
 pub use json_rpc_core::*;
 pub use json_rpc_datagram::{

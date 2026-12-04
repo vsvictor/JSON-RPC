@@ -282,11 +282,16 @@ where
     })
 }
 
+type BatchWaiter = oneshot::Sender<Result<Option<Bytes>, TransportError>>;
+type BatchSlot = std::sync::Mutex<Option<BatchWaiter>>;
+
 /// One framed connection. The reader and the writer are separate tasks.
 pub struct FramedClient<F> {
     framing: F,
     outgoing: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<RpcId, Slot>>>,
+    /// One in-flight JSON array that contains a request id.
+    batch: Arc<BatchSlot>,
     pong: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
     observer: Arc<std::sync::Mutex<Option<SessionObserver>>>,
     stop: CancellationToken,
@@ -311,10 +316,12 @@ where
         let stop = CancellationToken::new();
         let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let batch = Arc::new(BatchSlot::new(None));
         let pong = Arc::new(std::sync::Mutex::new(None));
         let observer = Arc::new(std::sync::Mutex::new(None));
         let reader_stop = stop.clone();
         let reader_pending = Arc::clone(&pending);
+        let reader_batch = Arc::clone(&batch);
         let reader_pong = Arc::clone(&pong);
         let reader_observer = Arc::clone(&observer);
         let reader_outgoing = outgoing.clone();
@@ -324,6 +331,7 @@ where
                 read,
                 reader_framing,
                 reader_pending,
+                reader_batch,
                 reader_pong,
                 reader_observer,
                 reader_outgoing,
@@ -341,13 +349,16 @@ where
             framing,
             outgoing,
             pending,
+            batch,
             pong,
             observer,
             stop,
         }
     }
 
-    /// Documents without `id` are delivered here and nowhere else.
+    /// Objects without `id` are delivered here and nowhere else.
+    ///
+    /// A JSON array is a batch response. It is not delivered here.
     pub fn set_session_observer(&self, observer: SessionObserver) {
         let mut guard = match self.observer.lock() {
             Ok(guard) => guard,
@@ -365,26 +376,55 @@ where
         let framing = self.framing.clone();
         let outgoing = self.outgoing.clone();
         let pending = Arc::clone(&self.pending);
+        let batch = Arc::clone(&self.batch);
         Box::pin(async move {
-            let Some(id) = document_id(&message) else {
-                enqueue(&framing, &outgoing, &message).await?;
-                return Ok(None);
-            };
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut slots = pending.lock().await;
-                if slots.contains_key(&id) {
-                    return Err(TransportError::new("duplicate id"));
+            match classify_outbound(&message) {
+                Outbound::Notify => {
+                    enqueue(&framing, &outgoing, &message).await?;
+                    Ok(None)
                 }
-                slots.insert(id.clone(), Slot::Unary(Some(tx)));
-            }
-            if let Err(error) = enqueue(&framing, &outgoing, &message).await {
-                pending.lock().await.remove(&id);
-                return Err(error);
-            }
-            match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(TransportError::new("connection closed")),
+                Outbound::Batch => {
+                    let (tx, rx) = oneshot::channel();
+                    {
+                        let mut slot = lock_batch(&batch);
+                        if slot.is_some() {
+                            return Err(TransportError::new("a batch is already in flight"));
+                        }
+                        *slot = Some(tx);
+                    }
+                    let mut hold = BatchHold::arm(Arc::clone(&batch));
+                    if let Err(error) = enqueue(&framing, &outgoing, &message).await {
+                        return Err(error);
+                    }
+                    match rx.await {
+                        Ok(result) => {
+                            hold.disarm();
+                            result
+                        }
+                        Err(_) => {
+                            hold.disarm();
+                            Err(TransportError::new("connection closed"))
+                        }
+                    }
+                }
+                Outbound::Call(id) => {
+                    let (tx, rx) = oneshot::channel();
+                    {
+                        let mut slots = pending.lock().await;
+                        if slots.contains_key(&id) {
+                            return Err(TransportError::new("duplicate id"));
+                        }
+                        slots.insert(id.clone(), Slot::Unary(Some(tx)));
+                    }
+                    if let Err(error) = enqueue(&framing, &outgoing, &message).await {
+                        pending.lock().await.remove(&id);
+                        return Err(error);
+                    }
+                    match rx.await {
+                        Ok(result) => result,
+                        Err(_) => Err(TransportError::new("connection closed")),
+                    }
+                }
             }
         })
     }
@@ -766,6 +806,7 @@ async fn client_read_loop<R, F>(
     mut read: R,
     framing: F,
     pending: Arc<Mutex<HashMap<RpcId, Slot>>>,
+    batch: Arc<BatchSlot>,
     pong: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
     observer: Arc<std::sync::Mutex<Option<SessionObserver>>>,
     outgoing: mpsc::Sender<Vec<u8>>,
@@ -782,8 +823,16 @@ async fn client_read_loop<R, F>(
                 match framing.decode(&mut buffer) {
                     Ok(Decode::Need) => return true,
                     Ok(decoded) => {
-                        if !dispatch_client(decoded, &framing, &pending, &pong, &observer, &outgoing)
-                            .await
+                        if !dispatch_client(
+                            decoded,
+                            &framing,
+                            &pending,
+                            &batch,
+                            &pong,
+                            &observer,
+                            &outgoing,
+                        )
+                        .await
                         {
                             return false;
                         }
@@ -805,7 +854,7 @@ async fn client_read_loop<R, F>(
             Some(n) => buffer.extend_from_slice(&chunk[..n]),
         }
     }
-    fail_all(&pending).await;
+    fail_all(&pending, &batch).await;
     clear_pong(&pong);
     stop.cancel();
 }
@@ -814,6 +863,7 @@ async fn dispatch_client<F>(
     decoded: Decode,
     framing: &F,
     pending: &Mutex<HashMap<RpcId, Slot>>,
+    batch: &BatchSlot,
     pong: &std::sync::Mutex<Option<oneshot::Sender<()>>>,
     observer: &std::sync::Mutex<Option<SessionObserver>>,
     outgoing: &mpsc::Sender<Vec<u8>>,
@@ -835,7 +885,7 @@ where
             Err(_) => false,
         },
         Decode::Document(document) => {
-            route_document(document, pending, observer).await;
+            route_document(document, pending, batch, observer).await;
             true
         }
     }
@@ -844,18 +894,33 @@ where
 async fn route_document(
     document: Vec<u8>,
     pending: &Mutex<HashMap<RpcId, Slot>>,
+    batch: &BatchSlot,
     observer: &std::sync::Mutex<Option<SessionObserver>>,
 ) {
-    let Some(id) = document_id(&document) else {
-        let call = match observer.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poison) => poison.into_inner().clone(),
-        };
-        if let Some(call) = call {
-            call.observe(Bytes::from(document)).await;
+    match classify_incoming(&document) {
+        Incoming::BatchDocument => {
+            if let Some(tx) = take_batch(batch) {
+                let _ = tx.send(Ok(Some(Bytes::from(document))));
+            }
+            return;
         }
-        return;
-    };
+        Incoming::Notify => {
+            let call = match observer.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poison) => poison.into_inner().clone(),
+            };
+            if let Some(call) = call {
+                call.observe(Bytes::from(document)).await;
+            }
+            return;
+        }
+        Incoming::Call(id) => {
+            deliver_call(document, id, pending).await;
+        }
+    }
+}
+
+async fn deliver_call(document: Vec<u8>, id: RpcId, pending: &Mutex<HashMap<RpcId, Slot>>) {
     let terminal = is_terminal(&document);
     let mut slots = pending.lock().await;
     let taken = match slots.get_mut(&id) {
@@ -882,7 +947,7 @@ async fn route_document(
     }
 }
 
-async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
+async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>, batch: &BatchSlot) {
     let mut slots = pending.lock().await;
     let error = TransportError::new("connection closed");
     for (_, slot) in slots.drain() {
@@ -895,6 +960,10 @@ async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
             }
             Slot::Unary(None) => {}
         }
+    }
+    drop(slots);
+    if let Some(tx) = take_batch(batch) {
+        let _ = tx.send(Err(error));
     }
 }
 
@@ -957,6 +1026,93 @@ where
         .send(encoded)
         .await
         .map_err(|_| TransportError::new("connection closed"))
+}
+
+enum Incoming {
+    BatchDocument,
+    Call(RpcId),
+    Notify,
+}
+
+enum Outbound {
+    Batch,
+    Call(RpcId),
+    Notify,
+}
+
+fn classify_incoming(bytes: &[u8]) -> Incoming {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Incoming::Notify;
+    };
+    if value.is_array() {
+        return Incoming::BatchDocument;
+    }
+    if let Some(id) = value.get("id") {
+        if id.is_null() {
+            return Incoming::BatchDocument;
+        }
+        if let Ok(id) = serde_json::from_value(id.clone()) {
+            return Incoming::Call(id);
+        }
+        return Incoming::Notify;
+    }
+    if let Some(id) = value.pointer("/stream/id")
+        && !id.is_null()
+        && let Ok(id) = serde_json::from_value(id.clone())
+    {
+        return Incoming::Call(id);
+    }
+    Incoming::Notify
+}
+
+fn classify_outbound(bytes: &[u8]) -> Outbound {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Outbound::Notify;
+    };
+    if let Some(items) = value.as_array() {
+        if items.iter().any(|item| item.get("id").is_some()) {
+            return Outbound::Batch;
+        }
+        return Outbound::Notify;
+    }
+    match classify_incoming(bytes) {
+        Incoming::Call(id) => Outbound::Call(id),
+        Incoming::BatchDocument | Incoming::Notify => Outbound::Notify,
+    }
+}
+
+fn lock_batch(slot: &BatchSlot) -> std::sync::MutexGuard<'_, Option<BatchWaiter>> {
+    match slot.lock() {
+        Ok(guard) => guard,
+        Err(poison) => poison.into_inner(),
+    }
+}
+
+fn take_batch(slot: &BatchSlot) -> Option<BatchWaiter> {
+    lock_batch(slot).take()
+}
+
+struct BatchHold {
+    slot: Arc<BatchSlot>,
+    armed: bool,
+}
+
+impl BatchHold {
+    fn arm(slot: Arc<BatchSlot>) -> Self {
+        Self { slot, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BatchHold {
+    fn drop(&mut self) {
+        if self.armed {
+            take_batch(&self.slot);
+        }
+    }
 }
 
 fn document_id(bytes: &[u8]) -> Option<RpcId> {
@@ -1094,5 +1250,135 @@ mod tests {
         assert_eq!(buf, expected);
         drop(incoming_tx);
         drop(notify_tx);
+    }
+
+    fn observer_log() -> (
+        std::sync::Mutex<Option<SessionObserver>>,
+        Arc<std::sync::Mutex<Vec<Bytes>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let observer = std::sync::Mutex::new(Some(SessionObserver::new(move |bytes| {
+            let log = Arc::clone(&log);
+            async move {
+                log.lock().expect("log").push(bytes);
+            }
+        })));
+        (observer, seen)
+    }
+
+    #[tokio::test]
+    async fn an_array_fills_the_batch_slot_and_skips_the_observer() {
+        let pending = Mutex::new(HashMap::new());
+        let batch = BatchSlot::new(None);
+        let (tx, rx) = oneshot::channel();
+        *lock_batch(&batch) = Some(tx);
+        let (observer, seen) = observer_log();
+        let array = br#"[{"jsonrpc":"2.0","result":"a","id":1}]"#.to_vec();
+        route_document(array.clone(), &pending, &batch, &observer).await;
+        let got = rx.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.as_ref(), array.as_slice());
+        assert!(seen.lock().expect("log").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_array_without_a_slot_is_not_observed() {
+        let pending = Mutex::new(HashMap::new());
+        let batch = BatchSlot::new(None);
+        let (observer, seen) = observer_log();
+        route_document(
+            br#"[{"jsonrpc":"2.0","result":"a","id":1}]"#.to_vec(),
+            &pending,
+            &batch,
+            &observer,
+        )
+        .await;
+        assert!(seen.lock().expect("log").is_empty());
+    }
+
+    #[tokio::test]
+    async fn null_id_goes_to_the_batch_slot_and_not_the_unary_slot() {
+        let pending = Mutex::new(HashMap::new());
+        let (unary_tx, mut unary_rx) = oneshot::channel();
+        pending
+            .lock()
+            .await
+            .insert(RpcId::Null, Slot::Unary(Some(unary_tx)));
+        let batch = BatchSlot::new(None);
+        let (tx, rx) = oneshot::channel();
+        *lock_batch(&batch) = Some(tx);
+        let (observer, seen) = observer_log();
+        let document = br#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}"#.to_vec();
+        route_document(document.clone(), &pending, &batch, &observer).await;
+        let got = rx.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.as_ref(), document.as_slice());
+        assert!(unary_rx.try_recv().is_err());
+        assert!(pending.lock().await.contains_key(&RpcId::Null));
+        assert!(seen.lock().expect("log").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_object_without_id_still_reaches_the_observer() {
+        let pending = Mutex::new(HashMap::new());
+        let batch = BatchSlot::new(None);
+        let (observer, seen) = observer_log();
+        let document = br#"{"jsonrpc":"2.0","method":"note"}"#.to_vec();
+        route_document(document.clone(), &pending, &batch, &observer).await;
+        let logged = seen.lock().expect("log").clone();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].as_ref(), document.as_slice());
+    }
+
+    #[tokio::test]
+    async fn an_object_with_an_id_still_completes_its_unary_slot() {
+        let pending = Mutex::new(HashMap::new());
+        let (tx, rx) = oneshot::channel();
+        pending
+            .lock()
+            .await
+            .insert(RpcId::number(4), Slot::Unary(Some(tx)));
+        let batch = BatchSlot::new(None);
+        let (observer, seen) = observer_log();
+        let document = br#"{"jsonrpc":"2.0","result":"one","id":4}"#.to_vec();
+        route_document(document.clone(), &pending, &batch, &observer).await;
+        let got = rx.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.as_ref(), document.as_slice());
+        assert!(seen.lock().expect("log").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_array_does_not_reach_the_socket() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client);
+        let framed = FramedClient::spawn(read, write, LineCodec);
+        let first = br#"[{"jsonrpc":"2.0","method":"a","id":1}]"#;
+        let second = br#"[{"jsonrpc":"2.0","method":"b","id":2}]"#;
+        let note = br#"[{"jsonrpc":"2.0","method":"note"}]"#;
+        let sending = framed.send(Bytes::copy_from_slice(first));
+        tokio::pin!(sending);
+        let mut buf = vec![0_u8; 512];
+        let n = tokio::select! {
+            result = &mut sending => panic!("first batch finished: {result:?}"),
+            n = server.read(&mut buf) => n.expect("read"),
+        };
+        assert!(buf[..n].windows(first.len()).any(|window| window == first));
+        let error = framed
+            .send(Bytes::copy_from_slice(second))
+            .await
+            .expect_err("second batch");
+        assert_eq!(error.to_string(), "a batch is already in flight");
+        let noted = framed
+            .send(Bytes::copy_from_slice(note))
+            .await
+            .expect("notification array");
+        assert!(noted.is_none());
+        let mut more = vec![0_u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), server.read(&mut more))
+            .await
+            .expect("note")
+            .expect("read");
+        let written = &more[..n];
+        assert!(written.windows(note.len()).any(|window| window == note));
+        assert!(!written.windows(second.len()).any(|window| window == second));
     }
 }

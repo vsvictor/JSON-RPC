@@ -504,6 +504,25 @@ impl Options {
         }
     }
 
+    /// Options that carry this idempotency key and no other field.
+    pub fn with_idempotency_key(key: IdempotencyKey) -> Self {
+        Self {
+            idempotency_key: Some(key),
+            ..Self::default()
+        }
+    }
+
+    /// Parse one options object. An empty object is the default.
+    ///
+    /// # Errors
+    ///
+    /// Returns `-32602` when a field is unknown or a key, trace id, ack mode,
+    /// or stream flag is outside the dialect.
+    pub fn from_json(value: &serde_json::Value) -> Result<Self, RpcError> {
+        let raw = serde_json::to_string(value).map_err(|_| invalid_option())?;
+        parse_options(&raw)
+    }
+
     /// Stream flag or abort target.
     pub fn stream(&self) -> &StreamOption {
         &self.stream

@@ -67,6 +67,17 @@ impl BoundClient {
             .map_err(BindingError::from)
     }
 
+    /// One batch. The string is a JSON array of response objects in request order.
+    ///
+    /// # Errors
+    ///
+    /// [`BindingError`] when [`FfiClient::batch`] fails.
+    pub fn batch(&self, elements_json: String) -> Result<String, BindingError> {
+        self.inner
+            .batch(elements_json)
+            .map_err(BindingError::from)
+    }
+
     /// Apply a dialect preference and return the negotiated result object.
     ///
     /// # Errors

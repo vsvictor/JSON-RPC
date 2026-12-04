@@ -18,6 +18,7 @@ use std::{
 
 use bytes::Bytes;
 use json_rpc_core::RpcId;
+use serde_json::Value;
 use json_rpc_transport::{
     AcceptHook, AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
     ExchangeFuture, JsonRpcProtocol, MessageFlow, RpcClientTransport, SHUTDOWN_DEADLINE,
@@ -166,6 +167,9 @@ impl Default for Seen {
     }
 }
 
+type BatchWaiter = oneshot::Sender<Result<Option<Bytes>, TransportError>>;
+type BatchSlot = SyncMutex<Option<BatchWaiter>>;
+
 struct ClientInner {
     outgoing: mpsc::Sender<Datagram>,
     ids: Arc<PacketIds>,
@@ -175,6 +179,8 @@ struct ClientInner {
     peer: SocketAddr,
     pong: Arc<SyncMutex<Option<oneshot::Sender<()>>>>,
     observer: Arc<SyncMutex<Option<SessionObserver>>>,
+    /// One in-flight JSON array that contains a request id.
+    batch: Arc<BatchSlot>,
 }
 
 impl ClientInner {
@@ -220,6 +226,7 @@ impl Shared {
             peer,
             pong: Arc::new(SyncMutex::new(None)),
             observer: Arc::new(SyncMutex::new(None)),
+            batch: Arc::new(BatchSlot::new(None)),
         });
         let reader_stop = stop.clone();
         let reader_inner = Arc::clone(&inner);
@@ -875,27 +882,55 @@ async fn accept_dccp<P>(
 fn send_message(inner: &Arc<ClientInner>, message: Bytes) -> ClientTransportFuture<'_> {
     let inner = Arc::clone(inner);
     Box::pin(async move {
-        let Some(id) = reorder::document_id(&message) else {
-            send_document(&inner.reply(), &message).await?;
-            return Ok(None);
-        };
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut slots = inner.pending.lock().await;
-            if slots.contains_key(&id) {
-                return Err(TransportError::new("duplicate id"));
+        match classify_outbound(&message) {
+            Outbound::Notify => {
+                send_document(&inner.reply(), &message).await?;
+                Ok(None)
             }
-            slots.insert(id.clone(), Slot::Unary(Some(tx)));
-        }
-        inner.reorder.lock().await.reset(&id);
-        if let Err(error) = send_document(&inner.reply(), &message).await {
-            inner.pending.lock().await.remove(&id);
-            inner.reorder.lock().await.drop_id(&id);
-            return Err(error);
-        }
-        match rx.await {
-            Ok(result) => result,
-            Err(_) => Err(TransportError::new("connection closed")),
+            Outbound::Batch => {
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut slot = lock_batch(&inner.batch);
+                    if slot.is_some() {
+                        return Err(TransportError::new("a batch is already in flight"));
+                    }
+                    *slot = Some(tx);
+                }
+                let mut hold = BatchHold::arm(Arc::clone(&inner.batch));
+                if let Err(error) = send_document(&inner.reply(), &message).await {
+                    return Err(error);
+                }
+                match rx.await {
+                    Ok(result) => {
+                        hold.disarm();
+                        result
+                    }
+                    Err(_) => {
+                        hold.disarm();
+                        Err(TransportError::new("connection closed"))
+                    }
+                }
+            }
+            Outbound::Call(id) => {
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut slots = inner.pending.lock().await;
+                    if slots.contains_key(&id) {
+                        return Err(TransportError::new("duplicate id"));
+                    }
+                    slots.insert(id.clone(), Slot::Unary(Some(tx)));
+                }
+                inner.reorder.lock().await.reset(&id);
+                if let Err(error) = send_document(&inner.reply(), &message).await {
+                    inner.pending.lock().await.remove(&id);
+                    inner.reorder.lock().await.drop_id(&id);
+                    return Err(error);
+                }
+                match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(TransportError::new("connection closed")),
+                }
+            }
         }
     })
 }
@@ -995,9 +1030,9 @@ async fn client_read_loop(socket: Arc<Socket>, inner: Arc<ClientInner>, stop: Ca
         }
     }
     for gap in packets.give_up() {
-        route_document(gap, &inner.pending, &inner.observer).await;
+        route_document(gap, &inner.pending, &inner.batch, &inner.observer).await;
     }
-    fail_all(&inner.pending).await;
+    fail_all(&inner.pending, &inner.batch).await;
     clear_pong(&inner.pong);
     stop.cancel();
 }
@@ -1381,7 +1416,7 @@ async fn deliver_ordered(
         }
     }
     for frame in frames {
-        route_document(frame, &inner.pending, &inner.observer).await;
+        route_document(frame, &inner.pending, &inner.batch, &inner.observer).await;
     }
 }
 
@@ -1460,18 +1495,33 @@ async fn forward(reply: &Reply, frame: &[u8]) -> bool {
 async fn route_document(
     document: Vec<u8>,
     pending: &Mutex<HashMap<RpcId, Slot>>,
+    batch: &BatchSlot,
     observer: &SyncMutex<Option<SessionObserver>>,
 ) {
-    let Some(id) = reorder::document_id(&document) else {
-        let call = match observer.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poison) => poison.into_inner().clone(),
-        };
-        if let Some(call) = call {
-            call.observe(Bytes::from(document)).await;
+    match classify_incoming(&document) {
+        Incoming::BatchDocument => {
+            if let Some(tx) = take_batch(batch) {
+                let _ = tx.send(Ok(Some(Bytes::from(document))));
+            }
+            return;
         }
-        return;
-    };
+        Incoming::Notify => {
+            let call = match observer.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poison) => poison.into_inner().clone(),
+            };
+            if let Some(call) = call {
+                call.observe(Bytes::from(document)).await;
+            }
+            return;
+        }
+        Incoming::Call(id) => {
+            deliver_call(document, id, pending).await;
+        }
+    }
+}
+
+async fn deliver_call(document: Vec<u8>, id: RpcId, pending: &Mutex<HashMap<RpcId, Slot>>) {
     let terminal = reorder::is_terminal(&document);
     let mut slots = pending.lock().await;
     let taken = match slots.get_mut(&id) {
@@ -1498,7 +1548,7 @@ async fn route_document(
     }
 }
 
-async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
+async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>, batch: &BatchSlot) {
     let mut slots = pending.lock().await;
     let error = TransportError::new("connection closed");
     for (_, slot) in slots.drain() {
@@ -1510,6 +1560,97 @@ async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
                 let _ = tx.try_send(Err(error.clone()));
             }
             Slot::Unary(None) => {}
+        }
+    }
+    drop(slots);
+    if let Some(tx) = take_batch(batch) {
+        let _ = tx.send(Err(error));
+    }
+}
+
+enum Incoming {
+    BatchDocument,
+    Call(RpcId),
+    Notify,
+}
+
+enum Outbound {
+    Batch,
+    Call(RpcId),
+    Notify,
+}
+
+fn classify_incoming(bytes: &[u8]) -> Incoming {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Incoming::Notify;
+    };
+    if value.is_array() {
+        return Incoming::BatchDocument;
+    }
+    if let Some(id) = value.get("id") {
+        if id.is_null() {
+            return Incoming::BatchDocument;
+        }
+        if let Ok(id) = serde_json::from_value(id.clone()) {
+            return Incoming::Call(id);
+        }
+        return Incoming::Notify;
+    }
+    if let Some(id) = value.pointer("/stream/id")
+        && !id.is_null()
+        && let Ok(id) = serde_json::from_value(id.clone())
+    {
+        return Incoming::Call(id);
+    }
+    Incoming::Notify
+}
+
+fn classify_outbound(bytes: &[u8]) -> Outbound {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Outbound::Notify;
+    };
+    if let Some(items) = value.as_array() {
+        if items.iter().any(|item| item.get("id").is_some()) {
+            return Outbound::Batch;
+        }
+        return Outbound::Notify;
+    }
+    match classify_incoming(bytes) {
+        Incoming::Call(id) => Outbound::Call(id),
+        Incoming::BatchDocument | Incoming::Notify => Outbound::Notify,
+    }
+}
+
+fn lock_batch(slot: &BatchSlot) -> std::sync::MutexGuard<'_, Option<BatchWaiter>> {
+    match slot.lock() {
+        Ok(guard) => guard,
+        Err(poison) => poison.into_inner(),
+    }
+}
+
+fn take_batch(slot: &BatchSlot) -> Option<BatchWaiter> {
+    lock_batch(slot).take()
+}
+
+struct BatchHold {
+    slot: Arc<BatchSlot>,
+    armed: bool,
+}
+
+impl BatchHold {
+    fn arm(slot: Arc<BatchSlot>) -> Self {
+        Self { slot, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BatchHold {
+    fn drop(&mut self) {
+        if self.armed {
+            take_batch(&self.slot);
         }
     }
 }
@@ -1856,5 +1997,43 @@ mod tests {
                 assert_eq!(ack[9], 204);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_array_fills_the_batch_slot_and_skips_the_observer() {
+        let pending = Mutex::new(HashMap::new());
+        let batch = BatchSlot::new(None);
+        let (tx, rx) = oneshot::channel();
+        *lock_batch(&batch) = Some(tx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let observer = std::sync::Mutex::new(Some(SessionObserver::new(move |bytes| {
+            let log = Arc::clone(&log);
+            async move {
+                log.lock().expect("log").push(bytes);
+            }
+        })));
+        let array = br#"[{"jsonrpc":"2.0","result":"a","id":1}]"#.to_vec();
+        route_document(array.clone(), &pending, &batch, &observer).await;
+        let got = rx.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.as_ref(), array.as_slice());
+        assert!(seen.lock().expect("log").is_empty());
+
+        let pending = Mutex::new(HashMap::new());
+        let batch = BatchSlot::new(None);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let observer = std::sync::Mutex::new(Some(SessionObserver::new(move |bytes| {
+            let log = Arc::clone(&log);
+            async move {
+                log.lock().expect("log").push(bytes);
+            }
+        })));
+        route_document(array, &pending, &batch, &observer).await;
+        assert!(seen.lock().expect("log").is_empty());
+
+        let document = br#"{"jsonrpc":"2.0","method":"note"}"#.to_vec();
+        route_document(document.clone(), &pending, &batch, &observer).await;
+        assert_eq!(seen.lock().expect("log")[0].as_ref(), document.as_slice());
     }
 }

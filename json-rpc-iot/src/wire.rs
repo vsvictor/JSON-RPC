@@ -88,6 +88,9 @@ pub(crate) fn expects_response(document: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(document) else {
         return false;
     };
+    if let Some(items) = value.as_array() {
+        return items.iter().any(|item| item.get("id").is_some());
+    }
     if value.get("method").and_then(Value::as_str) == Some("request.cancel") {
         return false;
     }
@@ -98,6 +101,9 @@ pub(crate) fn is_terminal(document: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(document) else {
         return false;
     };
+    if value.as_array().is_some() {
+        return true;
+    }
     value.get("result").is_some() || value.get("error").is_some()
 }
 
@@ -443,6 +449,13 @@ mod tests {
         assert!(!is_terminal(&seen[0]));
         assert!(!is_terminal(&seen[1]));
         assert!(is_terminal(&seen[2]));
+        let note = br#"[{"jsonrpc":"2.0","method":"note"}]"#;
+        assert!(!expects_response(note));
+        let call = br#"[{"jsonrpc":"3.0","method":"echo","id":1},{"jsonrpc":"3.0","method":"note"}]"#;
+        assert!(expects_response(call));
+        assert!(is_terminal(
+            br#"[{"jsonrpc":"3.0","result":"ok","id":1}]"#
+        ));
         assert_eq!(seen[0], frames[0]);
         assert_eq!(seen[2], frames[2]);
     }
