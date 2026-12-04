@@ -122,13 +122,15 @@ fn flush_stdio() {
 fn execute(args: impl Iterator<Item = String>) -> Result<(), String> {
     let command = parse_args(args)?;
     let process = ProcessConfig::from_dotenv().map_err(|error| error.to_string())?;
-    init_tracing()?;
+    let log = init_tracing()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|error| error.to_string())?;
-    runtime.block_on(run(command, process))
+    let result = runtime.block_on(run(command, process));
+    drop(log);
+    result
 }
 
 async fn run(command: Command, process: ProcessConfig) -> Result<(), String> {
@@ -145,19 +147,45 @@ async fn run(command: Command, process: ProcessConfig) -> Result<(), String> {
     }
 }
 
-fn init_tracing() -> Result<(), String> {
+const LOG_QUEUE: usize = 1024;
+
+struct LogGuard {
+    worker: Option<tracing_appender::non_blocking::WorkerGuard>,
+    dropped: tracing_appender::non_blocking::ErrorCounter,
+}
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        // Stop the worker first. The loss line is a direct write, so a full queue cannot eat it.
+        drop(self.worker.take());
+        let lost = self.dropped.dropped_lines();
+        if lost > 0 {
+            eprintln!("log queue dropped {lost}");
+        }
+    }
+}
+
+fn init_tracing() -> Result<LogGuard, String> {
     let filter = match std::env::var("RUST_LOG") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => "off".to_owned(),
     };
     let filter =
         tracing_subscriber::EnvFilter::try_new(filter).map_err(|error| error.to_string())?;
+    let (writer, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(LOG_QUEUE)
+        .lossy(true)
+        .finish(std::io::stderr());
+    let dropped = writer.error_counter();
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(writer)
         .try_init()
         .ok();
-    Ok(())
+    Ok(LogGuard {
+        worker: Some(worker),
+        dropped,
+    })
 }
 
 enum Command {
@@ -945,5 +973,173 @@ mod arg_file {
     #[test]
     fn short_file_is_an_error() {
         assert!(super::decode_arg_file(&[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod log_queue {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Depth of the witness queue. Production `init_tracing` stays at 1024.
+    const WITNESS_LIMIT: usize = 1;
+
+    struct Hold {
+        inside: Arc<AtomicBool>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Write for Hold {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inside.store(true, Ordering::SeqCst);
+            let (lock, cv) = &*self.release;
+            let mut go = lock.lock().expect("log witness lock");
+            while !*go {
+                go = cv.wait(go).expect("log witness wait");
+            }
+            self.inside.store(false, Ordering::SeqCst);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut go = lock.lock().expect("log witness lock");
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    fn open_held() -> (
+        tracing_appender::non_blocking::NonBlocking,
+        tracing_appender::non_blocking::WorkerGuard,
+        tracing_appender::non_blocking::ErrorCounter,
+        Arc<AtomicBool>,
+        Release,
+    ) {
+        let inside = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hold = Hold {
+            inside: Arc::clone(&inside),
+            release: Arc::clone(&gate),
+        };
+        let (mut writer, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(WITNESS_LIMIT)
+            .lossy(true)
+            .finish(hold);
+        let counter = writer.error_counter();
+        let started = Instant::now();
+        while !inside.load(Ordering::SeqCst) || counter.dropped_lines() == 0 {
+            writer.write_all(b"x\n").expect("write");
+            if started.elapsed() > Duration::from_secs(2) {
+                panic!(
+                    "consumer inside={}, dropped={}",
+                    inside.load(Ordering::SeqCst),
+                    counter.dropped_lines()
+                );
+            }
+            if !inside.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        }
+        (writer, worker, counter, inside, Release(gate))
+    }
+
+    fn rerun(test: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg(test)
+            .arg("--exact")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("JSON_RPC_LOG_GUARD_CHILD", "1")
+            .output()
+            .expect("rerun log guard witness")
+    }
+
+    #[test]
+    fn a_blocked_consumer_does_not_hold_the_producer() {
+        assert_eq!(super::LOG_QUEUE, 1024);
+        let (mut writer, _worker, counter, inside, _release) = open_held();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let started = Instant::now();
+            for _ in 0..32 {
+                writer.write_all(b"y\n").expect("write");
+            }
+            tx.send(started.elapsed()).ok();
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("producer blocked while the consumer stood");
+        producer.join().expect("producer");
+        assert!(inside.load(Ordering::SeqCst));
+        assert!(counter.dropped_lines() > 0);
+    }
+
+    #[test]
+    fn zero_losses_write_nothing() {
+        if std::env::var_os("JSON_RPC_LOG_GUARD_CHILD").is_some() {
+            let (mut writer, worker) =
+                tracing_appender::non_blocking::NonBlockingBuilder::default()
+                    .buffered_lines_limit(WITNESS_LIMIT)
+                    .lossy(true)
+                    .finish(std::io::sink());
+            let dropped = writer.error_counter();
+            writer.write_all(b"quiet\n").expect("write");
+            assert_eq!(dropped.dropped_lines(), 0);
+            drop(writer);
+            drop(super::LogGuard {
+                worker: Some(worker),
+                dropped,
+            });
+            return;
+        }
+        let output = rerun("log_queue::zero_losses_write_nothing");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(stderr.trim().is_empty(), "{stderr}");
+        assert!(!stdout.contains("log queue dropped"), "{stdout}");
+    }
+
+    #[test]
+    fn losses_write_one_stderr_line() {
+        if std::env::var_os("JSON_RPC_LOG_GUARD_CHILD").is_some() {
+            let (writer, worker, counter, inside, release) = open_held();
+            assert!(inside.load(Ordering::SeqCst));
+            assert!(counter.dropped_lines() > 0);
+            drop(writer);
+            drop(release);
+            drop(super::LogGuard {
+                worker: Some(worker),
+                dropped: counter,
+            });
+            return;
+        }
+        let output = rerun("log_queue::losses_write_one_stderr_line");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stdout}{stderr}");
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.starts_with("log queue dropped "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        let lost: usize = lines[0]
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .expect("loss count");
+        assert!(lost > 0, "{stderr}");
+        assert!(!stdout.contains("log queue dropped"), "{stdout}");
     }
 }

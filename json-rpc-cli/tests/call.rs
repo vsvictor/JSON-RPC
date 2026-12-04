@@ -96,6 +96,14 @@ fn bad_input_exits_before_connect_and_hides_parameters() {
 }
 
 fn echo(kind: &str) {
+    echo_with(kind, &[]);
+}
+
+fn echo_with(kind: &str, extra: &[(&str, &str)]) {
+    let extra: Vec<(String, String)> = extra
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
     let runtime = runtime();
     runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -103,19 +111,30 @@ fn echo(kind: &str) {
         let output = if kind == "http1" {
             let server = serve_http1(listener, protocol).unwrap();
             let addr = server.local_addr().to_string();
-            let output =
-                tokio::task::spawn_blocking(move || run(&["http1", &addr, "echo", r#"["ok"]"#]))
-                    .await
-                    .unwrap();
+            let extra = extra.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                let pairs: Vec<(&str, &str)> = extra
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect();
+                run_with(&["http1", &addr, "echo", r#"["ok"]"#], &pairs)
+            })
+            .await
+            .unwrap();
             server.shutdown().await;
             output
         } else {
             let server = serve(listener, protocol).unwrap();
             let addr = server.local_addr().to_string();
-            let output =
-                tokio::task::spawn_blocking(move || run(&["tcp", &addr, "echo", r#"["ok"]"#]))
-                    .await
-                    .unwrap();
+            let output = tokio::task::spawn_blocking(move || {
+                let pairs: Vec<(&str, &str)> = extra
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect();
+                run_with(&["tcp", &addr, "echo", r#"["ok"]"#], &pairs)
+            })
+            .await
+            .unwrap();
             server.shutdown().await;
             output
         };
@@ -149,6 +168,41 @@ fn run_with(args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
         command.env(name, value);
     }
     command.output().unwrap()
+}
+
+#[test]
+fn empty_and_whitespace_rust_log_do_not_log_a_body() {
+    for value in ["", "   ", "\t"] {
+        echo_with("tcp", &[("RUST_LOG", value)]);
+    }
+}
+
+#[test]
+fn invalid_rust_log_exits_before_a_connection() {
+    let runtime = runtime();
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let output = tokio::task::spawn_blocking(move || {
+            run_with(
+                &["tcp", &addr, "echo", r#"["ok"]"#],
+                &[("RUST_LOG", "info=nope")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            "error parsing level filter: expected one of \"off\", \"error\", \"warn\", \"info\", \"debug\", \"trace\", or a number 0-5\n"
+        );
+        assert!(!stderr.contains("Connection refused"));
+        let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(accepted.is_err());
+    });
 }
 
 #[test]
