@@ -655,6 +655,21 @@ where
         parse_response(&bytes, dialect, &id)
     }
 
+    /// Documents without `id` on this session are passed to `observe`.
+    ///
+    /// The callback does not complete [`Self::request`], does not take an
+    /// idempotency slot, and does not enter the inbound dispatcher. A document
+    /// with `id` stays on the call that owns that id.
+    pub fn set_session_observer<F, Fut>(&self, observe: F)
+    where
+        F: Fn(Bytes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.state
+            .transport
+            .set_session_observer(json_rpc_transport::SessionObserver::new(observe));
+    }
+
     /// One call that yields ack events and then one terminal event.
     ///
     /// # Errors

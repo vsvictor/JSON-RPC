@@ -7,6 +7,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use json_rpc_datagram::DatagramServer;
+use json_rpc_ext::{EventNotification, EventServer};
 use json_rpc_quic::QuicIdentity;
 use json_rpc_server::RpcServer;
 use json_rpc_tcp::{HttpHealthReport, RunningTcp, TlsAcceptor};
@@ -209,6 +210,51 @@ pub async fn listen(
         }
     }
     Ok(bound.into_handle())
+}
+
+/// [`listen`] after each open session is registered on `events`.
+///
+/// The registration id is the transport `connection_id`. The sender calls
+/// [`RpcServer::try_notify`] directly. A refusal does not count that recipient.
+/// [`listen`] itself stays without an event server.
+///
+/// # Errors
+///
+/// The same bind failures as [`listen`].
+pub async fn listen_with_events(
+    server: Arc<RpcServer>,
+    plan: ListenPlan,
+    crypto: PreparedCrypto,
+    events: EventServer,
+) -> Result<ListenHandle, ListenError> {
+    let opened_server = Arc::clone(&server);
+    let opened_events = events.clone();
+    let closed_events = events;
+    server.set_session_hooks(
+        move |ctx| {
+            let id = ctx.connection_id.clone();
+            let notify_server = Arc::clone(&opened_server);
+            let notify_id = id.clone();
+            let _ = opened_events.bind_direct(
+                id,
+                Arc::new(move |notification: &EventNotification| {
+                    let Some((dialect, features)) = notify_server.notification_dialect(&notify_id)
+                    else {
+                        return false;
+                    };
+                    let bytes = notification.to_document_bytes(dialect, features);
+                    if bytes.is_empty() {
+                        return false;
+                    }
+                    notify_server.try_notify(&notify_id, &bytes).is_ok()
+                }),
+            );
+        },
+        move |ctx| {
+            closed_events.unbind(&ctx.connection_id);
+        },
+    );
+    listen(server, plan, crypto).await
 }
 
 struct Bound {

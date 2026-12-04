@@ -7,12 +7,18 @@
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
 use json_rpc_transport::AssociationPermit;
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+use json_rpc_transport::STREAM_BUFFER;
 use json_rpc_transport::{
     CancellationToken, Egress, JsonRpcProtocol, SessionProtocol, TransportContext, TransportError,
 };
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+use tokio::sync::mpsc;
 
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
 use crate::wire::SessionMeta;
@@ -129,9 +135,24 @@ fn opened_rpc(bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
 }
 
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
+struct LiveSession {
+    context: TransportContext,
+    permit: AssociationPermit,
+    websocket: Arc<AtomicBool>,
+}
+
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+struct NotifyJob {
+    incoming: mpsc::Receiver<Vec<u8>>,
+    push_to: String,
+    websocket: Arc<AtomicBool>,
+    session_id: String,
+}
+
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
 struct OpenSessions<P: JsonRpcProtocol> {
     protocol: Arc<P>,
-    open: HashMap<String, (TransportContext, AssociationPermit)>,
+    open: HashMap<String, LiveSession>,
 }
 
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
@@ -143,27 +164,59 @@ impl<P: JsonRpcProtocol> OpenSessions<P> {
         }
     }
 
-    fn note(&mut self, kind: Kind, transport: &str, session_id: &str) {
+    /// Admit `Kind::Open` once. The receiver is returned only for a new key.
+    fn begin(
+        &mut self,
+        transport: &str,
+        session_id: &str,
+        push_to: String,
+        websocket: bool,
+    ) -> Option<NotifyJob> {
         let context = context(transport, session_id);
         let key = context.connection_id.clone();
-        match kind {
-            Kind::Open => {
-                if self.open.contains_key(&key) {
-                    return;
-                }
-                let Some(permit) = self.protocol.try_admit() else {
-                    return;
-                };
-                self.protocol.session_opened(&context);
-                self.open.insert(key, (context, permit));
-            }
-            Kind::Close => {
-                if let Some((context, permit)) = self.open.remove(&key) {
-                    self.protocol.session_closed(&context);
-                    drop(permit);
-                }
-            }
-            Kind::Heartbeat | Kind::Push | Kind::Rpc => {}
+        if self.open.contains_key(&key) {
+            return None;
+        }
+        let permit = self.protocol.try_admit()?;
+        self.protocol.session_opened(&context);
+        let (tx, incoming) = mpsc::channel(STREAM_BUFFER);
+        self.protocol.bind_notify(&context, tx);
+        let flag = Arc::new(AtomicBool::new(websocket));
+        self.open.insert(
+            key,
+            LiveSession {
+                context,
+                permit,
+                websocket: Arc::clone(&flag),
+            },
+        );
+        Some(NotifyJob {
+            incoming,
+            push_to,
+            websocket: flag,
+            session_id: if session_id.is_empty() {
+                transport.to_owned()
+            } else {
+                session_id.to_owned()
+            },
+        })
+    }
+
+    fn mark_websocket(&self, transport: &str, session_id: &str) {
+        let context = context(transport, session_id);
+        if let Some(session) = self.open.get(&context.connection_id) {
+            session.websocket.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn note(&mut self, kind: Kind, transport: &str, session_id: &str) {
+        if kind != Kind::Close {
+            return;
+        }
+        let context = context(transport, session_id);
+        if let Some(session) = self.open.remove(&context.connection_id) {
+            self.protocol.session_closed(&session.context);
+            drop(session.permit);
         }
     }
 }
@@ -171,9 +224,9 @@ impl<P: JsonRpcProtocol> OpenSessions<P> {
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
 impl<P: JsonRpcProtocol> Drop for OpenSessions<P> {
     fn drop(&mut self) {
-        for (_, (context, permit)) in self.open.drain() {
-            self.protocol.session_closed(&context);
-            drop(permit);
+        for (_, session) in self.open.drain() {
+            self.protocol.session_closed(&session.context);
+            drop(session.permit);
         }
     }
 }
@@ -275,6 +328,17 @@ mod mqtt {
 
         let message = wire::decode_mqtt(payload)?;
         let session_id = wire::mqtt_session_id(payload);
+        if message.kind == Kind::Open {
+            let push_to = wire::mqtt_push_to(payload);
+            let websocket = message.payload.starts_with(b"WSU2");
+            if let Some(job) = sessions.begin("mqtt", &session_id, push_to, websocket) {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    write_mqtt_notify(client, job).await;
+                });
+            }
+            return Ok(());
+        }
         if message.kind != Kind::Rpc {
             sessions.note(message.kind, "mqtt", &session_id);
             return Ok(());
@@ -282,6 +346,9 @@ mod mqtt {
         let Some((document, websocket)) = opened_rpc(&message.payload) else {
             return Ok(());
         };
+        if websocket {
+            sessions.mark_websocket("mqtt", &session_id);
+        }
         let Some(reply_to) = message.reply_to else {
             let _ = dispatch(sessions.protocol.as_ref(), "mqtt", &session_id, &document).await;
             return Ok(());
@@ -304,6 +371,30 @@ mod mqtt {
                 .map_err(|_| TransportError::new("MQTT publish failed"))?;
         }
         Ok(())
+    }
+
+    async fn write_mqtt_notify(client: rumqttc::AsyncClient, mut job: NotifyJob) {
+        use rumqttc::QoS;
+
+        while let Some(document) = job.incoming.recv().await {
+            if job.push_to.is_empty() {
+                continue;
+            }
+            let websocket = job.websocket.load(Ordering::Relaxed);
+            let Ok(body) = wire::prepare_body(&document, websocket) else {
+                continue;
+            };
+            let meta = SessionMeta {
+                id: job.session_id.clone(),
+                push_to: job.push_to.clone(),
+            };
+            let Ok(envelope) = wire::encode_mqtt(&body, None, "", Kind::Push, &meta) else {
+                continue;
+            };
+            let _ = client
+                .publish(job.push_to.clone(), QoS::AtLeastOnce, false, envelope)
+                .await;
+        }
     }
 }
 
@@ -406,6 +497,17 @@ mod amqp {
         let metadata = metadata_bytes(delivery.properties.headers().as_ref());
         let kind = kind_from_headers(delivery.properties.headers().as_ref());
         let session_id = wire::metadata_session_id(&metadata);
+        if kind == Kind::Open {
+            let push_to = wire::metadata_push_to(&metadata);
+            let websocket = delivery.data.starts_with(b"WSU2");
+            if let Some(job) = sessions.begin("amqp", &session_id, push_to, websocket) {
+                let channel = channel.clone();
+                tokio::spawn(async move {
+                    write_amqp_notify(channel, job).await;
+                });
+            }
+            return Ok(());
+        }
         if kind != Kind::Rpc {
             sessions.note(kind, "amqp", &session_id);
             return Ok(());
@@ -413,6 +515,9 @@ mod amqp {
         let Some((document, websocket)) = opened_rpc(&delivery.data) else {
             return Ok(());
         };
+        if websocket {
+            sessions.mark_websocket("amqp", &session_id);
+        }
         let reply_to = delivery
             .properties
             .reply_to()
@@ -442,6 +547,28 @@ mod amqp {
             publish_publication(channel, &reply_to, publication).await?;
         }
         Ok(())
+    }
+
+    async fn write_amqp_notify(channel: lapin::Channel, mut job: NotifyJob) {
+        while let Some(document) = job.incoming.recv().await {
+            if job.push_to.is_empty() {
+                continue;
+            }
+            let websocket = job.websocket.load(Ordering::Relaxed);
+            let Ok(body) = wire::prepare_body(&document, websocket) else {
+                continue;
+            };
+            let meta = SessionMeta {
+                id: job.session_id.clone(),
+                push_to: job.push_to.clone(),
+            };
+            let Ok(publication) =
+                wire::amqp_publication(&body, Kind::Push, "", None, false, &meta)
+            else {
+                continue;
+            };
+            let _ = publish_publication(&channel, &job.push_to, publication).await;
+        }
     }
 
     fn metadata_bytes(headers: Option<&lapin::types::FieldTable>) -> Vec<u8> {
@@ -516,5 +643,129 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), crate::AMQP_NOT_LINKED);
+    }
+
+    #[cfg(any(feature = "mqtt", feature = "amqp"))]
+    struct FlagProtocol;
+
+    #[cfg(any(feature = "mqtt", feature = "amqp"))]
+    impl JsonRpcProtocol for FlagProtocol {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            Box::pin(async { None })
+        }
+    }
+
+    #[cfg(any(feature = "mqtt", feature = "amqp"))]
+    impl SessionProtocol for FlagProtocol {
+        fn on_message<'a>(
+            &'a self,
+            _input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mqtt")]
+    async fn ws_mqtt_open_sets_the_flag_before_the_first_rpc() {
+        let meta = crate::wire::SessionMeta {
+            id: "ws-mqtt".to_owned(),
+            push_to: "json-rpc/replies/ws-mqtt".to_owned(),
+        };
+        let encoded = crate::mqtt::encode_open(true, &meta).unwrap();
+        let message = wire::decode_mqtt(&encoded).unwrap();
+        assert_eq!(message.kind, Kind::Open);
+        assert!(message.payload.starts_with(b"WSU2"));
+        let mut sessions = OpenSessions::new(Arc::new(FlagProtocol));
+        let job = sessions
+            .begin(
+                "mqtt",
+                &wire::mqtt_session_id(&encoded),
+                wire::mqtt_push_to(&encoded),
+                message.payload.starts_with(b"WSU2"),
+            )
+            .expect("open");
+        assert!(job.websocket.load(Ordering::Relaxed));
+        let note = br#"{"jsonrpc":"2.0","method":"events.event","params":{"n":1}}"#;
+        let pushed = wire::prepare_body(note, job.websocket.load(Ordering::Relaxed)).unwrap();
+        match wire::application_body(&pushed, true) {
+            wire::AppBody::Bytes(body) => assert_eq!(body.as_ref(), note),
+            wire::AppBody::Drop | wire::AppBody::Ignore | wire::AppBody::Close => {
+                panic!("notification was not a document");
+            }
+        }
+
+        let raw_meta = crate::wire::SessionMeta {
+            id: "raw-mqtt".to_owned(),
+            push_to: "json-rpc/replies/raw-mqtt".to_owned(),
+        };
+        let raw = wire::decode_mqtt(&crate::mqtt::encode_open(false, &raw_meta).unwrap()).unwrap();
+        assert!(raw.payload.is_empty());
+        let raw_job = sessions
+            .begin(
+                "mqtt",
+                "raw-mqtt",
+                raw_meta.push_to,
+                raw.payload.starts_with(b"WSU2"),
+            )
+            .expect("raw open");
+        assert!(!raw_job.websocket.load(Ordering::Relaxed));
+        let plain = wire::prepare_body(note, raw_job.websocket.load(Ordering::Relaxed)).unwrap();
+        assert!(plain.is_empty() || !plain.starts_with(b"WSU2"));
+        assert_eq!(plain.as_ref(), note);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "amqp")]
+    async fn ws_amqp_open_sets_the_flag_before_the_first_rpc() {
+        let meta = crate::wire::SessionMeta {
+            id: "ws-amqp".to_owned(),
+            push_to: "json-rpc/replies/ws-amqp".to_owned(),
+        };
+        let publication = crate::amqp::open_publication(&meta, Kind::Open, true).unwrap();
+        assert!(publication.body.starts_with(b"WSU2"));
+        assert_eq!(
+            publication.body.windows(4).filter(|window| *window == b"WSU2").count(),
+            1
+        );
+        let mut sessions = OpenSessions::new(Arc::new(FlagProtocol));
+        let job = sessions
+            .begin(
+                "amqp",
+                &wire::metadata_session_id(&publication.session_json),
+                wire::metadata_push_to(&publication.session_json),
+                publication.body.starts_with(b"WSU2"),
+            )
+            .expect("open");
+        assert!(job.websocket.load(Ordering::Relaxed));
+        let note = br#"{"jsonrpc":"2.0","method":"events.event","params":{"n":1}}"#;
+        let pushed = wire::prepare_body(note, job.websocket.load(Ordering::Relaxed)).unwrap();
+        match wire::application_body(&pushed, true) {
+            wire::AppBody::Bytes(body) => assert_eq!(body.as_ref(), note),
+            wire::AppBody::Drop | wire::AppBody::Ignore | wire::AppBody::Close => {
+                panic!("notification was not a document");
+            }
+        }
+
+        let raw_meta = crate::wire::SessionMeta {
+            id: "raw-amqp".to_owned(),
+            push_to: "json-rpc/replies/raw-amqp".to_owned(),
+        };
+        let raw = crate::amqp::open_publication(&raw_meta, Kind::Open, false).unwrap();
+        assert!(raw.body.is_empty());
+        let raw_job = sessions
+            .begin(
+                "amqp",
+                &wire::metadata_session_id(&raw.session_json),
+                wire::metadata_push_to(&raw.session_json),
+                raw.body.starts_with(b"WSU2"),
+            )
+            .expect("raw open");
+        assert!(!raw_job.websocket.load(Ordering::Relaxed));
+        let plain = wire::prepare_body(note, false).unwrap();
+        assert_eq!(plain.as_ref(), note);
+        assert!(!plain.starts_with(b"WSU2"));
     }
 }

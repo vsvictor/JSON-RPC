@@ -15,7 +15,7 @@ pub use bind::{
     connect_ws_quic, connect_ws_rtp, connect_ws_rudp, connect_ws_sctp, connect_ws_srt,
     connect_ws_tcp, connect_ws_tls, connect_ws_udp, connect_ws_udplite,
 };
-pub use client::{FfiClient, FfiError, StreamHandler};
+pub use client::{FfiClient, FfiError, SessionNotify, StreamHandler};
 
 use json_rpc::MessageFlow;
 

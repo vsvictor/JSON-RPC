@@ -5,7 +5,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use bytes::Bytes;
 use json_rpc_transport::{
     CancellationToken, ClientTransportFuture, ControlFuture, ExchangeFuture, MessageFlow,
-    RpcClientTransport, TransportError,
+    RpcClientTransport, SessionObserver, TransportError,
 };
 use tokio::sync::{RwLock, mpsc};
 
@@ -298,6 +298,17 @@ impl RpcClientTransport for AmqpClientTransport {
     fn close<'a>(&'a self) -> ControlFuture<'a> {
         Box::pin(async move { AmqpClientTransport::close(self).await })
     }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        #[cfg(feature = "amqp")]
+        if let Ok(engine) = self.engine() {
+            engine.router.set_observer(observer);
+        }
+        #[cfg(not(feature = "amqp"))]
+        {
+            let _ = observer;
+        }
+    }
 }
 
 impl RpcClientTransport for WebSocketAmqpClientTransport {
@@ -340,6 +351,10 @@ impl RpcClientTransport for WebSocketAmqpClientTransport {
 
     fn close<'a>(&'a self) -> ControlFuture<'a> {
         RpcClientTransport::close(&self.inner)
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        RpcClientTransport::set_session_observer(&self.inner, observer);
     }
 }
 
@@ -796,7 +811,10 @@ async fn route_delivery(
                 true
             }
             Kind::Open | Kind::Heartbeat => false,
-            Kind::Push => router.push(body).await == crate::route::PushOffer::Closed,
+            Kind::Push => {
+                router.observe_notification(&body).await;
+                router.push(body).await == crate::route::PushOffer::Closed
+            }
             Kind::Rpc => {
                 if !correlation.is_empty() {
                     let terminal = wire::is_terminal(&body);
@@ -853,6 +871,20 @@ pub(crate) fn kind_from_headers(headers: Option<&lapin::types::FieldTable>) -> K
 }
 
 #[cfg(feature = "amqp")]
+pub(crate) fn open_publication(
+    meta: &SessionMeta,
+    kind: Kind,
+    websocket: bool,
+) -> Result<wire::AmqpPublication, TransportError> {
+    let body = if kind == Kind::Open {
+        wire::prepare_body(b"", websocket)?
+    } else {
+        Bytes::new()
+    };
+    wire::amqp_publication(&body, kind, "", None, false, meta)
+}
+
+#[cfg(feature = "amqp")]
 async fn publish_kind_on(
     channel: &lapin::Channel,
     queue: &str,
@@ -860,7 +892,7 @@ async fn publish_kind_on(
     kind: Kind,
     websocket: bool,
 ) -> Result<(), TransportError> {
-    let publication = wire::amqp_publication(b"", kind, "", None, websocket, meta)?;
+    let publication = open_publication(meta, kind, websocket)?;
     publish_publication(channel, queue, publication).await
 }
 
@@ -973,6 +1005,46 @@ mod tests {
         assert_eq!(error.to_string(), crate::AMQP_NOT_LINKED);
         let error = RpcClientTransport::close(&socket).await.unwrap_err();
         assert_eq!(error.to_string(), crate::AMQP_NOT_LINKED);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "amqp")]
+    async fn ws_amqp_open_is_one_wsu2_frame_and_a_push_reaches_the_observer() {
+        let meta = SessionMeta {
+            id: "sess".to_owned(),
+            push_to: "json-rpc/replies/sess".to_owned(),
+        };
+        let open = open_publication(&meta, Kind::Open, true).unwrap();
+        assert!(open.body.starts_with(b"WSU2"));
+        assert_eq!(open.body.windows(4).filter(|window| *window == b"WSU2").count(), 1);
+        let raw = open_publication(&meta, Kind::Open, false).unwrap();
+        assert!(raw.body.is_empty());
+        assert!(!raw.body.starts_with(b"WSU2"));
+        let beat = open_publication(&meta, Kind::Heartbeat, true).unwrap();
+        assert!(beat.body.is_empty());
+        let close = open_publication(&meta, Kind::Close, true).unwrap();
+        assert!(close.body.is_empty());
+
+        let note = br#"{"jsonrpc":"2.0","method":"events.event","params":{"n":1}}"#;
+        let router = Router::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        router.set_observer(SessionObserver::new(move |bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(bytes).await;
+            }
+        }));
+        let stop = CancellationToken::new();
+        let dropped = route_delivery(&router, true, &stop, Kind::Push, "", note).await;
+        assert!(!dropped);
+        assert!(rx.try_recv().is_err());
+        let body = wire::prepare_body(note, open.body.starts_with(b"WSU2")).unwrap();
+        let delivered = route_delivery(&router, true, &stop, Kind::Push, "", &body).await;
+        assert!(!delivered);
+        let seen = rx.recv().await.unwrap();
+        assert_eq!(seen.as_ref(), note);
+        let queued = router.receive_push().await.unwrap();
+        assert_eq!(queued.as_ref(), note);
     }
 }
 

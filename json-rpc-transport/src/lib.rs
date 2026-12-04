@@ -12,7 +12,7 @@ pub use admission::{
 };
 pub use client_transport::{
     ClientTransportFuture, ControlFuture, ExchangeFuture, InboundFuture, InboundMessage,
-    RpcClientTransport, TransportError,
+    RpcClientTransport, SessionObserveFuture, SessionObserver, TransportError,
 };
 pub use framing::{FrameBoundary, LineFraming, StreamFraming};
 pub use server_transport::{JsonRpcProtocol, ProtocolFuture, ServerLimits, TransportContext};

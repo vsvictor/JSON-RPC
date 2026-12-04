@@ -16,6 +16,7 @@ pub(crate) const CODE_EMPTY: u8 = 0;
 pub(crate) const CODE_POST: u8 = 2;
 pub(crate) const CODE_CONTENT: u8 = 69;
 pub(crate) const TYPE_CON: u8 = 0;
+pub(crate) const TYPE_NON: u8 = 1;
 pub(crate) const TYPE_ACK: u8 = 2;
 pub(crate) const TYPE_RST: u8 = 3;
 

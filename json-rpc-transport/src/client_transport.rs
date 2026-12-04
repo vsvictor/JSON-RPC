@@ -3,10 +3,40 @@
 //! [`RpcClientTransport::send`] returns one buffer. A duplex transport overrides
 //! [`RpcClientTransport::open_exchange`] and feeds one frame at a time.
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
+
+/// Future returned by one session notification observer.
+pub type SessionObserveFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Callback for one JSON document that has no `id`.
+///
+/// The transport awaits it before reading the next document. A call's
+/// `on_event` is a different callback.
+#[derive(Clone)]
+pub struct SessionObserver {
+    call: Arc<dyn Fn(Bytes) -> SessionObserveFuture + Send + Sync>,
+}
+
+impl SessionObserver {
+    /// `observe` runs once per document and is awaited by the reader.
+    pub fn new<F, Fut>(observe: F) -> Self
+    where
+        F: Fn(Bytes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            call: Arc::new(move |bytes| Box::pin(observe(bytes))),
+        }
+    }
+
+    /// Deliver one document. The reader does not take the next one until this returns.
+    pub async fn observe(&self, bytes: Bytes) {
+        (self.call)(bytes).await;
+    }
+}
 
 use crate::{CancellationToken, MessageFlow};
 
@@ -166,6 +196,14 @@ pub trait RpcClientTransport: Send + Sync + 'static {
             "close is not available",
         ))))
     }
+
+    /// Documents without `id` on a live duplex are passed here.
+    ///
+    /// The default discards the callback. A transport that never sees those
+    /// documents keeps that default.
+    fn set_session_observer(&self, observer: SessionObserver) {
+        let _ = observer;
+    }
 }
 
 impl<T> RpcClientTransport for std::sync::Arc<T>
@@ -215,5 +253,9 @@ where
 
     fn close<'a>(&'a self) -> ControlFuture<'a> {
         (**self).close()
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        (**self).set_session_observer(observer);
     }
 }

@@ -235,7 +235,33 @@ struct State {
     /// Streams that have reserved a slot. The lock is not held across `.await`.
     stream_count: Mutex<usize>,
     limits: ServerLimits,
+    /// Raw JSON documents for one live association. Dropped in `session_closed`.
+    notify: Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>,
+    opened_hook: Mutex<Option<SessionHook>>,
+    closed_hook: Mutex<Option<SessionHook>>,
 }
+
+type SessionHook = Arc<dyn Fn(&TransportContext) + Send + Sync>;
+
+/// `try_notify` did not enqueue the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyRefusal {
+    /// No sender is bound for this connection.
+    Unbound,
+    /// The association queue already holds [`json_rpc_transport::STREAM_BUFFER`] documents.
+    Full,
+}
+
+impl std::fmt::Display for NotifyRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unbound => formatter.write_str("notification has no session"),
+            Self::Full => formatter.write_str("notification queue is full"),
+        }
+    }
+}
+
+impl std::error::Error for NotifyRefusal {}
 
 /// Cloneable dispatcher. Handlers see `params` only. The dispatcher removes `options`.
 #[derive(Clone)]
@@ -280,6 +306,9 @@ impl RpcServer {
                 connections: Arc::new(Semaphore::new(limits.max_connections)),
                 stream_count: Mutex::new(0),
                 limits,
+                notify: Mutex::new(HashMap::new()),
+                opened_hook: Mutex::new(None),
+                closed_hook: Mutex::new(None),
             }),
         }
     }
@@ -299,6 +328,51 @@ impl RpcServer {
         let mut ids: Vec<String> = lock(&self.state.sessions).keys().cloned().collect();
         ids.sort();
         ids
+    }
+
+    /// Runs on `session_opened` and `session_closed`.
+    ///
+    /// The closed hook runs before the notification sender is dropped, on the
+    /// same drop as the session, including an aborted session task.
+    pub fn set_session_hooks<O, C>(&self, opened: O, closed: C)
+    where
+        O: Fn(&TransportContext) + Send + Sync + 'static,
+        C: Fn(&TransportContext) + Send + Sync + 'static,
+    {
+        *lock(&self.state.opened_hook) = Some(Arc::new(opened));
+        *lock(&self.state.closed_hook) = Some(Arc::new(closed));
+    }
+
+    /// Enqueue one JSON document for `connection_id`. The bytes are not a carrier frame.
+    ///
+    /// The call does not wait. A missing sender and a full queue both refuse.
+    /// Dropping the session drops the sender. There is no second release.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyRefusal::Unbound`] when this connection has no queue.
+    /// [`NotifyRefusal::Full`] when the queue already holds 32 documents.
+    pub fn try_notify(&self, connection_id: &str, document: &[u8]) -> Result<(), NotifyRefusal> {
+        let sender = lock(&self.state.notify).get(connection_id).cloned();
+        let Some(sender) = sender else {
+            return Err(NotifyRefusal::Unbound);
+        };
+        match sender.try_send(document.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(NotifyRefusal::Full),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(NotifyRefusal::Unbound),
+        }
+    }
+
+    /// Dialect and negotiated features of an open session.
+    ///
+    /// `None` when `connection_id` has no session. Before negotiate, the dialect
+    /// is the only dialect the session allows, or `"2.0"` when several are open.
+    /// The feature set is empty until negotiate stores one.
+    pub fn notification_dialect(&self, connection_id: &str) -> Option<(Dialect, FeatureSet)> {
+        let sessions = lock(&self.state.sessions);
+        let session = sessions.get(connection_id)?;
+        Some(notification_dialect_of(session))
     }
 
     /// Allows dialect `"3.0"` for new sessions and for calls without a session.
@@ -533,6 +607,7 @@ impl RpcServer {
     }
 
     fn close_session(&self, context: &TransportContext) {
+        lock(&self.state.notify).remove(&context.connection_id);
         let session = lock(&self.state.sessions).remove(&context.connection_id);
         // The map lock is already released. Dropping the session closes every
         // in-flight oneshot, so waiters finish with connection_failure and do
@@ -1171,10 +1246,22 @@ impl JsonRpcProtocol for RpcServer {
 
     fn session_opened(&self, context: &TransportContext) {
         self.open_session(context);
+        let hook = lock(&self.state.opened_hook).as_ref().map(Arc::clone);
+        if let Some(hook) = hook {
+            hook(context);
+        }
     }
 
     fn session_closed(&self, context: &TransportContext) {
+        let hook = lock(&self.state.closed_hook).as_ref().map(Arc::clone);
+        if let Some(hook) = hook {
+            hook(context);
+        }
         self.close_session(context);
+    }
+
+    fn bind_notify(&self, context: &TransportContext, sender: mpsc::Sender<Vec<u8>>) {
+        lock(&self.state.notify).insert(context.connection_id.clone(), sender);
     }
 }
 
@@ -1735,6 +1822,35 @@ fn parse_features(names: &[String]) -> Result<FeatureSet, RpcError> {
         features.insert(feature);
     }
     Ok(features)
+}
+
+fn notification_dialect_of(session: &SessionState) -> (Dialect, FeatureSet) {
+    if let Some(negotiated) = &session.negotiated {
+        let dialect = negotiated
+            .get("dialect")
+            .and_then(Value::as_str)
+            .and_then(Dialect::from_wire)
+            .unwrap_or(Dialect::V2);
+        let mut features = FeatureSet::default();
+        if let Some(names) = negotiated.get("features").and_then(Value::as_array) {
+            for name in names {
+                if let Some(feature) = name.as_str().and_then(Feature::from_wire) {
+                    features.insert(feature);
+                }
+            }
+        }
+        return (dialect, features);
+    }
+    let present: Vec<Dialect> = [Dialect::V2, Dialect::V3, Dialect::V4]
+        .into_iter()
+        .filter(|dialect| session.allowed.contains(*dialect))
+        .collect();
+    let dialect = if present.len() == 1 {
+        present[0]
+    } else {
+        Dialect::V2
+    };
+    (dialect, FeatureSet::default())
 }
 
 fn newest_common(client: DialectSet, server: DialectSet) -> Option<Dialect> {

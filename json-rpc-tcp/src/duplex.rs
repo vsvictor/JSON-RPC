@@ -20,8 +20,8 @@ use json_rpc_core::{MAX_MESSAGE_BYTES, RpcId};
 use json_rpc_transport::{
     AdmittedSession, AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture,
     Egress, ExchangeFuture, FrameBoundary, JsonRpcProtocol, LineFraming, MessageFlow,
-    RpcClientTransport, SHUTDOWN_DEADLINE, STREAM_BUFFER, SessionProtocol, SessionSet,
-    StreamFraming, TransportContext, TransportError, shutdown_listener, spawn_session,
+    RpcClientTransport, SHUTDOWN_DEADLINE, STREAM_BUFFER, SessionObserver, SessionProtocol,
+    SessionSet, StreamFraming, TransportContext, TransportError, shutdown_listener, spawn_session,
 };
 use serde_json::Value;
 use tokio::{
@@ -288,6 +288,7 @@ pub struct FramedClient<F> {
     outgoing: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<RpcId, Slot>>>,
     pong: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+    observer: Arc<std::sync::Mutex<Option<SessionObserver>>>,
     stop: CancellationToken,
 }
 
@@ -311,9 +312,11 @@ where
         let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let pong = Arc::new(std::sync::Mutex::new(None));
+        let observer = Arc::new(std::sync::Mutex::new(None));
         let reader_stop = stop.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_pong = Arc::clone(&pong);
+        let reader_observer = Arc::clone(&observer);
         let reader_outgoing = outgoing.clone();
         let reader_framing = framing.clone();
         tokio::spawn(async move {
@@ -322,6 +325,7 @@ where
                 reader_framing,
                 reader_pending,
                 reader_pong,
+                reader_observer,
                 reader_outgoing,
                 reader_stop,
             )
@@ -329,16 +333,27 @@ where
         });
         let writer_stop = stop.clone();
         let writer_framing = framing.clone();
+        let (_notify, notify) = mpsc::channel(1);
         tokio::spawn(async move {
-            write_loop(write, incoming, writer_framing, writer_stop).await;
+            write_loop(write, incoming, notify, writer_framing, writer_stop).await;
         });
         Self {
             framing,
             outgoing,
             pending,
             pong,
+            observer,
             stop,
         }
+    }
+
+    /// Documents without `id` are delivered here and nowhere else.
+    pub fn set_session_observer(&self, observer: SessionObserver) {
+        let mut guard = match self.observer.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        *guard = Some(observer);
     }
 }
 
@@ -376,6 +391,10 @@ where
 
     fn message_flow(&self) -> MessageFlow {
         MessageFlow::OrderedDuplex
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        FramedClient::set_session_observer(self, observer);
     }
 
     fn supports_transport_ping(&self) -> bool {
@@ -572,12 +591,14 @@ async fn drive_connection<R, W, F, P>(
     let Some(_admitted) = AdmittedSession::open(Arc::clone(&protocol), context.clone()) else {
         return;
     };
+    let (notify_tx, notify_rx) = mpsc::channel(STREAM_BUFFER);
+    protocol.bind_notify(&context, notify_tx);
     let local = CancellationToken::new();
     let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
     let writer_framing = framing.clone();
     let writer_stop = local.clone();
     let writer = tokio::spawn(async move {
-        write_loop(write, incoming, writer_framing, writer_stop).await;
+        write_loop(write, incoming, notify_rx, writer_framing, writer_stop).await;
     });
     let mut writer = AbortOnDrop(writer);
     server_read_loop(
@@ -746,6 +767,7 @@ async fn client_read_loop<R, F>(
     framing: F,
     pending: Arc<Mutex<HashMap<RpcId, Slot>>>,
     pong: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+    observer: Arc<std::sync::Mutex<Option<SessionObserver>>>,
     outgoing: mpsc::Sender<Vec<u8>>,
     stop: CancellationToken,
 ) where
@@ -760,7 +782,9 @@ async fn client_read_loop<R, F>(
                 match framing.decode(&mut buffer) {
                     Ok(Decode::Need) => return true,
                     Ok(decoded) => {
-                        if !dispatch_client(decoded, &framing, &pending, &pong, &outgoing).await {
+                        if !dispatch_client(decoded, &framing, &pending, &pong, &observer, &outgoing)
+                            .await
+                        {
                             return false;
                         }
                     }
@@ -791,6 +815,7 @@ async fn dispatch_client<F>(
     framing: &F,
     pending: &Mutex<HashMap<RpcId, Slot>>,
     pong: &std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    observer: &std::sync::Mutex<Option<SessionObserver>>,
     outgoing: &mpsc::Sender<Vec<u8>>,
 ) -> bool
 where
@@ -810,14 +835,25 @@ where
             Err(_) => false,
         },
         Decode::Document(document) => {
-            route_document(document, pending).await;
+            route_document(document, pending, observer).await;
             true
         }
     }
 }
 
-async fn route_document(document: Vec<u8>, pending: &Mutex<HashMap<RpcId, Slot>>) {
+async fn route_document(
+    document: Vec<u8>,
+    pending: &Mutex<HashMap<RpcId, Slot>>,
+    observer: &std::sync::Mutex<Option<SessionObserver>>,
+) {
     let Some(id) = document_id(&document) else {
+        let call = match observer.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        };
+        if let Some(call) = call {
+            call.observe(Bytes::from(document)).await;
+        }
         return;
     };
     let terminal = is_terminal(&document);
@@ -865,18 +901,32 @@ async fn fail_all(pending: &Mutex<HashMap<RpcId, Slot>>) {
 async fn write_loop<W, F>(
     mut write: W,
     mut incoming: mpsc::Receiver<Vec<u8>>,
+    mut notify: mpsc::Receiver<Vec<u8>>,
     framing: F,
     stop: CancellationToken,
 ) where
     W: AsyncWrite + Unpin,
     F: ConnectionFraming,
 {
+    let mut notify_open = true;
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
             frame = incoming.recv() => {
                 let Some(frame) = frame else {
+                    break;
+                };
+                if write.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            document = notify.recv(), if notify_open => {
+                let Some(document) = document else {
+                    notify_open = false;
+                    continue;
+                };
+                let Ok(frame) = framing.encode_document(&document) else {
                     break;
                 };
                 if write.write_all(&frame).await.is_err() {
@@ -1007,5 +1057,42 @@ mod tests {
         let success = br#"{"jsonrpc":"2.0","result":1,"id":7}"#;
         assert_eq!(document_id(success), Some(RpcId::number(7)));
         assert!(is_terminal(success));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_notification_stops_the_writer() {
+        use tokio::io::AsyncReadExt;
+
+        let fit = br#"{"jsonrpc":"2.0","method":"tick","params":{"n":1}}"#.to_vec();
+        let later = br#"{"jsonrpc":"2.0","method":"tick","params":{"n":2}}"#.to_vec();
+        let huge = vec![b'{'; MAX_MESSAGE_BYTES];
+        assert!(LineCodec.encode_document(&fit).is_ok());
+        assert!(LineCodec.encode_document(&later).is_ok());
+        assert!(LineCodec.encode_document(&huge).is_err());
+        let (incoming_tx, incoming_rx) = mpsc::channel(1);
+        let (notify_tx, notify_rx) = mpsc::channel(4);
+        notify_tx.send(fit.clone()).await.unwrap();
+        notify_tx.send(huge).await.unwrap();
+        notify_tx.send(later).await.unwrap();
+        let (client, mut server) = tokio::io::duplex(8 * 1024);
+        let task = tokio::spawn(write_loop(
+            client,
+            incoming_rx,
+            notify_rx,
+            LineCodec,
+            CancellationToken::new(),
+        ));
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), server.read_to_end(&mut buf))
+            .await
+            .expect("writer stayed open")
+            .expect("read");
+        task.await.expect("writer");
+        let mut expected = fit;
+        expected.push(b'\n');
+        assert_eq!(read, expected.len());
+        assert_eq!(buf, expected);
+        drop(incoming_tx);
+        drop(notify_tx);
     }
 }

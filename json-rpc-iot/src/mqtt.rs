@@ -5,7 +5,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use bytes::Bytes;
 use json_rpc_transport::{
     CancellationToken, ClientTransportFuture, ControlFuture, ExchangeFuture, MessageFlow,
-    RpcClientTransport, TransportError,
+    RpcClientTransport, SessionObserver, TransportError,
 };
 use tokio::sync::{RwLock, mpsc, oneshot};
 
@@ -296,6 +296,17 @@ impl RpcClientTransport for MqttClientTransport {
     fn close<'a>(&'a self) -> ControlFuture<'a> {
         Box::pin(async move { MqttClientTransport::close(self).await })
     }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        #[cfg(feature = "mqtt")]
+        if let Ok(engine) = self.engine() {
+            engine.router.set_observer(observer);
+        }
+        #[cfg(not(feature = "mqtt"))]
+        {
+            let _ = observer;
+        }
+    }
 }
 
 impl RpcClientTransport for WebSocketMqttClientTransport {
@@ -338,6 +349,10 @@ impl RpcClientTransport for WebSocketMqttClientTransport {
 
     fn close<'a>(&'a self) -> ControlFuture<'a> {
         RpcClientTransport::close(&self.inner)
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        RpcClientTransport::set_session_observer(&self.inner, observer);
     }
 }
 
@@ -454,6 +469,12 @@ struct Cmd {
 }
 
 #[cfg(feature = "mqtt")]
+pub(crate) fn encode_open(websocket: bool, meta: &SessionMeta) -> Result<Vec<u8>, TransportError> {
+    let body = wire::prepare_body(b"", websocket)?;
+    wire::encode_mqtt(&body, None, "", Kind::Open, meta)
+}
+
+#[cfg(feature = "mqtt")]
 impl Engine {
     fn new(config: MqttConfig, websocket: bool) -> Arc<Self> {
         Arc::new(Self {
@@ -502,7 +523,7 @@ impl Engine {
             heartbeat_stop: heartbeat_stop.clone(),
             heartbeat: tokio::spawn(async {}),
         };
-        let open = wire::encode_mqtt(b"", None, "", Kind::Open, &live.meta)?;
+        let open = encode_open(self.websocket, &live.meta)?;
         if let Err(error) = self.send_encoded(&live, open).await {
             self.finish_live(live).await;
             return Err(error);
@@ -808,6 +829,7 @@ async fn route_publish(
             Kind::Close => stop_ingress(router, heartbeat_stop).await,
             Kind::Open | Kind::Heartbeat => {}
             Kind::Push => {
+                router.observe_notification(&body).await;
                 let _ = router.push(body).await;
             }
             Kind::Rpc => {
@@ -886,6 +908,48 @@ mod tests {
         assert_eq!(error.to_string(), crate::MQTT_NOT_LINKED);
         let error = RpcClientTransport::close(&socket).await.unwrap_err();
         assert_eq!(error.to_string(), crate::MQTT_NOT_LINKED);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "mqtt")]
+    async fn ws_mqtt_open_is_one_wsu2_frame_and_a_push_reaches_the_observer() {
+        let meta = SessionMeta {
+            id: "sess".to_owned(),
+            push_to: "json-rpc/replies/sess".to_owned(),
+        };
+        let open = encode_open(true, &meta).unwrap();
+        let decoded = wire::decode_mqtt(&open).unwrap();
+        assert_eq!(decoded.kind, Kind::Open);
+        assert!(decoded.payload.starts_with(b"WSU2"));
+        assert_eq!(
+            decoded.payload.windows(4).filter(|window| *window == b"WSU2").count(),
+            1
+        );
+        let raw = wire::decode_mqtt(&encode_open(false, &meta).unwrap()).unwrap();
+        assert!(raw.payload.is_empty());
+        assert!(!raw.payload.starts_with(b"WSU2"));
+        let beat = wire::decode_mqtt(&wire::encode_mqtt(b"", None, "", Kind::Heartbeat, &meta).unwrap()).unwrap();
+        assert!(beat.payload.is_empty());
+
+        let note = br#"{"jsonrpc":"2.0","method":"events.event","params":{"n":1}}"#;
+        let router = Router::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        router.set_observer(SessionObserver::new(move |bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(bytes).await;
+            }
+        }));
+        let raw_push = wire::encode_mqtt(note, None, "", Kind::Push, &meta).unwrap();
+        route_publish(&router, true, &CancellationToken::new(), false, &raw_push).await;
+        assert!(rx.try_recv().is_err());
+        let body = wire::prepare_body(note, decoded.payload.starts_with(b"WSU2")).unwrap();
+        let push = wire::encode_mqtt(&body, None, "", Kind::Push, &meta).unwrap();
+        route_publish(&router, true, &CancellationToken::new(), false, &push).await;
+        let seen = rx.recv().await.unwrap();
+        assert_eq!(seen.as_ref(), note);
+        let queued = router.receive_push().await.unwrap();
+        assert_eq!(queued.as_ref(), note);
     }
 }
 

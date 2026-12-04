@@ -19,7 +19,12 @@ json-rpc-datagram = { path = "../json-rpc-datagram" }
 json-rpc-quic = { path = "../json-rpc-quic" }
 json-rpc-iot = { path = "../json-rpc-iot" }
 json-rpc-websockets = { path = "../json-rpc-websockets" }
+json-rpc-ext = { path = "../json-rpc-ext" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+json-rpc-ext = { path = "../json-rpc-ext" }
+json-rpc-server = { path = "../json-rpc-server" }
 rcgen = "0.13"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

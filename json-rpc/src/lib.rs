@@ -33,9 +33,9 @@ pub use json_rpc_tcp::{
     TlsClientTransport, sctp_unavailable,
 };
 pub use json_rpc_transport::{
-    CancellationToken, Egress, EgressClosed, JsonRpcProtocol, MessageFlow, ProtocolFuture,
-    RpcClientTransport, ServerLimits, SessionFuture, SessionProtocol, TransportContext,
-    TransportError,
+    CancellationToken, Egress, EgressClosed, InboundFuture, JsonRpcProtocol, MessageFlow,
+    ProtocolFuture, RpcClientTransport, ServerLimits, SessionFuture, SessionObserver,
+    SessionProtocol, TransportContext, TransportError,
 };
 pub use json_rpc_websockets::{
     SctpClientTransport, WsHttp1ClientTransport, WsHttp3ClientTransport, WsQuicClientTransport,

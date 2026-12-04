@@ -9,13 +9,14 @@
 //! [`crate::QUIC_REQUEST_CANCELLED`].
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::{
     CancellationToken, ClientTransportFuture, ControlFuture, ExchangeFuture, FrameBoundary,
-    InboundFuture, InboundMessage, LineFraming, MessageFlow, RpcClientTransport, StreamFraming,
-    TransportError,
+    InboundFuture, InboundMessage, LineFraming, MessageFlow, RpcClientTransport, SessionObserver,
+    StreamFraming, TransportError,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::{Mutex, mpsc};
@@ -32,6 +33,8 @@ pub struct QuicClientTransport {
     profile: QuicProfile,
     early: EarlyGate,
     attempted_early_data: bool,
+    observer: std::sync::Arc<std::sync::Mutex<Option<SessionObserver>>>,
+    notify_taken: AtomicBool,
 }
 
 enum Early {
@@ -145,6 +148,8 @@ impl QuicClientTransport {
             profile: profile.clone(),
             early,
             attempted_early_data,
+            observer: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            notify_taken: AtomicBool::new(false),
         })
     }
 
@@ -259,20 +264,132 @@ impl RpcClientTransport for QuicClientTransport {
 
     fn accept_inbound<'a>(&'a self) -> InboundFuture<'a> {
         let connection = self.connection.clone();
+        let observer = std::sync::Arc::clone(&self.observer);
+        let notify_taken = &self.notify_taken;
         Box::pin(async move {
-            let (mut send, mut recv) = connection.accept_bi().await.map_err(failed)?;
-            let body = recv.read_to_end(MAX_MESSAGE_BYTES).await.map_err(failed)?;
-            let (message, reply) = InboundMessage::new(Bytes::from(body));
-            tokio::spawn(async move {
-                if let Ok(Some(bytes)) = reply.await
-                    && send.write_all(&bytes).await.is_err()
-                {
-                    return;
+            loop {
+                let (mut send, mut recv) = connection.accept_bi().await.map_err(failed)?;
+                match read_first_document(&mut recv).await? {
+                    FirstDocument::Ended(body) => return Ok(spawn_inbound(send, body)),
+                    FirstDocument::Notify { document, pending } => {
+                        if notify_taken.swap(true, Ordering::AcqRel) {
+                            let _ = send.reset(VarInt::from_u32(crate::QUIC_REQUEST_CANCELLED));
+                            let _ = recv.stop(VarInt::from_u32(crate::QUIC_REQUEST_CANCELLED));
+                            continue;
+                        }
+                        let observer = std::sync::Arc::clone(&observer);
+                        tokio::spawn(async move {
+                            let _send = send;
+                            read_notifications(document, pending, recv, observer).await;
+                        });
+                    }
                 }
-                let _ = send.finish();
-            });
-            Ok(message)
+            }
         })
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        let mut guard = match self.observer.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        *guard = Some(observer);
+    }
+}
+
+enum FirstDocument {
+    Ended(Vec<u8>),
+    Notify { document: Vec<u8>, pending: Vec<u8> },
+}
+
+fn spawn_inbound(mut send: SendStream, body: Vec<u8>) -> InboundMessage {
+    let (message, reply) = InboundMessage::new(Bytes::from(body));
+    tokio::spawn(async move {
+        if let Ok(Some(bytes)) = reply.await && send.write_all(&bytes).await.is_err() {
+            return;
+        }
+        let _ = send.finish();
+    });
+    message
+}
+
+async fn read_first_document(recv: &mut RecvStream) -> Result<FirstDocument, TransportError> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        if buf.len() > MAX_MESSAGE_BYTES {
+            return Err(TransportError::new(
+                "QUIC message exceeds MAX_MESSAGE_BYTES",
+            ));
+        }
+        let n = recv
+            .read(&mut chunk)
+            .await
+            .map_err(failed)?
+            .unwrap_or(0);
+        if n == 0 {
+            return Ok(FirstDocument::Ended(buf));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(index) = buf.iter().position(|byte| *byte == b'\n') {
+            let document = buf[..index].to_vec();
+            if json_without_id(&document) {
+                let pending = buf[index + 1..].to_vec();
+                return Ok(FirstDocument::Notify { document, pending });
+            }
+        }
+    }
+}
+
+fn json_without_id(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    value
+        .as_object()
+        .is_some_and(|object| !object.contains_key("id"))
+}
+
+async fn read_notifications(
+    first: Vec<u8>,
+    mut pending: Vec<u8>,
+    mut recv: RecvStream,
+    observer: std::sync::Arc<std::sync::Mutex<Option<SessionObserver>>>,
+) {
+    if !first.is_empty() {
+        deliver_notification(&observer, first).await;
+    }
+    let mut chunk = [0_u8; 8192];
+    loop {
+        while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+            let document = pending[..index].to_vec();
+            pending.drain(..=index);
+            if document.is_empty() {
+                continue;
+            }
+            deliver_notification(&observer, document).await;
+        }
+        if pending.len() > MAX_MESSAGE_BYTES {
+            return;
+        }
+        let n = match recv.read(&mut chunk).await {
+            Ok(Some(n)) if n > 0 => n,
+            _ => return,
+        };
+        pending.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn deliver_notification(
+    observer: &std::sync::Mutex<Option<SessionObserver>>,
+    document: Vec<u8>,
+) {
+    let call = match observer.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poison) => poison.into_inner().clone(),
+    };
+    if let Some(call) = call {
+        call.observe(Bytes::from(document)).await;
     }
 }
 

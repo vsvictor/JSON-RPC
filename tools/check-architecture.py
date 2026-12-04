@@ -27,7 +27,7 @@ ALLOWED = {
     "json-rpc-runtime": {
         "json-rpc-core", "json-rpc-transport", "json-rpc-server",
         "json-rpc-tcp", "json-rpc-datagram", "json-rpc-quic",
-        "json-rpc-iot", "json-rpc-websockets",
+        "json-rpc-iot", "json-rpc-websockets", "json-rpc-ext",
     },
     "json-rpc": {
         "json-rpc-core", "json-rpc-transport", "json-rpc-client",

@@ -49,6 +49,18 @@ pub trait JsonRpcProtocol: Send + Sync + 'static {
     fn session_closed(&self, context: &TransportContext) {
         let _ = context;
     }
+
+    /// Receives the association notification sender.
+    ///
+    /// `document` bytes are JSON, not a carrier frame. The default drops
+    /// `sender`. A full queue refuses the caller. The oldest document stays.
+    fn bind_notify(
+        &self,
+        context: &TransportContext,
+        sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) {
+        let _ = (context, sender);
+    }
 }
 
 /// Identity of one transport connection.

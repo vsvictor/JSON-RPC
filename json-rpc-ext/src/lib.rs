@@ -91,6 +91,11 @@ impl EventNotification {
             "params": self,
         })
     }
+
+    /// [`Self::to_document`] encoded as JSON bytes. Empty when encoding fails.
+    pub fn to_document_bytes(&self, dialect: Dialect, features: FeatureSet) -> Vec<u8> {
+        serde_json::to_vec(&self.to_document(dialect, features)).unwrap_or_default()
+    }
 }
 
 /// Authorization policy. Each method receives the server-side id.
@@ -137,8 +142,20 @@ struct ServerState {
 }
 
 struct ClientEntry {
-    sender: mpsc::Sender<EventNotification>,
+    outbound: Outbound,
     subscriptions: Vec<Subscription>,
+}
+
+enum Outbound {
+    Memory(mpsc::Sender<EventNotification>),
+    Direct(Arc<dyn Fn(&EventNotification) -> bool + Send + Sync>),
+}
+
+fn deliver_outbound(outbound: &Outbound, notification: EventNotification) -> bool {
+    match outbound {
+        Outbound::Memory(sender) => sender.try_send(notification).is_ok(),
+        Outbound::Direct(send) => send(&notification),
+    }
 }
 
 #[derive(Clone)]
@@ -254,7 +271,7 @@ impl EventServer {
         clients.insert(
             client_id.clone(),
             ClientEntry {
-                sender,
+                outbound: Outbound::Memory(sender),
                 subscriptions: Vec::new(),
             },
         );
@@ -264,6 +281,44 @@ impl EventServer {
             receiver,
             state: Arc::clone(&self.state),
         })
+    }
+
+    /// Register `client_id` with a sender that delivers one notification immediately.
+    ///
+    /// `send` returns whether that recipient accepted the document. A `false`
+    /// result does not increment the publish recipient count. This path does
+    /// not use the unread queue from [`Self::connect`].
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::invalid_params`] when `client_id` is empty.
+    /// [`WireKind::Disconnected`] through [`RpcError::for_dialect`] when that id is already connected.
+    pub fn bind_direct(
+        &self,
+        client_id: impl Into<String>,
+        send: Arc<dyn Fn(&EventNotification) -> bool + Send + Sync>,
+    ) -> Result<(), RpcError> {
+        let client_id = client_id.into();
+        if client_id.is_empty() {
+            return Err(RpcError::invalid_params());
+        }
+        let mut clients = lock_clients(&self.state);
+        if clients.contains_key(&client_id) {
+            return Err(code(&self.state, WireKind::Disconnected));
+        }
+        clients.insert(
+            client_id,
+            ClientEntry {
+                outbound: Outbound::Direct(send),
+                subscriptions: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Remove `client_id`. A later publish does not count it.
+    pub fn unbind(&self, client_id: &str) {
+        disconnect(&self.state, client_id);
     }
 
     /// [`Self::handle_message`] for the id bound to `connection`.
@@ -398,15 +453,15 @@ impl EventServer {
             let Some(entry) = clients.get_mut(target_id) else {
                 return Ok(json!({"accepted": true, "recipients": 0}));
             };
-            let accepted = entry
-                .sender
-                .try_send(EventNotification {
+            let accepted = deliver_outbound(
+                &entry.outbound,
+                EventNotification {
                     topic: None,
                     event: event.to_owned(),
                     data,
                     subscriptions: Vec::new(),
-                })
-                .is_ok();
+                },
+            );
             return Ok(json!({
                 "accepted": true,
                 "recipients": usize::from(accepted)
@@ -434,16 +489,15 @@ impl EventServer {
             if matching.is_empty() {
                 continue;
             }
-            if entry
-                .sender
-                .try_send(EventNotification {
+            if deliver_outbound(
+                &entry.outbound,
+                EventNotification {
                     topic: Some(topic.to_owned()),
                     event: event.to_owned(),
                     data: data.clone(),
                     subscriptions: matching,
-                })
-                .is_ok()
-            {
+                },
+            ) {
                 recipients += 1;
             }
         }

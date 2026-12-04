@@ -46,6 +46,13 @@ pub trait StreamHandler: Send + Sync {
     fn on_event(&self, event_json: String);
 }
 
+/// Receives one session notification. A call's [`StreamHandler::on_event`] does not.
+#[uniffi::export(with_foreign)]
+pub trait SessionNotify: Send + Sync {
+    /// One JSON document that has no `id`.
+    fn on_notification(&self, document_json: String);
+}
+
 /// Client session the foreign boundary can call without a socket.
 pub struct FfiClient<T> {
     session: Mutex<Option<RpcClient<Observed<T>>>>,
@@ -190,6 +197,34 @@ where
                 }
             }
         })
+    }
+
+    /// Session notifications. `on_notification` is not [`StreamHandler::on_event`].
+    ///
+    /// An absent session starts with `StayV2`, the same way [`Self::request_observed`] does.
+    /// The callback runs once per document that has no `id`. The next document stays in
+    /// the carrier queue until this callback returns.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`] when the session cannot start.
+    pub fn observe_session(&self, handler: Arc<dyn SessionNotify>) -> Result<(), FfiError> {
+        if lock(&self.session).is_none() {
+            self.start(DialectPreference::StayV2)?;
+        }
+        let client = lock(&self.session)
+            .clone()
+            .ok_or_else(|| FfiError::new("session is not open"))?;
+        client.set_session_observer(move |bytes| {
+            let handler = Arc::clone(&handler);
+            async move {
+                let Ok(document) = String::from_utf8(bytes.to_vec()) else {
+                    return;
+                };
+                handler.on_notification(document);
+            }
+        });
+        Ok(())
     }
 
     /// One [`RpcClientTransport::transport_ping`] on the carrier [`Self::new`] stored.
@@ -355,6 +390,14 @@ where
 
     fn message_flow(&self) -> MessageFlow {
         self.inner.message_flow()
+    }
+
+    fn accept_inbound<'a>(&'a self) -> json_rpc::InboundFuture<'a> {
+        self.inner.accept_inbound()
+    }
+
+    fn set_session_observer(&self, observer: json_rpc::SessionObserver) {
+        self.inner.set_session_observer(observer);
     }
 }
 

@@ -356,6 +356,7 @@ async fn serve_connection<P>(
         connection.close(VarInt::from_u32(QUIC_NO_ERROR), b"association refused");
         return;
     };
+    let notify = open_notify_stream(&connection, protocol.as_ref(), &context).await;
     loop {
         tokio::select! {
             biased;
@@ -386,7 +387,38 @@ async fn serve_connection<P>(
             }
         }
     }
+    drop(_admitted);
+    if let Some(notify) = notify {
+        let _ = notify.await;
+    }
     connection.close(VarInt::from_u32(QUIC_NO_ERROR), b"server shutdown");
+}
+
+async fn open_notify_stream<P>(
+    connection: &Connection,
+    protocol: &P,
+    context: &TransportContext,
+) -> Option<JoinHandle<()>>
+where
+    P: JsonRpcProtocol,
+{
+    let Ok((mut send, recv)) = connection.open_bi().await else {
+        return None;
+    };
+    let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+    protocol.bind_notify(context, tx);
+    Some(tokio::spawn(async move {
+        let _recv = recv;
+        while let Some(document) = rx.recv().await {
+            if send.write_all(&document).await.is_err() {
+                break;
+            }
+            if !document.ends_with(b"\n") && send.write_all(b"\n").await.is_err() {
+                break;
+            }
+        }
+        let _ = send.finish();
+    }))
 }
 
 async fn write_push(connection: &Connection, bytes: &[u8]) {

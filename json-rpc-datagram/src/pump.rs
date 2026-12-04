@@ -21,7 +21,7 @@ use json_rpc_core::RpcId;
 use json_rpc_transport::{
     AcceptHook, AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
     ExchangeFuture, JsonRpcProtocol, MessageFlow, RpcClientTransport, SHUTDOWN_DEADLINE,
-    STREAM_BUFFER, SessionProtocol, SessionSet, TransportContext, TransportError,
+    STREAM_BUFFER, SessionObserver, SessionProtocol, SessionSet, TransportContext, TransportError,
     shutdown_listener,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -174,6 +174,7 @@ struct ClientInner {
     reorder: Mutex<Reorder>,
     peer: SocketAddr,
     pong: Arc<SyncMutex<Option<oneshot::Sender<()>>>>,
+    observer: Arc<SyncMutex<Option<SessionObserver>>>,
 }
 
 impl ClientInner {
@@ -218,6 +219,7 @@ impl Shared {
             reorder: Mutex::new(Reorder::default()),
             peer,
             pong: Arc::new(SyncMutex::new(None)),
+            observer: Arc::new(SyncMutex::new(None)),
         });
         let reader_stop = stop.clone();
         let reader_inner = Arc::clone(&inner);
@@ -259,6 +261,14 @@ macro_rules! unordered_client {
 
             fn transport_ping<'a>(&'a self) -> ControlFuture<'a> {
                 Box::pin(client_ping(&self.shared.inner))
+            }
+
+            fn set_session_observer(&self, observer: SessionObserver) {
+                let mut guard = match self.shared.inner.observer.lock() {
+                    Ok(guard) => guard,
+                    Err(poison) => poison.into_inner(),
+                };
+                *guard = Some(observer);
             }
         }
     };
@@ -985,7 +995,7 @@ async fn client_read_loop(socket: Arc<Socket>, inner: Arc<ClientInner>, stop: Ca
         }
     }
     for gap in packets.give_up() {
-        route_document(gap, &inner.pending).await;
+        route_document(gap, &inner.pending, &inner.observer).await;
     }
     fail_all(&inner.pending).await;
     clear_pong(&inner.pong);
@@ -1102,10 +1112,14 @@ async fn run_bound<P>(
         if prepared.remove {
             book.peers.remove(&peer);
         }
+        let mut notify = None;
         if let Some(context) = prepared.open.clone() {
             match protocol.try_admit() {
                 Some(permit) => {
                     protocol.session_opened(&context);
+                    let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+                    protocol.bind_notify(&context, tx);
+                    notify = Some(rx);
                     if let Some(state) = book.peers.get_mut(&peer) {
                         state.permit = Some(permit);
                     }
@@ -1123,6 +1137,16 @@ async fn run_bound<P>(
             side: Side::Server,
             peer,
         };
+        if let Some(mut incoming) = notify {
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                while let Some(document) = incoming.recv().await {
+                    if send_document(&reply, &document).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         if let Some(id) = prepared.ack {
             if !send_signal(&reply, KIND_ACK, id).await {
                 break;
@@ -1357,7 +1381,7 @@ async fn deliver_ordered(
         }
     }
     for frame in frames {
-        route_document(frame, &inner.pending).await;
+        route_document(frame, &inner.pending, &inner.observer).await;
     }
 }
 
@@ -1433,8 +1457,19 @@ async fn forward(reply: &Reply, frame: &[u8]) -> bool {
     send_document(reply, frame).await.is_ok()
 }
 
-async fn route_document(document: Vec<u8>, pending: &Mutex<HashMap<RpcId, Slot>>) {
+async fn route_document(
+    document: Vec<u8>,
+    pending: &Mutex<HashMap<RpcId, Slot>>,
+    observer: &SyncMutex<Option<SessionObserver>>,
+) {
     let Some(id) = reorder::document_id(&document) else {
+        let call = match observer.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        };
+        if let Some(call) = call {
+            call.observe(Bytes::from(document)).await;
+        }
         return;
     };
     let terminal = reorder::is_terminal(&document);

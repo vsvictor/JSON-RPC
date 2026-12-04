@@ -29,7 +29,7 @@ use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::{
     AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
     ExchangeFuture, JsonRpcProtocol, MessageFlow, RpcClientTransport, SHUTDOWN_DEADLINE,
-    STREAM_BUFFER, SessionProtocol, SessionSet, TransportContext, TransportError,
+    STREAM_BUFFER, SessionObserver, SessionProtocol, SessionSet, TransportContext, TransportError,
     shutdown_listener,
 };
 use tokio::{
@@ -41,7 +41,7 @@ use tokio::{
 
 use crate::coap::{
     BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON,
-    TYPE_RST, WireOptions, decode, encode, encode_with, split_body,
+    TYPE_NON, TYPE_RST, WireOptions, decode, encode, encode_with, split_body,
 };
 use crate::wsu2::{self, Frame};
 
@@ -190,6 +190,10 @@ impl RpcClientTransport for CoapClientTransport {
     ) -> ExchangeFuture<'a> {
         self.inner.open_exchange(message, cancel, buffer)
     }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        self.inner.set_observer(observer);
+    }
 }
 
 impl RpcClientTransport for WebSocketCoapClientTransport {
@@ -217,6 +221,10 @@ impl RpcClientTransport for WebSocketCoapClientTransport {
     ) -> ExchangeFuture<'a> {
         self.inner.open_exchange(message, cancel, buffer)
     }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        self.inner.set_observer(observer);
+    }
 }
 
 impl Inner {
@@ -238,6 +246,15 @@ impl Inner {
             next_id: AtomicU16::new(1),
             wsu2,
         })
+    }
+
+    fn set_observer(&self, observer: SessionObserver) {
+        let guard = lock(&self.state);
+        let mut slot = match guard.observer.lock() {
+            Ok(slot) => slot,
+            Err(poison) => poison.into_inner(),
+        };
+        *slot = Some(observer);
     }
 
     fn alloc_id(&self) -> u16 {
@@ -536,6 +553,16 @@ async fn route(socket: &UdpSocket, state: &Mutex<DemuxState>, wsu2: bool, packet
         deliver_ack(state, wsu2, packet).await;
         return;
     }
+    if packet.ty == TYPE_NON {
+        let assembled = {
+            let mut guard = lock(state);
+            take_non(&mut guard, packet)
+        };
+        if let Some(packet) = assembled {
+            deliver_non(state, wsu2, packet).await;
+        }
+        return;
+    }
     if packet.ty != TYPE_CON {
         return;
     }
@@ -571,6 +598,57 @@ async fn route(socket: &UdpSocket, state: &Mutex<DemuxState>, wsu2: bool, packet
         let _ = socket.send(&ack).await;
     }
     push_frames(state, &token, wsu2, frames).await;
+}
+
+async fn deliver_non(state: &Mutex<DemuxState>, wsu2: bool, packet: Packet) {
+    if packet.code != CODE_CONTENT {
+        return;
+    }
+    let Ok(document) = decode_payload(&packet.payload, wsu2) else {
+        return;
+    };
+    if !json_lacks_id(&document) {
+        return;
+    }
+    let call = {
+        let guard = lock(state);
+        match guard.observer.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        }
+    };
+    if let Some(call) = call {
+        call.observe(document).await;
+    }
+}
+
+/// Block2 of a NON notification. A new token at [`INBOX_CAP`] is ignored.
+/// An assembly that already holds a piece stays. This map is not `gathers`.
+fn take_non(guard: &mut DemuxState, mut packet: Packet) -> Option<Packet> {
+    let Some(block) = packet.block2.clone() else {
+        return Some(packet);
+    };
+    let token = packet.token.clone();
+    if !guard.non_blocks.contains_key(&token) && guard.non_blocks.len() >= INBOX_CAP {
+        return None;
+    }
+    let joined = {
+        let assembly = guard.non_blocks.entry(token.clone()).or_default();
+        assembly.push(&block, packet.payload.clone())
+    }?;
+    guard.non_blocks.remove(&token);
+    packet.payload = joined;
+    packet.block2 = None;
+    Some(packet)
+}
+
+fn json_lacks_id(document: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(document) else {
+        return false;
+    };
+    value
+        .as_object()
+        .is_some_and(|object| !object.contains_key("id"))
 }
 
 async fn deliver_ack(state: &Mutex<DemuxState>, wsu2: bool, packet: Packet) {
@@ -700,6 +778,8 @@ struct DemuxState {
     pending: HashMap<u16, Waiter>,
     streams: HashMap<Vec<u8>, StreamOut>,
     gathers: HashMap<Vec<u8>, Gather>,
+    non_blocks: HashMap<Vec<u8>, BlockAssembly>,
+    observer: std::sync::Mutex<Option<SessionObserver>>,
 }
 
 #[derive(Default)]
@@ -959,6 +1039,7 @@ async fn run<P>(socket: UdpSocket, protocol: Arc<P>, stop: CancellationToken, ws
 where
     P: JsonRpcProtocol + SessionProtocol,
 {
+    let socket = Arc::new(socket);
     let mut buffer = vec![0_u8; 65_535];
     let mut cache = Cache::default();
     let mut inbox: HashMap<Vec<u8>, BlockAssembly> = HashMap::new();
@@ -1024,6 +1105,9 @@ where
         let Some(context) = peers.open(peer, wsu2) else {
             continue;
         };
+        if let Some(incoming) = peers.take_notify(peer) {
+            spawn_notify(Arc::clone(&socket), peer, wsu2, incoming);
+        }
         if request_is_stream(&document) {
             drive_stream(
                 &socket,
@@ -1088,6 +1172,7 @@ fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) ->
 struct HeldPeer {
     context: TransportContext,
     _permit: AssociationPermit,
+    notify: Option<mpsc::Receiver<Vec<u8>>>,
 }
 
 struct PeerGuard<P: JsonRpcProtocol> {
@@ -1106,14 +1191,89 @@ impl<P: JsonRpcProtocol> PeerGuard<P> {
         };
         let permit = self.protocol.try_admit()?;
         self.protocol.session_opened(&context);
+        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+        self.protocol.bind_notify(&context, tx);
         self.peers.insert(
             peer,
             HeldPeer {
                 context: context.clone(),
                 _permit: permit,
+                notify: Some(rx),
             },
         );
         Some(context)
+    }
+
+    fn take_notify(&mut self, peer: SocketAddr) -> Option<mpsc::Receiver<Vec<u8>>> {
+        self.peers.get_mut(&peer)?.notify.take()
+    }
+}
+
+fn spawn_notify(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    wsu2: bool,
+    mut incoming: mpsc::Receiver<Vec<u8>>,
+) {
+    tokio::spawn(async move {
+        let ids = AtomicU16::new(1);
+        while let Some(document) = incoming.recv().await {
+            if send_notify(&socket, peer, wsu2, &ids, &document).await == NotifyStep::Stop {
+                break;
+            }
+        }
+    });
+}
+
+#[derive(PartialEq, Eq)]
+enum NotifyStep {
+    Next,
+    Stop,
+}
+
+/// One document, one 2-byte token, every piece `NON` / Content / Block2.
+///
+/// `frame_payload`, `split_body`, or `encode_with` failing stops the task.
+/// A `send_to` error drops the rest of this document and allows the next one.
+async fn send_notify(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    wsu2: bool,
+    ids: &AtomicU16,
+    document: &[u8],
+) -> NotifyStep {
+    let Some(payload) = frame_payload(document, wsu2) else {
+        return NotifyStep::Stop;
+    };
+    let token = alloc_non_id(ids).to_be_bytes();
+    let Ok(pieces) = split_body(token.len(), document_options(document), &payload, false) else {
+        return NotifyStep::Stop;
+    };
+    let mut frames = Vec::with_capacity(pieces.len());
+    for (opts, chunk) in &pieces {
+        let id = alloc_non_id(ids);
+        let Ok(bytes) = encode_with(TYPE_NON, CODE_CONTENT, id, &token, opts, chunk) else {
+            return NotifyStep::Stop;
+        };
+        if bytes.len() > MAX_PACKET {
+            return NotifyStep::Stop;
+        }
+        frames.push(bytes);
+    }
+    for bytes in &frames {
+        if socket.send_to(bytes, peer).await.is_err() {
+            return NotifyStep::Next;
+        }
+    }
+    NotifyStep::Next
+}
+
+fn alloc_non_id(ids: &AtomicU16) -> u16 {
+    loop {
+        let id = ids.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
     }
 }
 
@@ -1854,5 +2014,263 @@ mod tests {
             .unwrap()
             .unwrap();
         decode(&buffer[..size]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_coap_notification_over_1152_reassembles_and_a_short_one_has_no_block() {
+        let small = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "tick",
+            "params": {"n": 1}
+        }))
+        .unwrap();
+        let large = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "note",
+            "params": {"k": "x".repeat(4_000)}
+        }))
+        .unwrap();
+        assert!(large.len() > MAX_PACKET);
+        let packets = drive_notify(false, vec![small.clone(), large.clone()]).await;
+        let (plain, parts) = split_notify(&packets);
+        assert_eq!(plain.len(), 1);
+        assert!(plain[0].block2.is_none());
+        assert_eq!(plain[0].payload, small);
+        assert_eq!(plain[0].ty, crate::coap::TYPE_NON);
+        assert_eq!(plain[0].token.len(), 2);
+        assert!(parts.len() > 1);
+        assert_ne!(parts[0].token, plain[0].token);
+        let mut joined = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let block = part.block2.as_ref().unwrap();
+            assert_eq!(part.ty, crate::coap::TYPE_NON);
+            assert_eq!(part.code, CODE_CONTENT);
+            assert_eq!(part.token, parts[0].token);
+            assert_eq!(part.token.len(), 2);
+            assert!(part.observe.is_none());
+            assert!(part.block1.is_none());
+            assert_eq!(block.num, index as u32);
+            assert_eq!(block.more, index + 1 != parts.len());
+            joined.extend_from_slice(&part.payload);
+        }
+        assert_eq!(joined, large);
+        let seen = deliver_notify(false, &packets).await;
+        assert_eq!(seen.len(), 2);
+        let mut values = seen
+            .iter()
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+            .collect::<Vec<_>>();
+        values.sort_by(|left, right| {
+            left["method"]
+                .as_str()
+                .unwrap()
+                .cmp(right["method"].as_str().unwrap())
+        });
+        assert!(values.iter().all(|value| value.get("id").is_none()));
+        assert_eq!(values[0]["method"], "note");
+        assert_eq!(values[0]["params"]["k"], "x".repeat(4_000));
+        assert_eq!(values[1]["method"], "tick");
+        assert_eq!(values[1]["params"]["n"], 1);
+    }
+
+    #[tokio::test]
+    async fn ws_coap_notification_is_cut_from_the_wsu2_frame() {
+        let large = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "note",
+            "params": {"k": "y".repeat(4_000)}
+        }))
+        .unwrap();
+        let packets = drive_notify(true, vec![large.clone()]).await;
+        assert!(packets.len() > 1);
+        let mut parts = packets;
+        parts.sort_by_key(|packet| packet.block2.as_ref().unwrap().num);
+        assert!(parts[0].payload.starts_with(b"WSU2"));
+        assert_eq!(
+            parts.iter().filter(|p| p.payload.starts_with(b"WSU2")).count(),
+            1
+        );
+        let mut joined = Vec::new();
+        for part in &parts {
+            assert_eq!(part.ty, crate::coap::TYPE_NON);
+            assert!(part.block2.is_some());
+            assert_eq!(part.token, parts[0].token);
+            joined.extend_from_slice(&part.payload);
+        }
+        assert!(joined.starts_with(b"WSU2"));
+        let seen = deliver_notify(true, &parts).await;
+        assert_eq!(seen.len(), 1);
+        let value: serde_json::Value = serde_json::from_slice(&seen[0]).unwrap();
+        assert_eq!(value["method"], "note");
+        assert_eq!(value["params"]["k"], "y".repeat(4_000));
+    }
+
+    #[tokio::test]
+    async fn a_notify_encode_failure_does_not_send_the_next_document() {
+        let first = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "tick",
+            "params": {"n": 1}
+        }))
+        .unwrap();
+        let later = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "later",
+            "params": {"n": 2}
+        }))
+        .unwrap();
+        let huge = vec![b'a'; json_rpc_core::MAX_MESSAGE_BYTES + 1];
+        let packets = drive_notify(false, vec![first.clone(), huge, later]).await;
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].payload, first);
+        assert!(packets[0].block2.is_none());
+        assert_eq!(packets[0].ty, crate::coap::TYPE_NON);
+    }
+
+    #[tokio::test]
+    async fn a_new_non_token_at_the_inbox_cap_does_not_evict() {
+        let state = std::sync::Mutex::new(super::DemuxState::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let guard = super::lock(&state);
+            let mut slot = guard.observer.lock().unwrap_or_else(|error| error.into_inner());
+            *slot = Some(json_rpc_transport::SessionObserver::new(move |bytes| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(bytes);
+                }
+            }));
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let document = br#"{"jsonrpc":"2.0","method":"note","params":{"k":"v"}}"#;
+        let mid = document.len() / 2;
+        for index in 0..super::INBOX_CAP {
+            let token = (index as u16).to_be_bytes();
+            let payload: &[u8] = if index == 0 { &document[..mid] } else { b"x" };
+            super::route(&socket, &state, false, non_piece(&token, 0, true, payload)).await;
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(super::lock(&state).non_blocks.len(), super::INBOX_CAP);
+        let fresh = u16::MAX.to_be_bytes();
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_piece(&fresh, 0, true, b"no"),
+        )
+        .await;
+        assert_eq!(super::lock(&state).non_blocks.len(), super::INBOX_CAP);
+        assert!(!super::lock(&state).non_blocks.contains_key(fresh.as_slice()));
+        let token0 = 0_u16.to_be_bytes();
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_piece(&token0, 1, false, &document[mid..]),
+        )
+        .await;
+        assert_eq!(rx.try_recv().unwrap().as_ref(), document);
+        let guard = super::lock(&state);
+        assert!(!guard.non_blocks.contains_key(token0.as_slice()));
+        assert!(guard.non_blocks.contains_key(1_u16.to_be_bytes().as_slice()));
+        assert!(!guard.non_blocks.contains_key(fresh.as_slice()));
+        assert_eq!(guard.non_blocks.len(), super::INBOX_CAP - 1);
+    }
+
+    async fn drive_notify(wsu2: bool, documents: Vec<Vec<u8>>) -> Vec<Packet> {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        super::spawn_notify(Arc::new(server), peer, wsu2, rx);
+        for document in documents {
+            tx.send(document).await.unwrap();
+        }
+        let packets = collect_notify(&client).await;
+        drop(tx);
+        packets
+    }
+
+    async fn collect_notify(socket: &UdpSocket) -> Vec<Packet> {
+        let mut buffer = vec![0_u8; MAX_PACKET];
+        let mut packets = Vec::new();
+        let first = timeout(Duration::from_secs(1), socket.recv_from(&mut buffer)).await;
+        let Ok(Ok((size, _))) = first else {
+            return packets;
+        };
+        packets.push(decode(&buffer[..size]).unwrap());
+        loop {
+            match timeout(Duration::from_millis(300), socket.recv_from(&mut buffer)).await {
+                Ok(Ok((size, _))) => packets.push(decode(&buffer[..size]).unwrap()),
+                _ => break,
+            }
+        }
+        packets
+    }
+
+    fn split_notify(packets: &[Packet]) -> (Vec<Packet>, Vec<Packet>) {
+        let mut ids = std::collections::HashSet::new();
+        let mut plain = Vec::new();
+        let mut parts = Vec::new();
+        for packet in packets {
+            assert_eq!(packet.ty, crate::coap::TYPE_NON);
+            assert_eq!(packet.code, CODE_CONTENT);
+            assert_eq!(packet.token.len(), 2);
+            assert_ne!(packet.message_id, 0);
+            assert!(ids.insert(packet.message_id));
+            assert!(packet.observe.is_none());
+            if packet.block2.is_none() {
+                plain.push(packet.clone());
+            } else {
+                parts.push(packet.clone());
+            }
+        }
+        parts.sort_by_key(|packet| packet.block2.as_ref().unwrap().num);
+        assert_eq!(
+            parts.iter().map(|packet| packet.token.clone()).collect::<std::collections::HashSet<_>>().len(),
+            usize::from(!parts.is_empty())
+        );
+        (plain, parts)
+    }
+
+    async fn deliver_notify(wsu2: bool, packets: &[Packet]) -> Vec<Bytes> {
+        let state = std::sync::Mutex::new(super::DemuxState::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let guard = super::lock(&state);
+            let mut slot = guard.observer.lock().unwrap_or_else(|error| error.into_inner());
+            *slot = Some(json_rpc_transport::SessionObserver::new(move |bytes| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(bytes);
+                }
+            }));
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for packet in packets {
+            super::route(&socket, &state, wsu2, packet.clone()).await;
+        }
+        let mut seen = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            seen.push(bytes);
+        }
+        seen
+    }
+
+    fn non_piece(token: &[u8], num: u32, more: bool, payload: &[u8]) -> Packet {
+        let options = crate::coap::WireOptions {
+            block2: Some(crate::coap::Block { num, more, szx: 6 }),
+            ..crate::coap::WireOptions::default()
+        };
+        let bytes = crate::coap::encode_with(
+            crate::coap::TYPE_NON,
+            CODE_CONTENT,
+            9,
+            token,
+            &options,
+            payload,
+        )
+        .unwrap();
+        decode(&bytes).unwrap()
     }
 }

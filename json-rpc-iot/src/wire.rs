@@ -171,12 +171,34 @@ pub(crate) fn decode_mqtt(bytes: &[u8]) -> Result<MqttMessage, TransportError> {
     })
 }
 
+pub(crate) fn mqtt_push_to(bytes: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return String::new();
+    };
+    value
+        .pointer("/metadata/session/push_to")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
 pub(crate) fn mqtt_session_id(bytes: &[u8]) -> String {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return String::new();
     };
     value
         .pointer("/metadata/session/id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub(crate) fn metadata_push_to(bytes: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return String::new();
+    };
+    value
+        .pointer("/session/push_to")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()

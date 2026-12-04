@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use json_rpc::client::ClientTransportFuture;
-use json_rpc::{CancellationToken, MessageFlow, RpcClientTransport};
+use json_rpc::{
+    CancellationToken, InboundFuture, MessageFlow, RpcClientTransport, SessionObserver,
+};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
-use crate::StreamHandler;
+use crate::{SessionNotify, StreamHandler};
 use crate::client::{FfiClient, FfiError};
 
 /// Boundary failure. One variant carries the [`FfiError`] text.
@@ -90,6 +92,17 @@ impl BoundClient {
     ) -> Result<(), BindingError> {
         self.inner
             .request_observed(method, params_json, options_json, handler)
+            .map_err(BindingError::from)
+    }
+
+    /// Session notifications. `on_notification` is not a call's `on_event`.
+    ///
+    /// # Errors
+    ///
+    /// [`BindingError`] when [`FfiClient::observe_session`] fails.
+    pub fn observe_session(&self, handler: Arc<dyn SessionNotify>) -> Result<(), BindingError> {
+        self.inner
+            .observe_session(handler)
             .map_err(BindingError::from)
     }
 
@@ -258,6 +271,14 @@ impl RpcClientTransport for ClientSlot {
 
     fn close<'a>(&'a self) -> ControlFuture<'a> {
         forward!(self, close())
+    }
+
+    fn accept_inbound<'a>(&'a self) -> InboundFuture<'a> {
+        forward!(self, accept_inbound())
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        forward!(self, set_session_observer(observer))
     }
 }
 

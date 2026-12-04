@@ -11,7 +11,7 @@ use bytes::Bytes;
 use json_rpc_tcp::{FramedClient, LineCodec};
 use json_rpc_transport::{
     CancellationToken, ClientTransportFuture, ControlFuture, ExchangeFuture, MessageFlow,
-    RpcClientTransport, TransportError,
+    RpcClientTransport, SessionObserver, TransportError,
 };
 use tokio::net::TcpStream;
 
@@ -60,6 +60,10 @@ impl RpcClientTransport for WsTlsClientTransport {
 
     fn message_flow(&self) -> MessageFlow {
         self.inner.message_flow()
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        self.inner.set_session_observer(observer);
     }
 
     fn open_exchange<'a>(

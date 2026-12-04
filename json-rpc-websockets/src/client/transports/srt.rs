@@ -13,7 +13,7 @@ use json_rpc_datagram::{
 use json_rpc_tcp::FramedClient;
 use json_rpc_transport::{
     CancellationToken, ClientTransportFuture, ControlFuture, ExchangeFuture, MessageFlow,
-    RpcClientTransport, TransportError,
+    RpcClientTransport, SessionObserver, TransportError,
 };
 
 use crate::envelope::EnvelopeCodec;
@@ -109,6 +109,10 @@ impl RpcClientTransport for SrtClientTransport {
 
     fn message_flow(&self) -> MessageFlow {
         self.inner.message_flow()
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        self.inner.set_session_observer(observer);
     }
 
     fn open_exchange<'a>(
@@ -214,6 +218,10 @@ impl RpcClientTransport for WsSrtClientTransport {
 
     fn message_flow(&self) -> MessageFlow {
         self.inner.message_flow()
+    }
+
+    fn set_session_observer(&self, observer: SessionObserver) {
+        self.inner.set_session_observer(observer);
     }
 
     fn open_exchange<'a>(

@@ -1,12 +1,12 @@
 //! One correlation owns every frame of one call. A retired id matches nothing.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex as StdMutex,
     atomic::{AtomicBool, Ordering},
 };
 
 use bytes::Bytes;
-use json_rpc_transport::{CancellationToken, TransportError};
+use json_rpc_transport::{CancellationToken, SessionObserver, TransportError};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::id::new_id;
@@ -36,6 +36,7 @@ pub(crate) struct Router {
     push_tx: Mutex<Option<mpsc::Sender<Bytes>>>,
     push_rx: Mutex<mpsc::Receiver<Bytes>>,
     ingress: AtomicBool,
+    observer: StdMutex<Option<SessionObserver>>,
 }
 
 /// Result of offering one push.
@@ -53,7 +54,33 @@ impl Router {
             push_tx: Mutex::new(Some(tx)),
             push_rx: Mutex::new(rx),
             ingress: AtomicBool::new(true),
+            observer: StdMutex::new(None),
         })
+    }
+
+    pub(crate) fn set_observer(&self, observer: SessionObserver) {
+        let mut slot = self
+            .observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = Some(observer);
+    }
+
+    /// A document without `id` reaches the session observer before [`Self::push`].
+    pub(crate) async fn observe_notification(&self, body: &Bytes) {
+        if !lacks_id(body) {
+            return;
+        }
+        let call = {
+            let slot = self
+                .observer
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            slot.clone()
+        };
+        if let Some(call) = call {
+            call.observe(body.clone()).await;
+        }
     }
 
     pub(crate) fn ingress_open(&self) -> bool {
@@ -172,6 +199,15 @@ impl Router {
             .await
             .ok_or_else(|| TransportError::new("push closed"))
     }
+}
+
+fn lacks_id(document: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(document) else {
+        return false;
+    };
+    value
+        .as_object()
+        .is_some_and(|object| !object.contains_key("id"))
 }
 
 #[cfg(test)]
