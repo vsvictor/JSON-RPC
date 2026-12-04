@@ -2,9 +2,38 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрите завдання — фаза G. Фази A, A.1, B, B.1, C, C.1, D, E і F прийняті. Фази H, I, J і K не відкриті.
+Відкрите завдання — G.1. Фаза G повернута. Фази A, A.1, B, B.1, C, C.1, D, E і F прийняті. Фази H, I, J і K не відкриті.
+
+## Завдання G.1. Речення URL у CLI `serve` і `demo`
+
+Позачергове. Дірка ламає контракт фази G: типова збірка CLI має фічі `mqtt` і `amqp` вимкненими, і `serve` та `demo` віддають `MQTT_NOT_LINKED` або `AMQP_NOT_LINKED` замість речення про URL на `ListenPlan`. Збірку це не ламає. Решту фази G не переписувати. Фази H, I, J і K не відкривати.
+
+Рев’ю фази G: [NEEDS REFACTORING], 7/10. Блокерів і minor немає. Патч один.
+
+### Суть
+
+`json-rpc-cli/src/main.rs`. `serve` рядки 412–415 і `demo` рядки 440–443 кличуть `refuse_before_socket` раніше за `reject_gateway`. Для `Mqtt`, `Amqp`, `WebSocketMqtt` і `WebSocketAmqp` при вимкненій фічі `refuse_before_socket` повертає `MQTT_NOT_LINKED` або `AMQP_NOT_LINKED`. До речення `{kind:?} is a broker URL on ListenPlan, not a bind address` виконання не доходить.
+
+`NOT_LINKED` лишається текстом `serve_mqtt` і `serve_amqp`, коли в `ListenPlan` уже є непорожній URL, а фіча вимкнена. Клієнтський `connect` це речення не отримує.
+
+Один спільний вхід для `serve` і `demo`:
+
+```rust
+fn screen_listen_kind(kind: TransportKind) -> Result<(), String> {
+    reject_gateway(kind)?;
+    refuse_before_socket(kind)
+}
+```
+
+`serve` і `demo` кличуть `screen_listen_kind`. `call_json` лишається на `refuse_before_socket` і це речення не отримує. `extra_kinds` як і раніше не кладе чотири брокерні імені в `extras`.
+
+Свідок `broker_kinds_are_rejected_before_listen_and_stay_out_of_extras` кличе `screen_listen_kind`, не голий `reject_gateway`. Для чотирьох імен текст рівно `{kind:?} is a broker URL on ListenPlan, not a bind address`, без слова `gateway`. Окремо `refuse_before_socket(TransportKind::Mqtt)` при вимкненій фічі лишається рівно `MQTT_NOT_LINKED`. Те саме для `Amqp` і `AMQP_NOT_LINKED`.
+
+`ListenPlan`, backend, `resolved_url`, кадр і цикли `write_*_notify` не чіпати.
 
 ## Фаза G. Брокер у тому самому listen
+
+Повернуто рев’ю [NEEDS REFACTORING], 7/10. Відкрите доопрацювання — G.1. Решту цієї фази не переписувати, доки G.1 не прийняте.
 
 План: `.ai/plane_check.md`, фаза G. Джерело меж: `.ai/analize_check.md`, дірка 1. Фази A–F не переписувати. Фази H, I, J і K не відкривати. JSON-RPC-2 не копіювати. Нового крейта, кадру, теми, черги і ребра графа немає. Шлюз брокер не отримує. Типові фічі `mqtt` і `amqp` лишаються вимкненими. Живий Mosquitto і RabbitMQ цим пунктом не фарбувати в зелений.
 
