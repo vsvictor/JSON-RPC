@@ -2,7 +2,61 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза F прийнята. Фази A, A.1, B, B.1, C, C.1, D і E прийняті. Іншої фази після F у плані немає.
+Відкрите завдання — фаза G. Фази A, A.1, B, B.1, C, C.1, D, E і F прийняті. Фази H, I, J і K не відкриті.
+
+## Фаза G. Брокер у тому самому listen
+
+План: `.ai/plane_check.md`, фаза G. Джерело меж: `.ai/analize_check.md`, дірка 1. Фази A–F не переписувати. Фази H, I, J і K не відкривати. JSON-RPC-2 не копіювати. Нового крейта, кадру, теми, черги і ребра графа немає. Шлюз брокер не отримує. Типові фічі `mqtt` і `amqp` лишаються вимкненими. Живий Mosquitto і RabbitMQ цим пунктом не фарбувати в зелений.
+
+Їхнього `gateway-iot` у цьому дереві немає. Текст `remains with the gateway` веде викликача в крейт, який серверів MQTT і AMQP не містить. Сервери вже є: `serve_mqtt` і `serve_amqp`.
+
+### Суть
+
+`ListenPlan` отримує `mqtt: Option<MqttConfig>` і `amqp: Option<AmqpConfig>`. `None` сервер не стартує. `Some` після вже піднятих сокетів кличе один наявний `serve_mqtt` або `serve_amqp` на тому самому `RpcServer`.
+
+Один `serve_mqtt` уже приймає і сирий документ, і тіло `WSU2`. Другого споживача для `WebSocketMqtt` немає. Те саме для AMQP і `WebSocketAmqp`. Поле одне, виклик один. Другий `serve_*` на ту саму тему або чергу не додавати.
+
+`extras` із `Mqtt`, `Amqp`, `WebSocketMqtt` або `WebSocketAmqp` лишаються помилкою до сокета брокера. Текст більше не містить слова `gateway`. Єдине речення: `{kind:?} is a broker URL on ListenPlan, not a bind address`. Те саме речення в CLI `serve` і `demo`. Ці чотири імені CLI не кладе в `extras` і не будує з `JSON_RPC_BIND`. Клієнтський `connect` за адресою не змінюється. Окремого URL для CLI ця фаза не додає.
+
+Порожній URL і URL із самих пробілів відсікаються в `listen` до `serve_mqtt` і `serve_amqp`. Текст: `MQTT URL is empty` або `AMQP URL is empty`. `session_opened` для цього виклику не йде. Слухачі, які цей `listen` уже підняв, зупиняються.
+
+Порожній `AmqpConfig.broker_url` у клієнті досі вибирає `amqp://guest:guest@127.0.0.1:5672/%2f` через `resolved_url`. Цю функцію і клієнтський типовий URL не змінювати. `listen` не користується цією підстановкою: порожній рядок до `serve_amqp` не доходить. `guest`/`guest` і `mqtt://127.0.0.1:1883` з відсутнього ключа середовища не підставляти.
+
+Далі лишається наявна перевірка `serve_*`. Невірний scheme, порожня тема, черга `amq.` і нульовий timeout повертають їхній наявний текст. Фіча вимкнена: наявні `MQTT_NOT_LINKED` і `AMQP_NOT_LINKED`. Це не пропуск DCCP. Уже підняті слухачі зупиняються, помилка повертається викликачеві. Якщо URL порожній, текст порожнього URL стоїть раніше за `NOT_LINKED`.
+
+`Kind::Open` і далі бере один дозвіл `max_connections`. Окремого лічильника немає. `ListenHandle::close` відпускає `RunningBroker`. Його наявний `Drop` скасовує цикл. Нового типу політики зупинки немає. `shutdown_deadline` лишається полем плану. `listen_with_events` іде тим самим шляхом. Окремої шини для брокера немає.
+
+`json-rpc-runtime` отримує вимкнені фічі `mqtt = ["json-rpc-iot/mqtt"]` і `amqp = ["json-rpc-iot/amqp"]`, за тим самим зразком, що й `srt`. Фасад `json-rpc` у своїх `mqtt` і `amqp` вмикає ці фічі runtime на додачу до вже наявного `json-rpc-iot`. `json-rpc-backend` отримує такі самі вимкнені фічі і проводить їх у runtime. Нового ребра Cargo немає: backend на `json-rpc-iot` не залежить. Тип конфігурації він бере з реекспорту runtime.
+
+`MqttConfig` і `AmqpConfig` реекспортувати з фасаду завжди, не лише під фічею. Клієнтські транспорти лишаються під `#[cfg(feature)]`.
+
+Backend: `BACKEND_MQTT_PORT`, `BACKEND_AMQP_PORT`, `BACKEND_WS_MQTT_PORT` і `BACKEND_WS_AMQP_PORT` лишаються помилкою. Текст: `{key} is a port, not a broker URL`. Слова `gateway` в ньому немає. Нові ключі `BACKEND_MQTT_URL` і `BACKEND_AMQP_URL` заповнюють відповідне поле. Порожнє значення і пробіли дають уже наявне `{key} is empty`. Відсутній ключ лишає `None`. URL у журнал не друкується. `Debug` конфігурації і далі пише `<redacted>`.
+
+Кадр, тема `json-rpc/requests`, черга `json-rpc.requests` і корінь `json-rpc/replies/` не змінюються. `write_mqtt_notify` і `write_amqp_notify` не чіпати: це фаза H.
+
+### Де
+
+Літерали `ListenPlan` у `json-rpc-runtime` `listen.rs`, `json-rpc-runtime/tests/events_notify.rs`, `json-rpc-cli` `start_listen` і `json-rpc-backend` `build` отримують `mqtt: None` і `amqp: None`, доки URL не заданий.
+
+Свідки без живого брокера:
+
+- `extras` із `Mqtt` повертає текст без `gateway` і без сокета брокера;
+- `mqtt: Some` із URL із пробілів повертає `MQTT URL is empty`, зупиняє вже підняті слухачі і не кличе `session_opened`;
+- `mqtt: Some` із `mqtt://127.0.0.1:9` при вимкненій фічі повертає рівно `MQTT_NOT_LINKED` і зупиняє вже підняті слухачі;
+- `BACKEND_MQTT_PORT=1883` лишається помилкою, текст містить ім’я ключа і не містить `gateway`;
+- `BACKEND_MQTT_URL` із пробілів дає `BACKEND_MQTT_URL is empty`;
+- відсутній `BACKEND_MQTT_URL` не створює URL `127.0.0.1:1883` і не створює `guest`.
+
+`tools/check-architecture.py` лишається на 20 крейтах. Звичайний `cargo test` без фіч `mqtt` і `amqp` не потребує брокера.
+
+### Ризики, які не реалізовувати
+
+- Зробити з `JSON_RPC_BIND` або з порту `1883` адресу брокера. Порт лишається помилкою.
+- Викликати `serve_amqp` з порожнім URL і отримати `guest`/`guest`.
+- Підняти другий `serve_mqtt` для `ws-mqtt`.
+- Увімкнути `mqtt` або `amqp` типовою фічею.
+- Зупинити відмову брокера пропуском, як DCCP.
+- Перенести сервер у шлюз або змінити кадр.
 
 ## Фаза F. Свідки брокера і libsrt
 
