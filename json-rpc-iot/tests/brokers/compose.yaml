@@ -1,0 +1,21 @@
+# The witness does not call `compose up`. Ports are published on 127.0.0.1
+# only, off the well-known host ports. Fixture accounts are not guest/guest.
+#
+# JSON_RPC_TEST_MQTT_URL=mqtt://json-rpc-mqtt:json-rpc-mqtt-fixture@127.0.0.1:18831
+# JSON_RPC_TEST_AMQP_URL=amqp://json-rpc-amqp:json-rpc-amqp-fixture@127.0.0.1:56721/%2f
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "127.0.0.1:18831:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command: "mosquitto_passwd -b -c /tmp/json-rpc-mqtt.pw json-rpc-mqtt json-rpc-mqtt-fixture && exec mosquitto -c /mosquitto/config/mosquitto.conf"
+  rabbitmq:
+    image: rabbitmq:3
+    ports:
+      - "127.0.0.1:56721:5672"
+    environment:
+      RABBITMQ_DEFAULT_USER: json-rpc-amqp
+      RABBITMQ_DEFAULT_PASS: json-rpc-amqp-fixture
