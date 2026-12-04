@@ -4903,6 +4903,246 @@ fn a_retire_ahead_of_a_path_cid_does_not_swap_them() {
     );
 }
 
+fn seal_total(conn: &Connection, dst: ConnectionId, pn: u64, total: usize) -> Vec<u8> {
+    for n in 1..1500 {
+        let mut payload = Vec::new();
+        payload.write(FrameType::PING);
+        payload.resize(n, 0);
+        let pkt = conn.seal_1rtt_numbered(1, dst, pn, &payload);
+        if pkt.len() == total {
+            return pkt;
+        }
+    }
+    panic!("no datagram of {total} bytes");
+}
+
+fn frames_of(payload: &[u8]) -> Vec<crate::frame::Frame> {
+    crate::frame::Iter::with_multipath(Bytes::copy_from_slice(payload), true)
+        .expect("frames")
+        .map(|frame| frame.expect("frame"))
+        .collect()
+}
+
+/// Padding, challenges, responses, and new CIDs are probing. Anything else is not.
+fn is_probing(frames: &[crate::frame::Frame]) -> bool {
+    frames.iter().all(|frame| {
+        matches!(
+            frame,
+            crate::frame::Frame::Padding
+                | crate::frame::Frame::PathChallenge(_)
+                | crate::frame::Frame::PathResponse(_)
+                | crate::frame::Frame::NewConnectionId(_)
+                | crate::frame::Frame::PathNewConnectionId { .. }
+        )
+    })
+}
+
+/// Path 1 already validated at address A moves to B without touching path 0.
+#[test]
+fn an_active_path_migrates_without_moving_path_0() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .open_path(1, now)
+        .expect("client opens path 1");
+    let token = pair
+        .client_conn_mut(client_ch)
+        .path_challenge_token(1)
+        .expect("challenge");
+    let client_local = pair
+        .client_conn_mut(client_ch)
+        .path_local_cid(1)
+        .expect("client path 1 cid");
+    let peer_cid = pair
+        .client_conn_mut(client_ch)
+        .path_peer_cid(1)
+        .expect("path 1 peer cid");
+    let path0 = pair.client_conn_mut(client_ch).primary_path_remote();
+    let addr_a = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 8), 443));
+    let addr_b = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 443));
+
+    let mut response = Vec::new();
+    response.write(FrameType::PATH_RESPONSE);
+    response.write(token);
+    let opening = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_on_path(1, client_local, &response);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, addr_a, &opening);
+    assert!(pair.client_conn_mut(client_ch).path_validated(1));
+    assert!(!pair.client_conn_mut(client_ch).path_mtu_ok(1));
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_remote(1),
+        Some(addr_a)
+    );
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+    assert!(pair.client_conn_mut(client_ch).path_remote(2).is_none());
+
+    let mut ping = Vec::new();
+    ping.write(FrameType::PING);
+    ping.resize(80, 0);
+    let moved = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_numbered(1, client_local, 1, &ping);
+    assert!(moved.len() < 1200);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, addr_b, &moved);
+
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_remote(1),
+        Some(addr_b)
+    );
+    assert!(pair.client_conn_mut(client_ch).path_remote(2).is_none());
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+    assert!(!pair.client_conn_mut(client_ch).path_abandoned(1));
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_peer_cid(1),
+        Some(peer_cid)
+    );
+    assert!(pair
+        .client_conn_mut(client_ch)
+        .owns_local_cid(1, client_local));
+
+    let mut buf = Vec::new();
+    let transmit = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut buf)
+        .expect("challenge toward the new address");
+    assert_eq!(transmit.destination, addr_b);
+    assert!(transmit.size < 1200, "anti-amplification keeps the first challenge short");
+    assert_eq!(&buf[1..1 + peer_cid.len()], &peer_cid[..]);
+    let (_, opened) = pair
+        .server_conn_mut(server_ch)
+        .decode_datagram(&buf[..transmit.size])
+        .expect("server opens the migrated path");
+    let frames = frames_of(&opened);
+    assert!(frames
+        .iter()
+        .any(|frame| matches!(frame, crate::frame::Frame::PathChallenge(_))));
+    assert!(!pair.client_conn_mut(client_ch).path_abandoned(1));
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+
+    buf.clear();
+    let mut more = Vec::new();
+    more.write(FrameType::PING);
+    more.resize(500, 0);
+    let budget = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_numbered(1, client_local, 2, &more);
+    assert!(budget.len() < 1200);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, addr_b, &budget);
+    let padded = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut buf)
+        .expect("padded challenge once the budget allows");
+    assert_eq!(padded.destination, addr_b);
+    assert!(padded.size >= 1200);
+    assert_eq!(&buf[1..1 + peer_cid.len()], &peer_cid[..]);
+    let (_, opened) = pair
+        .server_conn_mut(server_ch)
+        .decode_datagram(&buf[..padded.size])
+        .expect("padded challenge");
+    let frames = frames_of(&opened);
+    assert!(is_probing(&frames));
+    assert!(frames
+        .iter()
+        .any(|frame| matches!(frame, crate::frame::Frame::PathChallenge(_))));
+    assert!(!pair.client_conn_mut(client_ch).path_abandoned(1));
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+    assert!(!pair.client_conn_mut(client_ch).path_mtu_ok(1));
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+    assert!(pair.client_conn_mut(client_ch).path_remote(2).is_none());
+}
+
+/// A token validates the address without a 1200-byte datagram. A non-probing
+/// 1200-byte packet does not leave while `mtu_ok` is false.
+#[test]
+fn a_non_probing_1200_does_not_leave_before_mtu_is_proved() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .open_path(1, now)
+        .expect("client opens path 1");
+    let token = pair
+        .client_conn_mut(client_ch)
+        .path_challenge_token(1)
+        .expect("challenge");
+    let client_local = pair
+        .client_conn_mut(client_ch)
+        .path_local_cid(1)
+        .expect("client path 1 cid");
+    let peer_cid = pair
+        .client_conn_mut(client_ch)
+        .path_peer_cid(1)
+        .expect("path 1 peer cid");
+    let path0 = pair.client_conn_mut(client_ch).primary_path_remote();
+    let addr_a = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 8), 443));
+
+    let short = seal_total(
+        pair.server_conn_mut(server_ch),
+        client_local,
+        0,
+        1199,
+    );
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, addr_a, &short);
+    assert!(!pair.client_conn_mut(client_ch).path_mtu_ok(1));
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+
+    let mut buf = Vec::new();
+    let transmit = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut buf)
+        .expect("padded challenge");
+    assert_eq!(transmit.destination, addr_a);
+    assert!(transmit.size >= 1200);
+    assert_eq!(&buf[1..1 + peer_cid.len()], &peer_cid[..]);
+    let (_, opened) = pair
+        .server_conn_mut(server_ch)
+        .decode_datagram(&buf[..transmit.size])
+        .expect("challenge opens");
+    let frames = frames_of(&opened);
+    assert!(is_probing(&frames), "a 1200-byte packet before mtu_ok is probing");
+    assert!(frames
+        .iter()
+        .any(|frame| matches!(frame, crate::frame::Frame::PathChallenge(_))));
+
+    buf.clear();
+    if let Some(ack) = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut buf)
+    {
+        if ack.destination == addr_a && ack.size >= 1200 {
+            let (_, opened) = pair
+                .server_conn_mut(server_ch)
+                .decode_datagram(&buf[..ack.size])
+                .expect("follow-up");
+            assert!(
+                is_probing(&frames_of(&opened)),
+                "non-probing 1200-byte packet left before mtu_ok"
+            );
+        }
+    }
+
+    let mut response = Vec::new();
+    response.write(FrameType::PATH_RESPONSE);
+    response.write(token);
+    let reply = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_numbered(1, client_local, 1, &response);
+    assert!(reply.len() < 1200);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, addr_a, &reply);
+    assert!(pair.client_conn_mut(client_ch).path_validated(1));
+    assert!(!pair.client_conn_mut(client_ch).path_mtu_ok(1));
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+}
+
 fn issued_path(event: &ConnectionEvent) -> (Option<u32>, ConnectionId) {
     match &event.0 {
         crate::shared::ConnectionEventInner::NewIdentifiers(ids, _, path_id) => {

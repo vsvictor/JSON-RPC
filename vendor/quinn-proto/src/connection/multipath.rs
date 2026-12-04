@@ -32,6 +32,8 @@ pub(super) struct Multipath {
     new_cids: VecDeque<QueuedPathCid>,
     #[cfg_attr(not(test), allow(dead_code))]
     paths_blocked: Option<u64>,
+    /// Non-probing packet from a new address, applied after the frames are known.
+    migration_candidate: Option<(u32, SocketAddr, usize)>,
 }
 
 pub(super) struct QueuedPathCid {
@@ -95,6 +97,10 @@ struct Path {
     validation_deadline: Option<Instant>,
     validated: bool,
     challenge: Option<u64>,
+    /// The token is still owed on the wire. It stays stored after a send so PATH_RESPONSE can match.
+    challenge_pending: bool,
+    /// A challenge already left in a datagram shorter than 1200. The padded one waits for budget.
+    challenge_short_sent: bool,
     /// The client that opens a path may send before it has received anything.
     /// A path learned from the peer is limited to three times the bytes received.
     amplify_limited: bool,
@@ -172,6 +178,8 @@ impl Path {
             validation_deadline: None,
             validated: false,
             challenge: None,
+            challenge_pending: false,
+            challenge_short_sent: false,
             amplify_limited: false,
             opened_by_us: false,
             bytes_recv: 0,
@@ -194,6 +202,7 @@ impl Multipath {
             local_cids: HashMap::new(),
             new_cids: VecDeque::new(),
             paths_blocked: None,
+            migration_candidate: None,
         }
     }
 
@@ -308,6 +317,8 @@ impl Multipath {
         path.opened_by_us = true;
         path.validated = false;
         path.challenge = Some(challenge);
+        path.challenge_pending = true;
+        path.challenge_short_sent = false;
         path.amplify_limited = false;
         path.books = Some(PathBooks::new(now, config, allow_mtud));
         Ok(())
@@ -343,6 +354,77 @@ impl Multipath {
         }
     }
 
+    /// `true` when this path id is already in use at a different address.
+    /// The first datagram, where `remote` is empty, is an opening, not a migration.
+    pub(super) fn remote_differs(&self, path_id: u32, remote: SocketAddr) -> bool {
+        self.paths.get(&path_id).is_some_and(|path| {
+            !path.abandoned && path.remote.is_some_and(|current| current != remote)
+        })
+    }
+
+    pub(super) fn clear_migration_candidate(&mut self) {
+        self.migration_candidate = None;
+    }
+
+    pub(super) fn set_migration_candidate(&mut self, path_id: u32, remote: SocketAddr, len: usize) {
+        self.migration_candidate = Some((path_id, remote, len));
+    }
+
+    pub(super) fn take_migration_candidate(&mut self) -> Option<(u32, SocketAddr, usize)> {
+        self.migration_candidate.take()
+    }
+
+    /// Move an active path id onto `remote`. CIDs stay on this path id. Path 0 is untouched.
+    /// Bytes already sent on the previous address do not count toward the new anti-amplification limit.
+    pub(super) fn migrate_active_path(
+        &mut self,
+        path_id: u32,
+        remote: SocketAddr,
+        challenge: u64,
+        len: usize,
+        now: Instant,
+        config: &TransportConfig,
+        allow_mtud: bool,
+    ) {
+        if path_id == 0 {
+            return;
+        }
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            return;
+        };
+        if path.abandoned || path.remote.is_none() {
+            return;
+        }
+        path.remote = Some(remote);
+        path.validated = false;
+        path.challenge = Some(challenge);
+        path.challenge_pending = true;
+        path.challenge_short_sent = false;
+        path.amplify_limited = true;
+        path.bytes_recv = len;
+        path.bytes_sent = 0;
+        path.validation_deadline = None;
+        path.mtu_ok = len >= MIN_PATH_DATAGRAM;
+        if path.books.is_none() {
+            path.books = Some(PathBooks::new(now, config, allow_mtud));
+        }
+    }
+
+    /// `padded` means the datagram was at least 1200 bytes. A shorter one stays pending
+    /// until the anti-amplification budget can carry the padded challenge.
+    pub(super) fn note_challenge_sent(&mut self, path_id: u32, padded: bool) {
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            return;
+        };
+        if padded {
+            path.challenge_pending = false;
+            path.challenge_short_sent = false;
+        } else {
+            path.challenge_pending = true;
+            path.challenge_short_sent = true;
+        }
+    }
+
     /// `true` only when `token` matches the challenge stored for this path id.
     pub(super) fn on_path_response(&mut self, path_id: u32, token: u64) -> bool {
         let Some(path) = self.paths.get_mut(&path_id) else {
@@ -357,6 +439,8 @@ impl Multipath {
         if path.challenge == Some(token) {
             path.validated = true;
             path.challenge = None;
+            path.challenge_pending = false;
+            path.challenge_short_sent = false;
             path.amplify_limited = false;
             path.validation_deadline = None;
             true
@@ -391,6 +475,8 @@ impl Multipath {
         path.peer_cid = None;
         path.peer_cid_seq = None;
         path.challenge = None;
+        path.challenge_pending = false;
+        path.challenge_short_sent = false;
         path.response = None;
         path.validation_deadline = None;
         path.opened_by_us = false;
@@ -791,7 +877,6 @@ impl Multipath {
             .is_some_and(|path| path.validated)
     }
 
-    #[cfg(test)]
     pub(super) fn mtu_ok(&self, path_id: u32) -> bool {
         self.paths.get(&path_id).is_some_and(|path| path.mtu_ok)
     }
@@ -954,10 +1039,14 @@ impl Multipath {
             if path.books.is_none() {
                 return None;
             }
-            let other = path.challenge.is_some() || path.response.is_some() || send_abandons;
+            let budget = send_budget(path);
+            let challenge_due = path.challenge_pending
+                && path.challenge.is_some()
+                && (!path.challenge_short_sent || budget >= MIN_PATH_DATAGRAM);
+            let other = challenge_due || path.response.is_some() || send_abandons;
             // Ranges that are still live are not themselves a reason to send.
             let dedicated_ack = path.ack_pending && path.pending_acks.len() != 0;
-            if (!other && !dedicated_ack) || send_budget(path) == 0 {
+            if (!other && !dedicated_ack) || budget == 0 {
                 return None;
             }
             Some(*id)
@@ -965,7 +1054,12 @@ impl Multipath {
         let path = self.paths.get_mut(&path_id)?;
         let remote = path.remote?;
         let dst_cid = path.peer_cid?;
-        let challenge = path.challenge.take();
+        let budget = send_budget(path);
+        let challenge_due = path.challenge_pending
+            && path.challenge.is_some()
+            && (!path.challenge_short_sent || budget >= MIN_PATH_DATAGRAM);
+        // Leave the token stored. PATH_RESPONSE has to match it after the datagram is gone.
+        let challenge = if challenge_due { path.challenge } else { None };
         let response = path.response.take();
         let piggyback = challenge.is_some() || response.is_some() || send_abandons;
         let acks = if path.pending_acks.len() != 0 && (path.ack_pending || piggyback) {
@@ -1014,6 +1108,16 @@ impl Multipath {
     #[cfg(test)]
     pub(super) fn peer_cid_at(&self, path_id: u32) -> Option<ConnectionId> {
         self.paths.get(&path_id).and_then(|path| path.peer_cid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn remote_at(&self, path_id: u32) -> Option<SocketAddr> {
+        self.paths.get(&path_id).and_then(|path| path.remote)
+    }
+
+    #[cfg(test)]
+    pub(super) fn challenge_at(&self, path_id: u32) -> Option<u64> {
+        self.paths.get(&path_id).and_then(|path| path.challenge)
     }
 
     #[cfg(test)]

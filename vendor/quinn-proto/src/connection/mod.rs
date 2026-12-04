@@ -1057,6 +1057,17 @@ impl Connection {
         let remote = outbound.remote;
         let dst_cid = outbound.dst_cid;
         let allowance = self.multipath.allowance(path_id);
+        let mtu_ok = self.multipath.mtu_ok(path_id);
+        // A padded PATH_CHALLENGE is probing. PATH_ACK or PATH_ABANDON in that same
+        // 1200-byte datagram would make it non-probing, which must wait for `mtu_ok`.
+        let pad_challenge = outbound.challenge.is_some() && allowance >= usize::from(MIN_INITIAL_SIZE);
+        if pad_challenge && !mtu_ok {
+            for &(abandon_id, error_code) in &outbound.abandons {
+                self.multipath.requeue_abandon(abandon_id, error_code);
+            }
+            outbound.abandons.clear();
+            let _ = mem::take(&mut outbound.acks);
+        }
         let peek = self.multipath.next_packet_number(path_id);
         let pn_len = PacketNumber::new(peek, 0).len();
         let header_len = 1 + dst_cid.len() + pn_len;
@@ -1094,8 +1105,14 @@ impl Connection {
         let sample_min = header_len - pn_len + 4 + sample;
         let floor = bare.max(sample_min);
         let mut target = floor;
-        if outbound.challenge.is_some() {
+        // Pad only when the budget can carry 1200. A shorter first challenge stays short.
+        if outbound.challenge.is_some() && allowance >= usize::from(MIN_INITIAL_SIZE) {
             target = target.max(usize::from(MIN_INITIAL_SIZE));
+        }
+        let non_probing = outbound.acks.len() != 0 || !outbound.abandons.is_empty();
+        if !mtu_ok && non_probing && target >= usize::from(MIN_INITIAL_SIZE) {
+            self.multipath.restore_send(outbound);
+            return None;
         }
         if target > allowance {
             if floor > allowance {
@@ -1154,6 +1171,8 @@ impl Connection {
             self.multipath.mark_abandon_sent(*abandon_id);
         }
         if sent_challenge {
+            let padded = size >= usize::from(MIN_INITIAL_SIZE);
+            self.multipath.note_challenge_sent(path_id, padded);
             let deadline = now + 3 * self.pto(SpaceId::Data);
             self.multipath.arm_validation(path_id, deadline);
         }
@@ -3348,6 +3367,27 @@ impl Connection {
             self.spin = false;
         }
 
+        // RFC 10069 §3.1.2: a non-probing packet on an active path id whose 4-tuple
+        // changed migrates that path id. `self.path` and path 0 stay where they are.
+        if let Some((cand_id, cand_remote, len)) = self.multipath.take_migration_candidate() {
+            if cand_id > 0
+                && cand_id == path_id
+                && !is_probing_packet
+                && number == self.multipath.rx_packet(cand_id)
+            {
+                let token = self.rng.random::<u64>();
+                self.multipath.migrate_active_path(
+                    cand_id,
+                    cand_remote,
+                    token,
+                    len,
+                    now,
+                    &self.config,
+                    self.allow_mtud,
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -4023,6 +4063,7 @@ impl Connection {
         remote: SocketAddr,
         packet: &mut Packet,
     ) -> Result<Option<u64>, Option<TransportError>> {
+        self.multipath.clear_migration_candidate();
         let path_id = self.packet_path_id(packet);
         let number_base = path_id
             .filter(|id| *id > 0)
@@ -4044,15 +4085,23 @@ impl Connection {
             None => return Ok(None),
         };
         if let Some(path_id) = path_id.filter(|id| *id > 0) {
-            self.multipath.observe_peer_path(
-                path_id,
-                remote,
-                now,
-                &self.config,
-                self.allow_mtud,
-            );
-            self.multipath.record_recv(path_id, wire_len);
-            self.multipath.note_datagram(path_id, wire_len);
+            // A new 4-tuple on a path id that already has an address is a migration of
+            // that path id. It is applied only after the packet is known to be non-probing.
+            // The first datagram still opens the path here and does not call `Connection::migrate`.
+            if self.multipath.remote_differs(path_id, remote) {
+                self.multipath
+                    .set_migration_candidate(path_id, remote, wire_len);
+            } else {
+                self.multipath.observe_peer_path(
+                    path_id,
+                    remote,
+                    now,
+                    &self.config,
+                    self.allow_mtud,
+                );
+                self.multipath.record_recv(path_id, wire_len);
+                self.multipath.note_datagram(path_id, wire_len);
+            }
         }
 
         if result.outgoing_key_update_acked {
@@ -4330,6 +4379,26 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_validated(&self, path_id: u32) -> bool {
         self.multipath.is_validated(path_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_remote(&self, path_id: u32) -> Option<SocketAddr> {
+        self.multipath.remote_at(path_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_mtu_ok(&self, path_id: u32) -> bool {
+        self.multipath.mtu_ok(path_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_challenge_token(&self, path_id: u32) -> Option<u64> {
+        self.multipath.challenge_at(path_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_abandoned(&self, path_id: u32) -> bool {
+        self.multipath.is_abandoned(path_id)
     }
 
     #[cfg(test)]
