@@ -2,7 +2,9 @@
 //!
 //! [`prepare_pem`] turns certificate bytes into the TLS acceptor and the QUIC
 //! identity and keeps those bytes. [`listen`] binds TCP, UDP, TLS, and QUIC,
-//! then each extra kind in [`ListenPlan::extras`].
+//! then each extra kind in [`ListenPlan::extras`]. A broker is not an extra
+//! address: [`ListenPlan::mqtt`] and [`ListenPlan::amqp`] start one existing
+//! server each, after those sockets.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -34,6 +36,14 @@ pub struct ListenPlan {
     /// How long [`ListenHandle::close`] waits before it aborts the accept task
     /// and every session task that accept spawned.
     pub shutdown_deadline: Duration,
+    /// MQTT server on this same registry. `None` does not start one.
+    /// `Some` is one [`json_rpc_iot::serve_mqtt`] after the sockets are up.
+    /// That call already accepts a raw document and a `WSU2` body.
+    pub mqtt: Option<json_rpc_iot::MqttConfig>,
+    /// AMQP server on this same registry. `None` does not start one.
+    /// `Some` is one [`json_rpc_iot::serve_amqp`] after the sockets are up.
+    /// That call already accepts a raw document and a `WSU2` body.
+    pub amqp: Option<json_rpc_iot::AmqpConfig>,
 }
 
 /// TLS acceptor, QUIC identity, and the PEM bytes [`prepare_pem`] accepted.
@@ -56,6 +66,7 @@ pub struct ListenHandle {
     tls: RunningTcp,
     quic: json_rpc_quic::RunningQuic,
     extra_listeners: Vec<ExtraListener>,
+    brokers: Vec<json_rpc_iot::RunningBroker>,
 }
 
 /// [`prepare_pem`] or [`listen`] could not finish.
@@ -131,6 +142,7 @@ impl ListenHandle {
             tls,
             quic,
             extra_listeners,
+            brokers,
             ..
         } = self;
         tcp.shutdown().await;
@@ -140,6 +152,7 @@ impl ListenHandle {
         for extra in extra_listeners {
             extra.shutdown().await;
         }
+        drop(brokers);
     }
 }
 
@@ -178,10 +191,16 @@ pub fn prepare_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<PreparedCrypto, Li
 /// feature off, a plan that names either kind returns [`json_rpc_datagram::srt_unavailable`]
 /// and shuts down listeners that already started.
 ///
+/// After those sockets, an empty broker URL is refused before any `serve_*`.
+/// `mqtt: Some` then calls [`json_rpc_iot::serve_mqtt`] once.
+/// `amqp: Some` then calls [`json_rpc_iot::serve_amqp`] once. `None` starts
+/// nothing. A broker refusal stops the listeners already started and any
+/// broker this call already started. It is not skipped.
+///
 /// # Errors
 ///
-/// A socket bind failed, the QUIC endpoint could not be built, or a requested
-/// listener is not available in this build.
+/// A socket bind failed, the QUIC endpoint could not be built, a requested
+/// listener is not available in this build, or a broker URL was refused.
 pub async fn listen(
     server: Arc<RpcServer>,
     plan: ListenPlan,
@@ -208,6 +227,16 @@ pub async fn listen(
             bound.shutdown().await;
             return Err(ListenError::new(message));
         }
+    }
+    if let Err(error) = reject_empty_broker_urls(&plan) {
+        bound.shutdown().await;
+        return Err(error);
+    }
+    let mqtt = plan.mqtt;
+    let amqp = plan.amqp;
+    if let Err(error) = start_brokers(&mut bound, &server, mqtt, amqp).await {
+        bound.shutdown().await;
+        return Err(error);
     }
     Ok(bound.into_handle())
 }
@@ -266,6 +295,7 @@ struct Bound {
     key_pem: Vec<u8>,
     extras: Vec<(TransportKind, SocketAddr)>,
     extra_listeners: Vec<ExtraListener>,
+    brokers: Vec<json_rpc_iot::RunningBroker>,
     srt_local: Option<SocketAddr>,
     deadline: Duration,
 }
@@ -323,17 +353,28 @@ impl Bound {
             tls: self.tls,
             quic: self.quic,
             extra_listeners: self.extra_listeners,
+            brokers: self.brokers,
         }
     }
 
     async fn shutdown(self) {
-        self.tcp.shutdown().await;
-        self.udp.shutdown().await;
-        self.tls.shutdown().await;
-        self.quic.shutdown().await;
-        for extra in self.extra_listeners {
+        let Self {
+            tcp,
+            udp,
+            tls,
+            quic,
+            extra_listeners,
+            brokers,
+            ..
+        } = self;
+        tcp.shutdown().await;
+        udp.shutdown().await;
+        tls.shutdown().await;
+        quic.shutdown().await;
+        for extra in extra_listeners {
             extra.shutdown().await;
         }
+        drop(brokers);
     }
 }
 
@@ -407,6 +448,7 @@ async fn bind_four(
         key_pem: Vec::new(),
         extras: Vec::new(),
         extra_listeners: Vec::new(),
+        brokers: Vec::new(),
         srt_local: None,
         deadline,
     })
@@ -543,12 +585,47 @@ async fn start_extra(
         | TransportKind::Amqp
         | TransportKind::WebSocketMqtt
         | TransportKind::WebSocketAmqp => Err(ListenError::new(format!(
-            "{kind:?} remains with the gateway"
+            "{kind:?} is a broker URL on ListenPlan, not a bind address"
         ))),
         TransportKind::Srt | TransportKind::WebSocketSrt => {
             Err(ListenError::new("srt and ws-srt use one socket"))
         }
     }
+}
+
+fn reject_empty_broker_urls(plan: &ListenPlan) -> Result<(), ListenError> {
+    if let Some(config) = &plan.mqtt
+        && config.broker_url.trim().is_empty()
+    {
+        return Err(ListenError::new("MQTT URL is empty"));
+    }
+    if let Some(config) = &plan.amqp
+        && config.broker_url.trim().is_empty()
+    {
+        return Err(ListenError::new("AMQP URL is empty"));
+    }
+    Ok(())
+}
+
+async fn start_brokers(
+    bound: &mut Bound,
+    server: &Arc<RpcServer>,
+    mqtt: Option<json_rpc_iot::MqttConfig>,
+    amqp: Option<json_rpc_iot::AmqpConfig>,
+) -> Result<(), ListenError> {
+    if let Some(config) = mqtt {
+        let running = json_rpc_iot::serve_mqtt(config, Arc::clone(server))
+            .await
+            .map_err(|error| ListenError::new(error.to_string()))?;
+        bound.brokers.push(running);
+    }
+    if let Some(config) = amqp {
+        let running = json_rpc_iot::serve_amqp(config, Arc::clone(server))
+            .await
+            .map_err(|error| ListenError::new(error.to_string()))?;
+        bound.brokers.push(running);
+    }
+    Ok(())
 }
 
 fn dccp_name_skipped(kind: TransportKind, message: &str) -> bool {
@@ -722,6 +799,8 @@ mod tests {
                 extras,
                 srt_passphrase: None,
                 shutdown_deadline: Duration::from_secs(5),
+                mqtt: None,
+                amqp: None,
             }
         }
 
@@ -772,6 +851,167 @@ mod tests {
                 Err(error) => error,
             };
             assert_eq!(error.to_string(), json_rpc_datagram::UDP_LITE_UNAVAILABLE);
+        }
+    }
+
+    mod broker {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use json_rpc_iot::{AmqpConfig, MqttConfig};
+        use json_rpc_server::RpcServer;
+
+        use super::super::{ListenPlan, listen, prepare_pem};
+        use crate::TransportKind;
+
+        fn loopback() -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        }
+
+        fn plan(
+            tcp: SocketAddr,
+            extras: Vec<(TransportKind, SocketAddr)>,
+            mqtt: Option<MqttConfig>,
+            amqp: Option<AmqpConfig>,
+        ) -> ListenPlan {
+            let address = loopback();
+            ListenPlan {
+                tcp,
+                udp: address,
+                tls: address,
+                quic: address,
+                extras,
+                srt_passphrase: None,
+                shutdown_deadline: Duration::from_secs(5),
+                mqtt,
+                amqp,
+            }
+        }
+
+        fn crypto() -> super::super::PreparedCrypto {
+            let identity =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            prepare_pem(
+                identity.cert.pem().as_bytes(),
+                identity.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap()
+        }
+
+        async fn reserved_tcp() -> SocketAddr {
+            let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            address
+        }
+
+        async fn refuse(plan: ListenPlan, tcp: SocketAddr) -> String {
+            let server = Arc::new(RpcServer::new());
+            let opened = Arc::new(AtomicUsize::new(0));
+            let flag = Arc::clone(&opened);
+            server.set_session_hooks(
+                move |_| {
+                    flag.fetch_add(1, Ordering::SeqCst);
+                },
+                |_| {},
+            );
+            let started = listen(server, plan, crypto()).await;
+            let error = match started {
+                Ok(handle) => {
+                    handle.close().await;
+                    panic!("broker listen kept the listeners");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(opened.load(Ordering::SeqCst), 0);
+            tokio::net::TcpListener::bind(tcp)
+                .await
+                .unwrap_or_else(|error| panic!("listener stayed up: {error}"));
+            error.to_string()
+        }
+
+        #[tokio::test]
+        async fn extras_broker_kind_is_not_a_bind_address() {
+            for kind in [
+                TransportKind::Mqtt,
+                TransportKind::Amqp,
+                TransportKind::WebSocketMqtt,
+                TransportKind::WebSocketAmqp,
+            ] {
+                let tcp = reserved_tcp().await;
+                let text = refuse(plan(tcp, vec![(kind, loopback())], None, None), tcp).await;
+                assert_eq!(
+                    text,
+                    format!("{kind:?} is a broker URL on ListenPlan, not a bind address")
+                );
+                assert!(!text.contains("gateway"), "{text}");
+            }
+        }
+
+        #[tokio::test]
+        async fn whitespace_mqtt_url_stops_listeners_without_a_session() {
+            let tcp = reserved_tcp().await;
+            let mqtt = MqttConfig {
+                broker_url: "   ".to_owned(),
+                ..MqttConfig::default()
+            };
+            let text = refuse(plan(tcp, Vec::new(), Some(mqtt), None), tcp).await;
+            assert_eq!(text, "MQTT URL is empty");
+            assert!(!text.contains("gateway"), "{text}");
+
+            let tcp = reserved_tcp().await;
+            let mqtt = MqttConfig {
+                broker_url: String::new(),
+                ..MqttConfig::default()
+            };
+            let amqp = AmqpConfig {
+                broker_url: "amqp://127.0.0.1:9/%2f".to_owned(),
+                ..AmqpConfig::default()
+            };
+            let text = refuse(plan(tcp, Vec::new(), Some(mqtt), Some(amqp)), tcp).await;
+            assert_eq!(text, "MQTT URL is empty");
+
+            let tcp = reserved_tcp().await;
+            let mqtt = MqttConfig {
+                broker_url: "mqtt://127.0.0.1:9".to_owned(),
+                ..MqttConfig::default()
+            };
+            let amqp = AmqpConfig {
+                broker_url: " \t ".to_owned(),
+                ..AmqpConfig::default()
+            };
+            let text = refuse(plan(tcp, Vec::new(), Some(mqtt), Some(amqp)), tcp).await;
+            assert_eq!(text, "AMQP URL is empty");
+        }
+
+        #[tokio::test]
+        #[cfg(not(feature = "mqtt"))]
+        async fn feature_off_returns_the_not_linked_text_and_stops_listeners() {
+            let tcp = reserved_tcp().await;
+            let mqtt = MqttConfig {
+                broker_url: "mqtt://127.0.0.1:9".to_owned(),
+                ..MqttConfig::default()
+            };
+            let text = refuse(plan(tcp, Vec::new(), Some(mqtt), None), tcp).await;
+            assert_eq!(text, json_rpc_iot::MQTT_NOT_LINKED);
+        }
+
+        #[tokio::test]
+        #[cfg(not(feature = "amqp"))]
+        async fn feature_off_amqp_returns_the_not_linked_text_and_stops_listeners() {
+            let tcp = reserved_tcp().await;
+            let amqp = AmqpConfig {
+                broker_url: "amqp://127.0.0.1:9/%2f".to_owned(),
+                ..AmqpConfig::default()
+            };
+            let text = refuse(plan(tcp, Vec::new(), None, Some(amqp)), tcp).await;
+            assert_eq!(text, json_rpc_iot::AMQP_NOT_LINKED);
         }
     }
 }

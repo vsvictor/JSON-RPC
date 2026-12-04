@@ -15,7 +15,7 @@ use crate::route::Router;
 use crate::wire::{self, Kind, SessionMeta};
 
 /// Broker settings for [`MqttClientTransport`] and [`WebSocketMqttClientTransport`].
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MqttConfig {
     /// `mqtt://` or `mqtts://`. Printed as `<redacted>`.
     pub broker_url: String,
@@ -922,13 +922,19 @@ mod tests {
         assert_eq!(decoded.kind, Kind::Open);
         assert!(decoded.payload.starts_with(b"WSU2"));
         assert_eq!(
-            decoded.payload.windows(4).filter(|window| *window == b"WSU2").count(),
+            decoded
+                .payload
+                .windows(4)
+                .filter(|window| *window == b"WSU2")
+                .count(),
             1
         );
         let raw = wire::decode_mqtt(&encode_open(false, &meta).unwrap()).unwrap();
         assert!(raw.payload.is_empty());
         assert!(!raw.payload.starts_with(b"WSU2"));
-        let beat = wire::decode_mqtt(&wire::encode_mqtt(b"", None, "", Kind::Heartbeat, &meta).unwrap()).unwrap();
+        let beat =
+            wire::decode_mqtt(&wire::encode_mqtt(b"", None, "", Kind::Heartbeat, &meta).unwrap())
+                .unwrap();
         assert!(beat.payload.is_empty());
 
         let note = br#"{"jsonrpc":"2.0","method":"events.event","params":{"n":1}}"#;

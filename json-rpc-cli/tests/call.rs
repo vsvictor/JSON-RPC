@@ -259,9 +259,9 @@ fn feature_gates_fail_before_a_socket() {
     let output = run(&["server", "mqtt"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("rumqttc is not linked; json-rpc-iot was built without feature mqtt"),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        "Mqtt is a broker URL on ListenPlan, not a bind address\n"
     );
 }
 

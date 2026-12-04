@@ -5,13 +5,13 @@
 
 #![cfg_attr(target_os = "ios", no_main)]
 
+#[cfg(all(not(target_os = "ios"), not(test)))]
+use std::process::ExitCode;
+use std::sync::Arc;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-#[cfg(all(not(target_os = "ios"), not(test)))]
-use std::process::ExitCode;
-use std::sync::Arc;
 
 use json_rpc::{
     CallEvent, Http1ClientTransport, Http3ClientTransport, ListenHandle, ListenPlan, RpcClient,
@@ -376,9 +376,16 @@ fn reject_gateway(kind: TransportKind) -> Result<(), String> {
         TransportKind::Mqtt
         | TransportKind::Amqp
         | TransportKind::WebSocketMqtt
-        | TransportKind::WebSocketAmqp => Err(format!("{kind:?} remains with the gateway")),
+        | TransportKind::WebSocketAmqp => Err(format!(
+            "{kind:?} is a broker URL on ListenPlan, not a bind address"
+        )),
         _ => Ok(()),
     }
+}
+
+fn screen_listen_kind(kind: TransportKind) -> Result<(), String> {
+    reject_gateway(kind)?;
+    refuse_before_socket(kind)
 }
 
 fn extra_kinds(kinds: &[TransportKind]) -> Vec<TransportKind> {
@@ -388,7 +395,14 @@ fn extra_kinds(kinds: &[TransportKind]) -> Vec<TransportKind> {
         .filter(|kind| {
             !matches!(
                 kind,
-                TransportKind::Tcp | TransportKind::Udp | TransportKind::Tls | TransportKind::Quic
+                TransportKind::Tcp
+                    | TransportKind::Udp
+                    | TransportKind::Tls
+                    | TransportKind::Quic
+                    | TransportKind::Mqtt
+                    | TransportKind::Amqp
+                    | TransportKind::WebSocketMqtt
+                    | TransportKind::WebSocketAmqp
             )
         })
         .collect()
@@ -401,8 +415,7 @@ async fn serve(kinds: Vec<TransportKind>, process: ProcessConfig) -> Result<(), 
         kinds
     };
     for kind in &selected {
-        refuse_before_socket(*kind)?;
-        reject_gateway(*kind)?;
+        screen_listen_kind(*kind)?;
     }
     let material = load_material(&process)?;
     let server = echo_server()?;
@@ -429,8 +442,7 @@ async fn serve(kinds: Vec<TransportKind>, process: ProcessConfig) -> Result<(), 
 
 async fn demo(process: ProcessConfig) -> Result<(), String> {
     for kind in &process.transports {
-        refuse_before_socket(*kind)?;
-        reject_gateway(*kind)?;
+        screen_listen_kind(*kind)?;
     }
     let material = load_material(&process)?;
     let server_name = tls_name(&process);
@@ -506,6 +518,8 @@ async fn start_listen(
             .collect(),
         srt_passphrase: srt_passphrase(),
         shutdown_deadline: Duration::from_secs(5),
+        mqtt: None,
+        amqp: None,
     };
     listen(Arc::clone(server), plan, crypto)
         .await
@@ -943,6 +957,47 @@ where
 
 fn show(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod broker_plan {
+    use json_rpc::TransportKind;
+
+    #[test]
+    fn broker_kinds_are_rejected_before_listen_and_stay_out_of_extras() {
+        for kind in [
+            TransportKind::Mqtt,
+            TransportKind::Amqp,
+            TransportKind::WebSocketMqtt,
+            TransportKind::WebSocketAmqp,
+        ] {
+            let error = super::screen_listen_kind(kind).unwrap_err();
+            assert_eq!(
+                error,
+                format!("{kind:?} is a broker URL on ListenPlan, not a bind address")
+            );
+            assert!(!error.contains("gateway"));
+        }
+        #[cfg(not(feature = "mqtt"))]
+        {
+            let error = super::refuse_before_socket(TransportKind::Mqtt).unwrap_err();
+            assert_eq!(error, json_rpc::MQTT_NOT_LINKED);
+        }
+        #[cfg(not(feature = "amqp"))]
+        {
+            let error = super::refuse_before_socket(TransportKind::Amqp).unwrap_err();
+            assert_eq!(error, json_rpc::AMQP_NOT_LINKED);
+        }
+        let extras = super::extra_kinds(&[
+            TransportKind::Tcp,
+            TransportKind::Mqtt,
+            TransportKind::Http1,
+            TransportKind::Amqp,
+            TransportKind::WebSocketMqtt,
+            TransportKind::WebSocketAmqp,
+        ]);
+        assert_eq!(extras, vec![TransportKind::Http1]);
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,12 @@ license.workspace = true
 publish.workspace = true
 description = "Backend assembly."
 
+[features]
+# Live MQTT broker server. Off unless this feature is selected.
+mqtt = ["json-rpc-runtime/mqtt"]
+# Live AMQP broker server. Off unless this feature is selected.
+amqp = ["json-rpc-runtime/amqp"]
+
 [dependencies]
 json-rpc-core = { path = "../json-rpc-core" }
 json-rpc-gateway = { path = "../json-rpc-gateway" }

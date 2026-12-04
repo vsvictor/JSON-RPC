@@ -9,6 +9,10 @@ description = "Dispatcher orchestration and health."
 [features]
 # Live libsrt listeners. Off unless this feature is selected.
 srt = ["json-rpc-datagram/srt", "json-rpc-websockets/srt"]
+# Live MQTT broker server. Off unless this feature is selected.
+mqtt = ["json-rpc-iot/mqtt"]
+# Live AMQP broker server. Off unless this feature is selected.
+amqp = ["json-rpc-iot/amqp"]
 
 [dependencies]
 json-rpc-core = { path = "../json-rpc-core" }

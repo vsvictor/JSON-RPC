@@ -12,12 +12,13 @@ pub use json_rpc_datagram::{
     WsUdpLiteClientTransport, srt_unavailable,
 };
 pub use json_rpc_iot::{
-    AMQP_NOT_LINKED, CoapClientTransport, MQTT_NOT_LINKED, WebSocketCoapClientTransport,
+    AMQP_NOT_LINKED, AmqpConfig, CoapClientTransport, MQTT_NOT_LINKED, MqttConfig,
+    WebSocketCoapClientTransport,
 };
 #[cfg(feature = "amqp")]
-pub use json_rpc_iot::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
+pub use json_rpc_iot::{AmqpClientTransport, WebSocketAmqpClientTransport};
 #[cfg(feature = "mqtt")]
-pub use json_rpc_iot::{MqttClientTransport, MqttConfig, WebSocketMqttClientTransport};
+pub use json_rpc_iot::{MqttClientTransport, WebSocketMqttClientTransport};
 pub use json_rpc_quic::{
     H3_ALPN, Http3ClientTransport, QUIC_ALPN, QuicClientTransport, QuicClientTrust, QuicProfile,
     WS_QUIC_ALPN, apply_quic_profile,

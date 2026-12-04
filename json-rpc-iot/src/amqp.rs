@@ -17,7 +17,7 @@ use crate::wire::{self, Kind, SessionMeta};
 const DEFAULT_URL: &str = "amqp://guest:guest@127.0.0.1:5672/%2f";
 
 /// Broker settings for [`AmqpClientTransport`] and [`WebSocketAmqpClientTransport`].
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AmqpConfig {
     /// `amqp://` or `amqps://`. Printed as `<redacted>`.
     /// Empty selects `amqp://guest:guest@127.0.0.1:5672/%2f`.
@@ -1016,7 +1016,13 @@ mod tests {
         };
         let open = open_publication(&meta, Kind::Open, true).unwrap();
         assert!(open.body.starts_with(b"WSU2"));
-        assert_eq!(open.body.windows(4).filter(|window| *window == b"WSU2").count(), 1);
+        assert_eq!(
+            open.body
+                .windows(4)
+                .filter(|window| *window == b"WSU2")
+                .count(),
+            1
+        );
         let raw = open_publication(&meta, Kind::Open, false).unwrap();
         assert!(raw.body.is_empty());
         assert!(!raw.body.starts_with(b"WSU2"));

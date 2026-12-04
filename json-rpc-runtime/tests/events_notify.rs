@@ -16,14 +16,9 @@ async fn session_closed_removes_the_event_recipient() {
     let server = Arc::new(RpcServer::new());
     let events = EventServer::with_default_capacity(Arc::new(AllowAllEvents));
     let publisher = events.connect();
-    let handle = listen_with_events(
-        Arc::clone(&server),
-        plan(),
-        crypto(),
-        events.clone(),
-    )
-    .await
-    .expect("listen");
+    let handle = listen_with_events(Arc::clone(&server), plan(), crypto(), events.clone())
+        .await
+        .expect("listen");
     let mut stream = TcpStream::connect(handle.tcp_addr()).await.expect("tcp");
     let id = wait_session(&server).await;
 
@@ -118,6 +113,8 @@ fn plan() -> ListenPlan {
         extras: Vec::new(),
         srt_passphrase: None,
         shutdown_deadline: Duration::from_secs(5),
+        mqtt: None,
+        amqp: None,
     }
 }
 

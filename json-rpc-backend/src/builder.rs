@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use json_rpc_runtime::{ListenHandle, ListenPlan, TransportKind};
+use json_rpc_runtime::{AmqpConfig, ListenHandle, ListenPlan, MqttConfig, TransportKind};
 use json_rpc_server::{BoxedPlugin, FromSettings, Maintenance, RpcServer, ServerPlugin};
 
 const DEFAULT_INSTANCE_ID: &str = "json-rpc-backend";
@@ -30,12 +30,14 @@ const READ_KEYS: &[&str] = &[
     "BACKEND_ID",
 ];
 
-const GATEWAY_KEYS: &[&str] = &[
+const BROKER_PORT_KEYS: &[&str] = &[
     "BACKEND_MQTT_PORT",
     "BACKEND_AMQP_PORT",
     "BACKEND_WS_MQTT_PORT",
     "BACKEND_WS_AMQP_PORT",
 ];
+
+const BROKER_URL_KEYS: &[&str] = &["BACKEND_MQTT_URL", "BACKEND_AMQP_URL"];
 
 const SRT_PASSPHRASE_LEN: &str = "SRT passphrase must be 10 to 79 bytes and contain no NUL";
 const SRT_PASSPHRASE_REQUIRES: &str = "SRT passphrase requires an srt or ws-srt listener";
@@ -85,6 +87,8 @@ pub struct BackendBuilder {
     plugins: Vec<BoxedPlugin>,
     extras: Vec<(TransportKind, u16)>,
     srt_passphrase: Option<String>,
+    mqtt_url: Option<String>,
+    amqp_url: Option<String>,
     loaded: Option<HashMap<String, String>>,
 }
 
@@ -113,6 +117,8 @@ impl BackendBuilder {
             plugins: Vec::new(),
             extras: Vec::new(),
             srt_passphrase: None,
+            mqtt_url: None,
+            amqp_url: None,
             loaded: None,
         }
     }
@@ -133,15 +139,17 @@ impl BackendBuilder {
     /// `8443` until `BACKEND_TLS_PORT`. QUIC stays `8443` until `BACKEND_QUIC_PORT`.
     /// A listener key stores that kind and port. `BACKEND_SRT_PASSPHRASE` stores
     /// the passphrase. `BACKEND_MQTT_PORT`, `BACKEND_AMQP_PORT`,
-    /// `BACKEND_WS_MQTT_PORT`, and `BACKEND_WS_AMQP_PORT` stay with the gateway.
-    /// An unknown key, including `BACKEND_NOT_A_LISTENER`, is ignored.
+    /// `BACKEND_WS_MQTT_PORT`, and `BACKEND_WS_AMQP_PORT` are a port, not a
+    /// broker URL. `BACKEND_MQTT_URL` and `BACKEND_AMQP_URL` fill the listen
+    /// plan. A missing URL leaves that server off. An unknown key, including
+    /// `BACKEND_NOT_A_LISTENER`, is ignored.
     ///
     /// # Errors
     ///
-    /// A read key, a listener key, the SRT passphrase, or a gateway key has an
-    /// empty value, a value of only spaces, or a non-Unicode value.
-    /// `BACKEND_BIND` is not an IP address. A port is not a whole `u16`. A set,
-    /// non-empty gateway port remains with the gateway.
+    /// A read key, a listener key, the SRT passphrase, a broker port, or a
+    /// broker URL has an empty value, a value of only spaces, or a non-Unicode
+    /// value. `BACKEND_BIND` is not an IP address. A port is not a whole `u16`.
+    /// A set broker port is not a broker URL.
     pub fn from_env_pairs<I, K, V>(pairs: I) -> Result<Self, BackendError>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -155,10 +163,11 @@ impl BackendBuilder {
                 continue;
             };
             let read = READ_KEYS.contains(&key);
-            let gateway = GATEWAY_KEYS.contains(&key);
+            let broker_port = BROKER_PORT_KEYS.contains(&key);
+            let broker_url = BROKER_URL_KEYS.contains(&key);
             let listener = extra_kind(key);
             let passphrase = key == "BACKEND_SRT_PASSPHRASE";
-            if !read && !gateway && listener.is_none() && !passphrase {
+            if !read && !broker_port && !broker_url && listener.is_none() && !passphrase {
                 continue;
             }
             let Some(text) = value.as_ref().to_str() else {
@@ -168,8 +177,18 @@ impl BackendBuilder {
             if text.is_empty() {
                 return Err(BackendError::new(format!("{key} is empty")));
             }
-            if gateway {
-                return Err(BackendError::new(format!("{key} remains with the gateway")));
+            if broker_port {
+                return Err(BackendError::new(format!(
+                    "{key} is a port, not a broker URL"
+                )));
+            }
+            if broker_url {
+                match key {
+                    "BACKEND_MQTT_URL" => builder.mqtt_url = Some(text.to_owned()),
+                    "BACKEND_AMQP_URL" => builder.amqp_url = Some(text.to_owned()),
+                    _ => {}
+                }
+                continue;
             }
             if let Some(kind) = listener {
                 builder.extras.push((kind, parse_port(key, text)?));
@@ -452,6 +471,14 @@ impl BackendBuilder {
                 .collect(),
             srt_passphrase: self.srt_passphrase,
             shutdown_deadline: Duration::from_secs(5),
+            mqtt: self.mqtt_url.map(|broker_url| MqttConfig {
+                broker_url,
+                ..MqttConfig::default()
+            }),
+            amqp: self.amqp_url.map(|broker_url| AmqpConfig {
+                broker_url,
+                ..AmqpConfig::default()
+            }),
         };
         let listener = json_rpc_runtime::listen(std::sync::Arc::new(server), plan, crypto)
             .await
@@ -485,7 +512,7 @@ impl BackendBuilder {
                 | TransportKind::WebSocketMqtt
                 | TransportKind::WebSocketAmqp => {
                     return Err(BackendError::new(format!(
-                        "{kind:?} remains with the gateway"
+                        "{kind:?} is a broker URL on ListenPlan, not a bind address"
                     )));
                 }
                 _ => {}
@@ -898,6 +925,8 @@ impl std::fmt::Debug for BackendBuilder {
             .field("plugins", &self.plugins.len())
             .field("extras", &self.extras)
             .field("srt_passphrase", &self.srt_passphrase.is_some())
+            .field("mqtt_url", &self.mqtt_url.as_ref().map(|_| "<redacted>"))
+            .field("amqp_url", &self.amqp_url.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -962,7 +991,7 @@ mod tests {
     };
 
     use json_rpc_client::RpcClient;
-    use json_rpc_runtime::TransportKind;
+    use json_rpc_runtime::{MqttConfig, TransportKind};
     use json_rpc_server::{
         BoxedPlugin, FromSettings, PluginError, PluginHandle, RpcServer, ServerPlugin,
     };
@@ -990,11 +1019,18 @@ mod tests {
     }
 
     #[test]
-    fn mqtt_port_remains_with_the_gateway() {
-        let error = BackendBuilder::from_env_pairs([("BACKEND_MQTT_PORT", "1883")]).unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("BACKEND_MQTT_PORT"));
-        assert!(text.contains("gateway"));
+    fn mqtt_port_is_not_a_broker_url() {
+        for key in [
+            "BACKEND_MQTT_PORT",
+            "BACKEND_AMQP_PORT",
+            "BACKEND_WS_MQTT_PORT",
+            "BACKEND_WS_AMQP_PORT",
+        ] {
+            let error = BackendBuilder::from_env_pairs([(key, "1883")]).unwrap_err();
+            let text = error.to_string();
+            assert_eq!(text, format!("{key} is a port, not a broker URL"));
+            assert!(!text.contains("gateway"), "{text}");
+        }
     }
 
     #[test]
@@ -1026,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn coap_ports_are_listeners_and_mqtt_stays_with_the_gateway() {
+    fn coap_ports_are_listeners_and_mqtt_port_is_not_a_url() {
         let builder = BackendBuilder::from_env_pairs([
             ("BACKEND_COAP_PORT", "5683"),
             ("BACKEND_WS_COAP_PORT", "5684"),
@@ -1040,7 +1076,53 @@ mod tests {
         );
 
         let error = BackendBuilder::from_env_pairs([("BACKEND_MQTT_PORT", "1883")]).unwrap_err();
-        assert!(error.to_string().contains("gateway"));
+        let text = error.to_string();
+        assert!(text.contains("BACKEND_MQTT_PORT"), "{text}");
+        assert!(!text.contains("gateway"), "{text}");
+        assert_eq!(text, "BACKEND_MQTT_PORT is a port, not a broker URL");
+    }
+
+    #[test]
+    fn broker_url_spaces_are_empty_and_a_missing_key_starts_nothing() {
+        let error = BackendBuilder::from_env_pairs([("BACKEND_MQTT_URL", "   ")]).unwrap_err();
+        assert_eq!(error.to_string(), "BACKEND_MQTT_URL is empty");
+        let error = BackendBuilder::from_env_pairs([("BACKEND_AMQP_URL", " \t ")]).unwrap_err();
+        assert_eq!(error.to_string(), "BACKEND_AMQP_URL is empty");
+
+        let builder = BackendBuilder::from_env_pairs([("BACKEND_ID", "edge")]).unwrap();
+        assert!(builder.mqtt_url.is_none());
+        assert!(builder.amqp_url.is_none());
+        let text = format!("{builder:?}");
+        assert!(!text.contains("127.0.0.1:1883"), "{text}");
+        assert!(!text.contains("guest"), "{text}");
+        assert!(!text.contains("mqtt://"), "{text}");
+        assert!(!text.contains("amqp://"), "{text}");
+
+        let builder = BackendBuilder::from_env_pairs([(
+            "BACKEND_MQTT_URL",
+            "mqtt://user:secret@broker.example:9",
+        )])
+        .unwrap();
+        assert_eq!(
+            builder.mqtt_url.as_deref(),
+            Some("mqtt://user:secret@broker.example:9")
+        );
+        assert!(builder.amqp_url.is_none());
+        let text = format!("{builder:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("mqtt://"), "{text}");
+        assert!(!text.contains("broker.example"), "{text}");
+        let config = MqttConfig {
+            broker_url: builder.mqtt_url.clone().unwrap(),
+            ..MqttConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(!rendered.contains("mqtt://"), "{rendered}");
+        assert!(!rendered.contains("broker.example"), "{rendered}");
+        assert!(!rendered.contains("guest"), "{rendered}");
     }
 
     #[test]

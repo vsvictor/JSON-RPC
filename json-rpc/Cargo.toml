@@ -9,8 +9,8 @@ description = "Public facade."
 [features]
 srt = ["json-rpc-datagram/srt", "json-rpc-websockets/srt", "json-rpc-runtime/srt"]
 srt-bonding = ["srt", "json-rpc-datagram/srt-bonding"]
-mqtt = ["json-rpc-iot/mqtt", "dep:rumqttc"]
-amqp = ["json-rpc-iot/amqp", "dep:lapin", "dep:futures-util"]
+mqtt = ["json-rpc-iot/mqtt", "json-rpc-runtime/mqtt", "dep:rumqttc"]
+amqp = ["json-rpc-iot/amqp", "json-rpc-runtime/amqp", "dep:lapin", "dep:futures-util"]
 
 [dependencies]
 json-rpc-core = { path = "../json-rpc-core" }

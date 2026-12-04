@@ -2,7 +2,7 @@
 //!
 //! `JSON_RPC_MQTT_URL` and `JSON_RPC_AMQP_URL` name the brokers. The process
 //! prints `ready` after both servers are subscribed. `json-rpc-cli server`
-//! still leaves these catalog names with the gateway.
+//! does not turn `mqtt` or `amqp` into one of these URLs.
 //!
 //! ```text
 //! cargo run -p json-rpc --example broker_hold --features mqtt,amqp
