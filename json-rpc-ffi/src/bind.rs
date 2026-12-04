@@ -365,51 +365,6 @@ fn tls_config(alpn: &[u8], ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, B
     Ok(Arc::new(config))
 }
 
-fn build_quic_endpoint(alpn: &[u8], ca_pem: &[u8]) -> Result<quinn::Endpoint, BindingError> {
-    let mut roots = rustls::RootCertStore::empty();
-    let mut count = 0_usize;
-    for item in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = item.map_err(|error| BindingError::FfiError(error.to_string()))?;
-        roots
-            .add(cert)
-            .map_err(|error| BindingError::FfiError(error.to_string()))?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(BindingError::FfiError("empty PEM".to_owned()));
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| BindingError::FfiError(error.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![alpn.to_vec()];
-    let mut endpoint_config = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    json_rpc::apply_quic_profile(
-        &mut endpoint_config,
-        &mut transport,
-        &json_rpc::QuicProfile::default(),
-    )
-    .map_err(|error| BindingError::FfiError(error.to_string()))?;
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|error| BindingError::FfiError(error.to_string()))?;
-    let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
-    client_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime()
-        .ok_or_else(|| BindingError::FfiError("quic runtime is missing".to_owned()))?;
-    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|error| BindingError::FfiError(error.to_string()))?;
-    socket
-        .set_nonblocking(true)
-        .map_err(|error| BindingError::FfiError(error.to_string()))?;
-    let mut endpoint = quinn::Endpoint::new(endpoint_config, None, socket, runtime)
-        .map_err(|error| BindingError::FfiError(error.to_string()))?;
-    endpoint.set_default_client_config(client_config);
-    Ok(endpoint)
-}
-
 enum QuicFamily {
     Quic,
     Http3,
@@ -454,7 +409,13 @@ fn connect_quic_family(
     let address = resolve(&host, port)?;
     let server_name = host;
     open_slot(async move {
-        let endpoint = build_quic_endpoint(alpn, &pem)?;
+        let mut trust = json_rpc::QuicClientTrust::new();
+        trust
+            .replace_roots(&pem)
+            .map_err(|error| BindingError::FfiError(error.to_string()))?;
+        let (endpoint, _report) = trust
+            .endpoint(alpn, &json_rpc::QuicProfile::default())
+            .map_err(|error| BindingError::FfiError(error.to_string()))?;
         match family {
             QuicFamily::Quic => {
                 let transport =

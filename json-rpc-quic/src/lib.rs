@@ -6,6 +6,7 @@
 //! [`apply_quic_profile`] runs before [`quinn::Endpoint::new`].
 
 pub mod client;
+mod client_trust;
 mod http_json;
 mod identity;
 mod profile;
@@ -34,6 +35,7 @@ pub const CONTROL_PONG: &[u8] = b"#json-rpc-control-pong";
 
 pub use client::transports::http3::Http3ClientTransport;
 pub use client::transports::quic::QuicClientTransport;
+pub use client_trust::QuicClientTrust;
 pub use identity::{
     QuicIdentity, QuicPemError, quic_endpoint, quic_endpoint_with_alpn, quic_identity_from_pem,
 };

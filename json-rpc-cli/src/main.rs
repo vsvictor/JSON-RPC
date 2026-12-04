@@ -14,11 +14,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use json_rpc::{
-    CallEvent, Http1ClientTransport, Http3ClientTransport, ListenHandle, ListenPlan, QuicProfile,
-    RpcClient, RpcClientConfig, RpcClientTransport, RpcServer, TcpClientTransport,
-    TlsClientTransport, TransportKind, WsHttp1ClientTransport, WsHttp3ClientTransport,
-    WsQuicClientTransport, WsTcpClientTransport, WsTlsClientTransport, apply_quic_profile, listen,
-    prepare_pem,
+    CallEvent, Http1ClientTransport, Http3ClientTransport, ListenHandle, ListenPlan, RpcClient,
+    RpcClientConfig, RpcClientTransport, RpcServer, TcpClientTransport, TlsClientTransport,
+    TransportKind, WsHttp1ClientTransport, WsHttp3ClientTransport, WsQuicClientTransport,
+    WsTcpClientTransport, WsTlsClientTransport, listen, prepare_pem,
 };
 use json_rpc_config::ProcessConfig;
 use rustls::pki_types::CertificateDer;
@@ -690,28 +689,28 @@ async fn connect_transport(
             .await
         }
         TransportKind::Quic => {
-            let endpoint = quic_endpoint(json_rpc::QUIC_ALPN, &ca_bytes(process, material)?)?;
+            let endpoint = open_quic(json_rpc::QUIC_ALPN, &ca_bytes(process, material)?)?;
             let transport = json_rpc::QuicClientTransport::connect(endpoint, address, server_name)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await
         }
         TransportKind::Http3 => {
-            let endpoint = quic_endpoint(json_rpc::H3_ALPN, &ca_bytes(process, material)?)?;
+            let endpoint = open_quic(json_rpc::H3_ALPN, &ca_bytes(process, material)?)?;
             let transport = Http3ClientTransport::connect(&endpoint, address, server_name)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await
         }
         TransportKind::WebSocketQuic => {
-            let endpoint = quic_endpoint(json_rpc::WS_QUIC_ALPN, &ca_bytes(process, material)?)?;
+            let endpoint = open_quic(json_rpc::WS_QUIC_ALPN, &ca_bytes(process, material)?)?;
             let transport = WsQuicClientTransport::connect(&endpoint, address, server_name)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await
         }
         TransportKind::WebSocketHttp3 => {
-            let endpoint = quic_endpoint(json_rpc::H3_ALPN, &ca_bytes(process, material)?)?;
+            let endpoint = open_quic(json_rpc::H3_ALPN, &ca_bytes(process, material)?)?;
             let transport = WsHttp3ClientTransport::connect(&endpoint, address, server_name)
                 .await
                 .map_err(show)?;
@@ -879,45 +878,12 @@ fn tls_config(alpn: &[u8], ca_pem: &[u8]) -> Result<rustls::ClientConfig, String
     Ok(config)
 }
 
-fn quic_endpoint(alpn: &[u8], ca_pem: &[u8]) -> Result<quinn::Endpoint, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let mut count = 0_usize;
-    for item in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = item.map_err(|error| error.to_string())?;
-        roots.add(cert).map_err(|error| error.to_string())?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err("empty PEM".to_owned());
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| error.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![alpn.to_vec()];
-    let mut endpoint_config = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(
-        &mut endpoint_config,
-        &mut transport,
-        &QuicProfile::default(),
-    )
-    .map_err(|error| error.to_string())?;
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|error| error.to_string())?;
-    let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
-    client_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().ok_or_else(|| "quic runtime is missing".to_owned())?;
-    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|error| error.to_string())?;
-    socket
-        .set_nonblocking(true)
-        .map_err(|error| error.to_string())?;
-    let mut endpoint = quinn::Endpoint::new(endpoint_config, None, socket, runtime)
-        .map_err(|error| error.to_string())?;
-    endpoint.set_default_client_config(client_config);
+fn open_quic(alpn: &[u8], ca_pem: &[u8]) -> Result<quinn::Endpoint, String> {
+    let mut trust = json_rpc::QuicClientTrust::new();
+    trust.replace_roots(ca_pem).map_err(show)?;
+    let (endpoint, _report) = trust
+        .endpoint(alpn, &json_rpc::QuicProfile::default())
+        .map_err(show)?;
     Ok(endpoint)
 }
 
