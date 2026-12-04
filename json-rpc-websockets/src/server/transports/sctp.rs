@@ -14,7 +14,10 @@ use std::{
 };
 
 use json_rpc_tcp::{SctpListener, drive_framed};
-use json_rpc_transport::{CancellationToken, JsonRpcProtocol, SessionProtocol, TransportContext};
+use json_rpc_transport::{
+    AcceptHook, CancellationToken, JsonRpcProtocol, SessionProtocol, SessionSet, TransportContext,
+    spawn_session,
+};
 use tokio::task::JoinHandle;
 
 use crate::envelope::EnvelopeCodec;
@@ -36,6 +39,11 @@ impl RunningSctp {
     pub async fn shutdown(self) {
         self.inner.shutdown().await;
     }
+
+    /// How long [`Self::shutdown`] waits before it aborts open associations.
+    pub fn set_shutdown_deadline(&mut self, deadline: std::time::Duration) {
+        self.inner.set_shutdown_deadline(deadline);
+    }
 }
 
 /// A running `ws-sctp` listener.
@@ -53,6 +61,11 @@ impl RunningWsSctp {
     pub async fn shutdown(self) {
         self.inner.shutdown().await;
     }
+
+    /// How long [`Self::shutdown`] waits before it aborts open associations.
+    pub fn set_shutdown_deadline(&mut self, deadline: std::time::Duration) {
+        self.inner.set_shutdown_deadline(deadline);
+    }
 }
 
 /// Accept `sctp` sessions until [`RunningSctp::shutdown`].
@@ -62,8 +75,20 @@ pub fn serve_sctp<P>(listener: SctpListener, protocol: Arc<P>) -> RunningSctp
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
+    serve_sctp_with_hook(listener, protocol, AcceptHook::empty())
+}
+
+/// [`serve_sctp`] with an accept hook. The hook runs after the association is accepted.
+pub fn serve_sctp_with_hook<P>(
+    listener: SctpListener,
+    protocol: Arc<P>,
+    hook: AcceptHook,
+) -> RunningSctp
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
     RunningSctp {
-        inner: spawn(listener, protocol, "sctp", Frame::Raw),
+        inner: spawn(listener, protocol, "sctp", Frame::Raw, hook),
     }
 }
 
@@ -74,8 +99,20 @@ pub fn serve_ws_sctp<P>(listener: SctpListener, protocol: Arc<P>) -> RunningWsSc
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
+    serve_ws_sctp_with_hook(listener, protocol, AcceptHook::empty())
+}
+
+/// [`serve_ws_sctp`] with an accept hook. The hook runs after the association is accepted.
+pub fn serve_ws_sctp_with_hook<P>(
+    listener: SctpListener,
+    protocol: Arc<P>,
+    hook: AcceptHook,
+) -> RunningWsSctp
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
     RunningWsSctp {
-        inner: spawn(listener, protocol, "ws-sctp", Frame::WebSocket),
+        inner: spawn(listener, protocol, "ws-sctp", Frame::WebSocket, hook),
     }
 }
 
@@ -85,17 +122,25 @@ enum Frame {
     WebSocket,
 }
 
-fn spawn<P>(listener: SctpListener, protocol: Arc<P>, name: &'static str, frame: Frame) -> RunningWs
+fn spawn<P>(
+    listener: SctpListener,
+    protocol: Arc<P>,
+    name: &'static str,
+    frame: Frame,
+    hook: AcceptHook,
+) -> RunningWs
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
     let local_addr = listener.local_addr();
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_loop(listener, protocol, task_stop, name, frame).await;
+        accept_loop(listener, protocol, task_stop, name, frame, hook, task_sessions).await;
     });
-    RunningWs::start(local_addr, stop, task)
+    RunningWs::start(local_addr, stop, task, sessions)
 }
 
 async fn accept_loop<P>(
@@ -104,6 +149,8 @@ async fn accept_loop<P>(
     stop: CancellationToken,
     name: &'static str,
     frame: Frame,
+    hook: AcceptHook,
+    sessions: SessionSet,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
@@ -119,6 +166,13 @@ async fn accept_loop<P>(
         let Ok(stream) = accepted else {
             break;
         };
+        let lease = match hook.lease() {
+            Ok(lease) => lease,
+            Err(_) => {
+                drop(stream);
+                continue;
+            }
+        };
         let (read, write) = stream.into_split();
         let protocol = Arc::clone(&protocol);
         let stop = stop.clone();
@@ -127,7 +181,8 @@ async fn accept_loop<P>(
             transport: name.to_owned(),
             connection_id: format!("{name}-{id}"),
         };
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
+            let _lease = lease;
             match frame {
                 Frame::Raw => {
                     drive_framed(

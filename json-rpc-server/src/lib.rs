@@ -231,6 +231,7 @@ struct State {
     sessions: Mutex<HashMap<String, SessionState>>,
     stateless_inflight: Mutex<HashSet<RpcId>>,
     permits: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
     /// Streams that have reserved a slot. The lock is not held across `.await`.
     stream_count: Mutex<usize>,
     limits: ServerLimits,
@@ -276,6 +277,7 @@ impl RpcServer {
                 sessions: Mutex::new(HashMap::new()),
                 stateless_inflight: Mutex::new(HashSet::new()),
                 permits: Arc::new(Semaphore::new(limits.max_concurrent_requests)),
+                connections: Arc::new(Semaphore::new(limits.max_connections)),
                 stream_count: Mutex::new(0),
                 limits,
             }),
@@ -290,6 +292,13 @@ impl RpcServer {
     /// Limits captured at construction.
     pub fn limits(&self) -> &ServerLimits {
         &self.state.limits
+    }
+
+    /// Connection ids that currently have an open session.
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = lock(&self.state.sessions).keys().cloned().collect();
+        ids.sort();
+        ids
     }
 
     /// Allows dialect `"3.0"` for new sessions and for calls without a session.
@@ -1148,6 +1157,16 @@ impl JsonRpcProtocol for RpcServer {
         // A fresh namespace for this call. `on_session` is what passes
         // `connection_id`, so two unary HTTP posts do not share the cache.
         Box::pin(async move { self.dispatch(input, scope, None).await.map(Bytes::from) })
+    }
+
+    fn try_admit(&self) -> Option<json_rpc_transport::AssociationPermit> {
+        match self.state.connections.clone().try_acquire_owned() {
+            Ok(permit) => Some(json_rpc_transport::AssociationPermit::hold(permit)),
+            Err(error) => {
+                tracing::debug!(%error, "association refused");
+                None
+            }
+        }
     }
 
     fn session_opened(&self, context: &TransportContext) {

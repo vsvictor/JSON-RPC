@@ -9,4 +9,4 @@ description = "Client and server transport contracts."
 [dependencies]
 bytes = "1"
 json-rpc-core = { path = "../json-rpc-core" }
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

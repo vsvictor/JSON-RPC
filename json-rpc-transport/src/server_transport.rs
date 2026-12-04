@@ -29,6 +29,15 @@ pub trait JsonRpcProtocol: Send + Sync + 'static {
         self.handle_message(input)
     }
 
+    /// Reserve one association. `None` refuses. The default holds no slot.
+    ///
+    /// A transport calls this immediately before [`session_opened`](Self::session_opened)
+    /// of that same new association. Dropping the permit releases the slot.
+    /// There is no second release.
+    fn try_admit(&self) -> Option<crate::AssociationPermit> {
+        Some(crate::AssociationPermit::vacant())
+    }
+
     /// Captures the dialect flag for `context.connection_id`.
     ///
     /// A later change of that flag does not rewrite this session.
@@ -56,7 +65,9 @@ pub struct TransportContext {
 /// A struct literal has to name every field, or end with `..Default::default()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerLimits {
-    /// Accepted connections. Stored for the transport. The dispatcher does not apply it.
+    /// Accepted associations for every listener of one server.
+    ///
+    /// Admission reads this budget. `handle_message` does not.
     pub max_connections: usize,
     /// In-flight calls, including notifications.
     pub max_concurrent_requests: usize,

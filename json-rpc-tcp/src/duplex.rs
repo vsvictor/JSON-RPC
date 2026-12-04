@@ -12,14 +12,16 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use bytes::Bytes;
 use json_rpc_core::{MAX_MESSAGE_BYTES, RpcId};
 use json_rpc_transport::{
-    CancellationToken, ClientTransportFuture, ControlFuture, Egress, ExchangeFuture, FrameBoundary,
-    JsonRpcProtocol, LineFraming, MessageFlow, RpcClientTransport, STREAM_BUFFER, SessionProtocol,
-    StreamFraming, TransportContext, TransportError,
+    AdmittedSession, AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture,
+    Egress, ExchangeFuture, FrameBoundary, JsonRpcProtocol, LineFraming, MessageFlow,
+    RpcClientTransport, SHUTDOWN_DEADLINE, STREAM_BUFFER, SessionProtocol, SessionSet,
+    StreamFraming, TransportContext, TransportError, shutdown_listener, spawn_session,
 };
 use serde_json::Value;
 use tokio::{
@@ -180,6 +182,8 @@ pub struct RunningTcp {
     local_addr: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
 }
 
 impl RunningTcp {
@@ -188,12 +192,36 @@ impl RunningTcp {
         self.local_addr
     }
 
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     /// Stop accepting and wait until open connections finish their close.
-    pub async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    ///
+    /// The wait is at most the deadline set on this listener, or five seconds.
+    pub async fn shutdown(self) {
+        let deadline = self.deadline;
+        self.shutdown_within(deadline).await;
+    }
+
+    /// [`Self::shutdown`] with `deadline` instead of the stored one.
+    pub async fn shutdown_within(mut self, deadline: Duration) {
+        let stop = self.stop.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
+    }
+
+    /// Hold `permit` on a task that never reads the stop token.
+    ///
+    /// [`Self::shutdown`] aborts that task. The permit drops with it.
+    pub fn spawn_unpolled(&self, permit: AssociationPermit) {
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            std::future::pending::<()>().await;
+        });
+        self.sessions.track(&handle);
     }
 }
 
@@ -231,13 +259,26 @@ where
     )?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_loop(listener, protocol, framing, handshake, transport, task_stop).await;
+        accept_loop(
+            listener,
+            protocol,
+            framing,
+            handshake,
+            transport,
+            task_stop,
+            task_sessions,
+        )
+        .await;
     });
     Ok(RunningTcp {
         local_addr,
         stop,
         task: Some(task),
+        sessions,
+        deadline: SHUTDOWN_DEADLINE,
     })
 }
 
@@ -454,6 +495,7 @@ async fn accept_loop<P, F, H>(
     handshake: H,
     transport: &'static str,
     stop: CancellationToken,
+    sessions: SessionSet,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
     F: ConnectionFraming,
@@ -476,7 +518,7 @@ async fn accept_loop<P, F, H>(
         let handshake = handshake.clone();
         let stop = stop.clone();
         let id = connections.fetch_add(1, Ordering::Relaxed);
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
             let Ok(io) = handshake.handshake(stream).await else {
                 return;
             };
@@ -527,7 +569,9 @@ async fn drive_connection<R, W, F, P>(
     F: ConnectionFraming,
     P: SessionProtocol + JsonRpcProtocol,
 {
-    protocol.session_opened(&context);
+    let Some(_admitted) = AdmittedSession::open(Arc::clone(&protocol), context.clone()) else {
+        return;
+    };
     let local = CancellationToken::new();
     let (outgoing, incoming) = mpsc::channel(STREAM_BUFFER);
     let writer_framing = framing.clone();
@@ -535,19 +579,27 @@ async fn drive_connection<R, W, F, P>(
     let writer = tokio::spawn(async move {
         write_loop(write, incoming, writer_framing, writer_stop).await;
     });
+    let mut writer = AbortOnDrop(writer);
     server_read_loop(
         read,
         framing,
         Arc::clone(&protocol),
-        context.clone(),
+        context,
         outgoing,
         local.clone(),
         parent,
     )
     .await;
     local.cancel();
-    let _ = writer.await;
-    protocol.session_closed(&context);
+    let _ = (&mut writer.0).await;
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn server_read_loop<R, F, P>(

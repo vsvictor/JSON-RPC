@@ -30,9 +30,9 @@ pub use io::{DCCP_UNAVAILABLE, UDP_LITE_UNAVAILABLE};
 pub use pump::{
     DatagramServer, DccpClientTransport, RtpClientTransport, RudpClientTransport,
     UdpClientTransport, UdpLiteClientTransport, WsDccpClientTransport, WsRtpClientTransport,
-    WsRudpClientTransport, WsUdpClientTransport, WsUdpLiteClientTransport, serve_dccp, serve_rtp,
-    serve_rudp, serve_udp, serve_udplite, serve_udplite_with_config, serve_ws_dccp, serve_ws_rtp,
-    serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
+    WsRudpClientTransport, WsUdpClientTransport, WsUdpLiteClientTransport, serve_dccp,
+    serve_dccp_with, serve_rtp, serve_rudp, serve_udp, serve_udplite, serve_udplite_with_config,
+    serve_ws_dccp, serve_ws_dccp_with, serve_ws_rtp, serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
 };
 
 /// Why a live libsrt loopback cannot run.

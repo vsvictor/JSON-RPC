@@ -6,6 +6,7 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use json_rpc_runtime::{ListenHandle, ListenPlan, TransportKind};
@@ -450,6 +451,7 @@ impl BackendBuilder {
                 .map(|(kind, port)| (*kind, SocketAddr::new(self.bind, *port)))
                 .collect(),
             srt_passphrase: self.srt_passphrase,
+            shutdown_deadline: Duration::from_secs(5),
         };
         let listener = json_rpc_runtime::listen(std::sync::Arc::new(server), plan, crypto)
             .await

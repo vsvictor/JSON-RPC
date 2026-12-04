@@ -5,7 +5,10 @@
 
 #![cfg_attr(target_os = "ios", no_main)]
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 #[cfg(all(not(target_os = "ios"), not(test)))]
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -475,6 +478,7 @@ async fn start_listen(
             .map(|kind| (*kind, SocketAddr::new(ip, 0)))
             .collect(),
         srt_passphrase: srt_passphrase(),
+        shutdown_deadline: Duration::from_secs(5),
     };
     listen(Arc::clone(server), plan, crypto)
         .await

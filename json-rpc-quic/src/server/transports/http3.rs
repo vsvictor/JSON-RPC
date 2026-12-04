@@ -7,13 +7,14 @@
 //! HTTP/3 GOAWAY and then closes the connection with `H3_NO_ERROR` (`0x100`).
 //! One request does not use that code.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use http::{Method, Response, StatusCode, header};
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::{
-    CancellationToken, Egress, JsonRpcProtocol, STREAM_BUFFER, SessionProtocol, TransportContext,
+    AssociationPermit, CancellationToken, Egress, JsonRpcProtocol, SHUTDOWN_DEADLINE, STREAM_BUFFER,
+    SessionProtocol, SessionSet, TransportContext, shutdown_listener, spawn_session,
 };
 use quinn::{Endpoint, VarInt};
 use tokio::task::JoinHandle;
@@ -29,6 +30,8 @@ pub struct RunningHttp3 {
     local_addr: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
 }
 
 impl RunningHttp3 {
@@ -37,12 +40,25 @@ impl RunningHttp3 {
         self.local_addr
     }
 
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     /// Send GOAWAY, close with `0x100`, and wait until the endpoint is idle.
-    pub async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    ///
+    /// The wait is at most the deadline set on this listener, or five seconds.
+    pub async fn shutdown(self) {
+        let deadline = self.deadline;
+        self.shutdown_within(deadline).await;
+    }
+
+    /// [`Self::shutdown`] with `deadline` instead of the stored one.
+    pub async fn shutdown_within(mut self, deadline: Duration) {
+        let stop = self.stop.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
     }
 }
 
@@ -70,18 +86,26 @@ where
     let local_addr = endpoint.local_addr()?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_http3(endpoint, protocol, task_stop).await;
+        accept_http3(endpoint, protocol, task_stop, task_sessions).await;
     });
     Ok(RunningHttp3 {
         local_addr,
         stop,
         task: Some(task),
+        sessions,
+        deadline: SHUTDOWN_DEADLINE,
     })
 }
 
-async fn accept_http3<P>(endpoint: Endpoint, protocol: Arc<P>, stop: CancellationToken)
-where
+async fn accept_http3<P>(
+    endpoint: Endpoint,
+    protocol: Arc<P>,
+    stop: CancellationToken,
+    sessions: SessionSet,
+) where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
     let mut tasks = Vec::new();
@@ -97,7 +121,7 @@ where
         };
         let protocol = Arc::clone(&protocol);
         let stop = stop.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
             if let Ok(connection) = incoming.await {
                 serve_connection(connection, protocol, stop).await;
             }
@@ -112,6 +136,7 @@ where
 struct SessionClose<P: JsonRpcProtocol> {
     protocol: Arc<P>,
     context: TransportContext,
+    _permit: AssociationPermit,
 }
 
 impl<P: JsonRpcProtocol> Drop for SessionClose<P> {
@@ -131,10 +156,15 @@ async fn serve_connection<P>(
         transport: "http3".to_owned(),
         connection_id: connection.stable_id().to_string(),
     };
+    let Some(permit) = protocol.try_admit() else {
+        connection.close(VarInt::from_u32(H3_NO_ERROR), b"association refused");
+        return;
+    };
     protocol.session_opened(&context);
     let _close = SessionClose {
         protocol: Arc::clone(&protocol),
         context: context.clone(),
+        _permit: permit,
     };
     let mut h3 = match h3::server::builder()
         .build::<_, Bytes>(h3_quinn::Connection::new(connection.clone()))

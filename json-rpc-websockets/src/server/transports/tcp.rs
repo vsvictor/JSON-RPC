@@ -23,6 +23,11 @@ impl RunningWsTcp {
     pub async fn shutdown(self) {
         self.inner.shutdown().await;
     }
+
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: std::time::Duration) {
+        self.inner.set_shutdown_deadline(deadline);
+    }
 }
 
 /// Accept `ws-tcp` connections until [`RunningWsTcp::shutdown`].

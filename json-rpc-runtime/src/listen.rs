@@ -4,7 +4,7 @@
 //! identity and keeps those bytes. [`listen`] binds TCP, UDP, TLS, and QUIC,
 //! then each extra kind in [`ListenPlan::extras`].
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use json_rpc_datagram::DatagramServer;
 use json_rpc_quic::QuicIdentity;
@@ -30,6 +30,9 @@ pub struct ListenPlan {
     pub extras: Vec<(TransportKind, SocketAddr)>,
     /// Passphrase for the single SRT socket. `None` leaves SRT closed.
     pub srt_passphrase: Option<String>,
+    /// How long [`ListenHandle::close`] waits before it aborts the accept task
+    /// and every session task that accept spawned.
+    pub shutdown_deadline: Duration,
 }
 
 /// TLS acceptor, QUIC identity, and the PEM bytes [`prepare_pem`] accepted.
@@ -118,7 +121,8 @@ impl ListenHandle {
 
     /// Stop every listener this call started.
     ///
-    /// This calls the existing shutdown on each running listener.
+    /// Each listener waits at most [`ListenPlan::shutdown_deadline`], then
+    /// aborts its accept task and the session tasks that accept spawned.
     pub async fn close(self) {
         let Self {
             tcp,
@@ -217,6 +221,7 @@ struct Bound {
     extras: Vec<(TransportKind, SocketAddr)>,
     extra_listeners: Vec<ExtraListener>,
     srt_local: Option<SocketAddr>,
+    deadline: Duration,
 }
 
 impl Bound {
@@ -230,7 +235,8 @@ impl Bound {
         if matches!(kind, TransportKind::Srt | TransportKind::WebSocketSrt) {
             return self.add_srt(kind, addr, server, passphrase).await;
         }
-        let started = start_extra(kind, addr, server, self).await?;
+        let mut started = start_extra(kind, addr, server, self).await?;
+        started.set_shutdown_deadline(self.deadline);
         let local = started.local_addr();
         self.extra_listeners.push(started);
         self.extras.push((kind, local));
@@ -251,10 +257,11 @@ impl Bound {
             self.extras.push((kind, local));
             return Ok(());
         }
-        let local = start_srt(addr, server, passphrase).await?;
-        self.srt_local = Some(local.0);
-        self.extra_listeners.push(local.1);
-        self.extras.push((kind, local.0));
+        let (addr, mut running) = start_srt(addr, server, passphrase).await?;
+        running.set_shutdown_deadline(self.deadline);
+        self.srt_local = Some(addr);
+        self.extra_listeners.push(running);
+        self.extras.push((kind, addr));
         Ok(())
     }
 
@@ -290,19 +297,22 @@ async fn bind_four(
     tls_acceptor: TlsAcceptor,
     quic_identity: QuicIdentity,
 ) -> Result<Bound, ListenError> {
+    let deadline = plan.shutdown_deadline;
     let tcp_listener = TcpListener::bind(plan.tcp)
         .await
         .map_err(|error| ListenError::new(error.to_string()))?;
-    let tcp = json_rpc_tcp::serve(tcp_listener, Arc::clone(server))
+    let mut tcp = json_rpc_tcp::serve(tcp_listener, Arc::clone(server))
         .map_err(|error| ListenError::new(error.to_string()))?;
+    tcp.set_shutdown_deadline(deadline);
 
-    let udp = match json_rpc_datagram::serve_udp(plan.udp, Arc::clone(server)).await {
+    let mut udp = match json_rpc_datagram::serve_udp(plan.udp, Arc::clone(server)).await {
         Ok(udp) => udp,
         Err(error) => {
             tcp.shutdown().await;
             return Err(ListenError::new(error.to_string()));
         }
     };
+    udp.set_shutdown_deadline(deadline);
 
     let tls_listener = match TcpListener::bind(plan.tls).await {
         Ok(listener) => listener,
@@ -312,7 +322,7 @@ async fn bind_four(
             return Err(ListenError::new(error.to_string()));
         }
     };
-    let tls = match json_rpc_tcp::serve_tls(tls_listener, Arc::clone(server), tls_acceptor) {
+    let mut tls = match json_rpc_tcp::serve_tls(tls_listener, Arc::clone(server), tls_acceptor) {
         Ok(tls) => tls,
         Err(error) => {
             tcp.shutdown().await;
@@ -320,6 +330,7 @@ async fn bind_four(
             return Err(ListenError::new(error.to_string()));
         }
     };
+    tls.set_shutdown_deadline(deadline);
 
     let endpoint = match json_rpc_quic::quic_endpoint(plan.quic, quic_identity) {
         Ok(endpoint) => endpoint,
@@ -330,7 +341,7 @@ async fn bind_four(
             return Err(ListenError::new(error.to_string()));
         }
     };
-    let quic = match json_rpc_quic::serve(endpoint, Arc::clone(server)) {
+    let mut quic = match json_rpc_quic::serve(endpoint, Arc::clone(server)) {
         Ok(quic) => quic,
         Err(error) => {
             tcp.shutdown().await;
@@ -339,6 +350,7 @@ async fn bind_four(
             return Err(ListenError::new(error.to_string()));
         }
     };
+    quic.set_shutdown_deadline(deadline);
 
     Ok(Bound {
         tcp,
@@ -350,6 +362,7 @@ async fn bind_four(
         extras: Vec::new(),
         extra_listeners: Vec::new(),
         srt_local: None,
+        deadline,
     })
 }
 
@@ -571,6 +584,24 @@ impl ExtraListener {
         }
     }
 
+    fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        match self {
+            Self::Http1(running) => running.set_shutdown_deadline(deadline),
+            Self::WsTcp(running) => running.set_shutdown_deadline(deadline),
+            Self::WsHttp1(running) => running.set_shutdown_deadline(deadline),
+            Self::WsTls(running) => running.set_shutdown_deadline(deadline),
+            Self::Http3(running) => running.set_shutdown_deadline(deadline),
+            Self::WsQuic(running) => running.set_shutdown_deadline(deadline),
+            Self::WsHttp3(running) => running.set_shutdown_deadline(deadline),
+            Self::Datagram(running) => running.set_shutdown_deadline(deadline),
+            Self::Sctp(running) => running.set_shutdown_deadline(deadline),
+            Self::WsSctp(running) => running.set_shutdown_deadline(deadline),
+            Self::Coap(running) => running.set_shutdown_deadline(deadline),
+            #[cfg(feature = "srt")]
+            Self::Srt(running) => running.set_shutdown_deadline(deadline),
+        }
+    }
+
     async fn shutdown(self) {
         match self {
             Self::Http1(running) => running.shutdown().await,
@@ -623,6 +654,7 @@ mod tests {
         use std::{
             net::{Ipv4Addr, SocketAddr},
             sync::Arc,
+            time::Duration,
         };
 
         use json_rpc_server::RpcServer;
@@ -643,6 +675,7 @@ mod tests {
                 quic: address,
                 extras,
                 srt_passphrase: None,
+                shutdown_deadline: Duration::from_secs(5),
             }
         }
 

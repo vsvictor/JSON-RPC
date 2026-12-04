@@ -1956,3 +1956,12 @@ async fn parse_params_error_counts_like_any_method_error() {
     assert_eq!(server.metrics().rpc_calls_total, 2);
     assert_eq!(server.metrics().rpc_errors_total, 1);
 }
+
+#[test]
+#[should_panic(expected = "server limits must be greater than zero")]
+fn zero_max_connections_still_panics() {
+    let _server = RpcServer::new_with_limits(ServerLimits {
+        max_connections: 0,
+        ..ServerLimits::default()
+    });
+}

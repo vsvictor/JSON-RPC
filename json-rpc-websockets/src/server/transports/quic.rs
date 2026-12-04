@@ -10,7 +10,10 @@ use std::{
 
 use json_rpc_quic::QUIC_NO_ERROR;
 use json_rpc_tcp::drive_framed;
-use json_rpc_transport::{CancellationToken, JsonRpcProtocol, SessionProtocol, TransportContext};
+use json_rpc_transport::{
+    CancellationToken, JsonRpcProtocol, SessionProtocol, SessionSet, TransportContext,
+    spawn_session,
+};
 use quinn::{Endpoint, VarInt};
 use tokio::task::JoinHandle;
 
@@ -32,6 +35,11 @@ impl RunningWsQuic {
     pub async fn shutdown(self) {
         self.inner.shutdown().await;
     }
+
+    /// How long [`Self::shutdown`] waits before it aborts open sessions.
+    pub fn set_shutdown_deadline(&mut self, deadline: std::time::Duration) {
+        self.inner.set_shutdown_deadline(deadline);
+    }
 }
 
 /// Accept `ws-quic` sessions until [`RunningWsQuic::shutdown`].
@@ -49,16 +57,22 @@ where
     let local_addr = endpoint.local_addr()?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_quic(endpoint, protocol, task_stop).await;
+        accept_quic(endpoint, protocol, task_stop, task_sessions).await;
     });
     Ok(RunningWsQuic {
-        inner: RunningWs::start(local_addr, stop, task),
+        inner: RunningWs::start(local_addr, stop, task, sessions),
     })
 }
 
-async fn accept_quic<P>(endpoint: Endpoint, protocol: Arc<P>, stop: CancellationToken)
-where
+async fn accept_quic<P>(
+    endpoint: Endpoint,
+    protocol: Arc<P>,
+    stop: CancellationToken,
+    sessions: SessionSet,
+) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
     let ids = Arc::new(AtomicU64::new(1));
@@ -76,9 +90,10 @@ where
         let protocol = Arc::clone(&protocol);
         let stop = stop.clone();
         let ids = Arc::clone(&ids);
-        tasks.push(tokio::spawn(async move {
+        let task_sessions = sessions.clone();
+        tasks.push(spawn_session(&sessions, async move {
             if let Ok(connection) = incoming.await {
-                serve_connection(connection, protocol, stop, ids).await;
+                serve_connection(connection, protocol, stop, ids, task_sessions).await;
             }
         }));
     }
@@ -94,6 +109,7 @@ async fn serve_connection<P>(
     protocol: Arc<P>,
     stop: CancellationToken,
     ids: Arc<AtomicU64>,
+    sessions: SessionSet,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
@@ -111,7 +127,7 @@ async fn serve_connection<P>(
         let protocol = Arc::clone(&protocol);
         let stop = stop.clone();
         let id = ids.fetch_add(1, Ordering::Relaxed);
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
             let context = TransportContext {
                 transport: "ws-quic".to_owned(),
                 connection_id: format!("ws-quic-{id}"),

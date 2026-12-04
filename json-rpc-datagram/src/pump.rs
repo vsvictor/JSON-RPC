@@ -13,15 +13,19 @@ use std::{
         Arc, Mutex as SyncMutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use bytes::Bytes;
 use json_rpc_core::RpcId;
 use json_rpc_transport::{
-    CancellationToken, ClientTransportFuture, ControlFuture, Egress, ExchangeFuture,
-    JsonRpcProtocol, MessageFlow, RpcClientTransport, STREAM_BUFFER, SessionProtocol,
-    TransportContext, TransportError,
+    AcceptHook, AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
+    ExchangeFuture, JsonRpcProtocol, MessageFlow, RpcClientTransport, SHUTDOWN_DEADLINE,
+    STREAM_BUFFER, SessionProtocol, SessionSet, TransportContext, TransportError,
+    shutdown_listener,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use json_rpc_transport::spawn_session;
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
@@ -479,6 +483,8 @@ pub struct DatagramServer {
     local_addr: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
 }
 
 impl DatagramServer {
@@ -487,12 +493,40 @@ impl DatagramServer {
         self.local_addr
     }
 
+    /// How long [`Self::shutdown`] waits before it aborts open sessions.
+    pub fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     /// Stop the listener and wait until its read loop finishes.
-    pub async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    ///
+    /// The wait is at most the deadline set on this listener, or five seconds.
+    pub async fn shutdown(self) {
+        let deadline = self.deadline;
+        self.shutdown_within(deadline).await;
+    }
+
+    /// [`Self::shutdown`] with `deadline` instead of the stored one.
+    pub async fn shutdown_within(mut self, deadline: Duration) {
+        let stop = self.stop.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
+    }
+}
+
+fn started(
+    local_addr: SocketAddr,
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+    sessions: SessionSet,
+) -> DatagramServer {
+    DatagramServer {
+        local_addr,
+        stop,
+        task: Some(task),
+        sessions,
+        deadline: SHUTDOWN_DEADLINE,
     }
 }
 
@@ -596,7 +630,25 @@ pub async fn serve_dccp<P>(
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
-    serve_dccp_profile(addr, protocol, Profile::dccp()).await
+    serve_dccp_with(addr, protocol, AcceptHook::empty()).await
+}
+
+/// [`serve_dccp`] with an accept hook. The hook runs after the kernel accepts
+/// a socket. Outside Linux and Android this still returns [`crate::DCCP_UNAVAILABLE`]
+/// before the hook.
+///
+/// # Errors
+///
+/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
+pub async fn serve_dccp_with<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+    hook: AcceptHook,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_dccp_profile(addr, protocol, Profile::dccp(), hook).await
 }
 
 /// Bind a UDP socket. Each datagram is one `WSU2` frame.
@@ -676,7 +728,24 @@ pub async fn serve_ws_dccp<P>(
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
-    serve_dccp_profile(addr, protocol, Profile::ws_dccp()).await
+    serve_ws_dccp_with(addr, protocol, AcceptHook::empty()).await
+}
+
+/// [`serve_ws_dccp`] with an accept hook. Outside Linux and Android this still
+/// returns [`crate::DCCP_UNAVAILABLE`] before the hook.
+///
+/// # Errors
+///
+/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
+pub async fn serve_ws_dccp_with<P>(
+    addr: SocketAddr,
+    protocol: Arc<P>,
+    hook: AcceptHook,
+) -> Result<DatagramServer, TransportError>
+where
+    P: SessionProtocol + JsonRpcProtocol + 'static,
+{
+    serve_dccp_profile(addr, protocol, Profile::ws_dccp(), hook).await
 }
 
 async fn serve_bound<P>(
@@ -702,30 +771,29 @@ where
     let local_addr = socket.local_addr().map_err(io::io_error)?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
     let task = tokio::spawn(async move {
         run_bound(Arc::new(socket), profile, protocol, task_stop).await;
     });
-    Ok(DatagramServer {
-        local_addr,
-        stop,
-        task: Some(task),
-    })
+    Ok(started(local_addr, stop, task, sessions))
 }
 
 async fn serve_dccp_profile<P>(
     addr: SocketAddr,
     protocol: Arc<P>,
     profile: Profile,
+    hook: AcceptHook,
 ) -> Result<DatagramServer, TransportError>
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        serve_dccp_linux(addr, protocol, profile).await
+        serve_dccp_linux(addr, protocol, profile, hook).await
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
+        let _ = hook;
         let socket = io::open_dccp_listener(addr).await?;
         spawn_bound(socket, profile, protocol)
     }
@@ -736,6 +804,7 @@ async fn serve_dccp_linux<P>(
     addr: SocketAddr,
     protocol: Arc<P>,
     profile: Profile,
+    hook: AcceptHook,
 ) -> Result<DatagramServer, TransportError>
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
@@ -744,14 +813,12 @@ where
     let local_addr = listener.local_addr();
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_dccp(listener, profile, protocol, task_stop).await;
+        accept_dccp(listener, profile, protocol, task_stop, hook, task_sessions).await;
     });
-    Ok(DatagramServer {
-        local_addr,
-        stop,
-        task: Some(task),
-    })
+    Ok(started(local_addr, stop, task, sessions))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -760,6 +827,8 @@ async fn accept_dccp<P>(
     profile: Profile,
     protocol: Arc<P>,
     stop: CancellationToken,
+    hook: AcceptHook,
+    sessions: SessionSet,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
@@ -774,9 +843,17 @@ async fn accept_dccp<P>(
         let Ok(socket) = accepted else {
             break;
         };
+        let lease = match hook.lease() {
+            Ok(lease) => lease,
+            Err(_) => {
+                drop(socket);
+                continue;
+            }
+        };
         let protocol = Arc::clone(&protocol);
         let stop = stop.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
+            let _lease = lease;
             run_bound(Arc::new(socket), profile, protocol, stop).await;
         }));
     }
@@ -992,7 +1069,11 @@ async fn run_bound<P>(
     let writer = tokio::spawn(async move {
         write_loop(writer_socket, incoming, writer_stop).await;
     });
-    let mut peers = HashMap::new();
+    let mut writer = AbortOnDrop(writer);
+    let mut book = PeerBook {
+        protocol: Arc::clone(&protocol),
+        peers: HashMap::new(),
+    };
     let mut next_id = 1_u64;
     loop {
         let received = tokio::select! {
@@ -1009,15 +1090,31 @@ async fn run_bound<P>(
         let Ok(inbound) = decode_packet(profile.wire, &bytes) else {
             continue;
         };
-        let Some(prepared) = prepare(&mut peers, peer, profile, &mut next_id, inbound) else {
+        let Some(prepared) = prepare(&mut book.peers, peer, profile, &mut next_id, inbound) else {
             continue;
         };
-        let peer_ids = peers.get(&peer).map(|state| Arc::clone(&state.ids));
-        if prepared.remove {
-            peers.remove(&peer);
+        let peer_ids = book.peers.get(&peer).map(|state| Arc::clone(&state.ids));
+        if prepared.close_session {
+            if let Some(state) = book.peers.get_mut(&peer) {
+                state.finish(protocol.as_ref());
+            }
         }
-        if let Some(context) = &prepared.open {
-            protocol.session_opened(context);
+        if prepared.remove {
+            book.peers.remove(&peer);
+        }
+        if let Some(context) = prepared.open.clone() {
+            match protocol.try_admit() {
+                Some(permit) => {
+                    protocol.session_opened(&context);
+                    if let Some(state) = book.peers.get_mut(&peer) {
+                        state.permit = Some(permit);
+                    }
+                }
+                None => {
+                    book.peers.remove(&peer);
+                    continue;
+                }
+            }
         }
         let reply = Reply {
             outgoing: outgoing.clone(),
@@ -1041,9 +1138,6 @@ async fn run_bound<P>(
                 break;
             }
         }
-        if prepared.close_session {
-            protocol.session_closed(&prepared.context);
-        }
         for document in prepared.documents {
             let protocol = Arc::clone(&protocol);
             let context = prepared.context.clone();
@@ -1053,13 +1147,30 @@ async fn run_bound<P>(
             });
         }
     }
-    for state in peers.values() {
-        if state.announced {
-            protocol.session_closed(&state.context);
+    drop(book);
+    stop.cancel();
+    let _ = (&mut writer.0).await;
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct PeerBook<P: JsonRpcProtocol> {
+    protocol: Arc<P>,
+    peers: HashMap<SocketAddr, PeerState>,
+}
+
+impl<P: JsonRpcProtocol> Drop for PeerBook<P> {
+    fn drop(&mut self) {
+        for state in self.peers.values_mut() {
+            state.finish(self.protocol.as_ref());
         }
     }
-    stop.cancel();
-    let _ = writer.await;
 }
 
 struct PeerState {
@@ -1069,6 +1180,8 @@ struct PeerState {
     ids: Arc<PacketIds>,
     context: TransportContext,
     announced: bool,
+    closed: bool,
+    permit: Option<AssociationPermit>,
 }
 
 impl PeerState {
@@ -1083,6 +1196,16 @@ impl PeerState {
                 connection_id: format!("{}-{id}", profile.name),
             },
             announced: false,
+            closed: false,
+            permit: None,
+        }
+    }
+
+    fn finish(&mut self, protocol: &impl JsonRpcProtocol) {
+        if self.announced && !self.closed {
+            self.closed = true;
+            protocol.session_closed(&self.context);
+            self.permit.take();
         }
     }
 }

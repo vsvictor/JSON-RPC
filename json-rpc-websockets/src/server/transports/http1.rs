@@ -12,7 +12,9 @@ use std::{
 use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_tcp::{LineCodec, drive_framed};
-use json_rpc_transport::{CancellationToken, JsonRpcProtocol, SessionProtocol, TransportContext};
+use json_rpc_transport::{
+    CancellationToken, JsonRpcProtocol, SessionProtocol, SessionSet, TransportContext,
+};
 use tokio::net::TcpListener;
 
 use crate::rfc6455::attach_axum;
@@ -32,6 +34,11 @@ impl RunningWsHttp1 {
     /// Stop accepting and wait until open connections finish their close.
     pub async fn shutdown(self) {
         self.inner.shutdown().await;
+    }
+
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: std::time::Duration) {
+        self.inner.set_shutdown_deadline(deadline);
     }
 }
 
@@ -76,6 +83,7 @@ where
         }),
     );
     let shutdown = stop.clone();
+    let sessions = SessionSet::new();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app.into_make_service())
             .with_graceful_shutdown(async move {
@@ -84,6 +92,6 @@ where
             .await;
     });
     Ok(RunningWsHttp1 {
-        inner: RunningWs::start(local_addr, stop, task),
+        inner: RunningWs::start(local_addr, stop, task, sessions),
     })
 }

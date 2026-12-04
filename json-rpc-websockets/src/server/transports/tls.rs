@@ -10,7 +10,10 @@ use std::{
 };
 
 use json_rpc_tcp::{LineCodec, drive_framed};
-use json_rpc_transport::{CancellationToken, JsonRpcProtocol, SessionProtocol, TransportContext};
+use json_rpc_transport::{
+    CancellationToken, JsonRpcProtocol, SessionProtocol, SessionSet, TransportContext,
+    spawn_session,
+};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 use crate::rfc6455::{attach_tungstenite, ws_config};
@@ -30,6 +33,11 @@ impl RunningWsTls {
     /// Stop accepting and wait until open connections finish their close.
     pub async fn shutdown(self) {
         self.inner.shutdown().await;
+    }
+
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: std::time::Duration) {
+        self.inner.set_shutdown_deadline(deadline);
     }
 }
 
@@ -53,11 +61,13 @@ where
     let local_addr = listener.local_addr()?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_ws_tls(listener, protocol, acceptor, task_stop).await;
+        accept_ws_tls(listener, protocol, acceptor, task_stop, task_sessions).await;
     });
     Ok(RunningWsTls {
-        inner: RunningWs::start(local_addr, stop, task),
+        inner: RunningWs::start(local_addr, stop, task, sessions),
     })
 }
 
@@ -66,6 +76,7 @@ async fn accept_ws_tls<P>(
     protocol: Arc<P>,
     acceptor: tokio_rustls::TlsAcceptor,
     stop: CancellationToken,
+    sessions: SessionSet,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
@@ -85,7 +96,7 @@ async fn accept_ws_tls<P>(
         let acceptor = acceptor.clone();
         let stop = stop.clone();
         let id = connections.fetch_add(1, Ordering::Relaxed);
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
             let Ok(tls) = acceptor.accept(stream).await else {
                 return;
             };

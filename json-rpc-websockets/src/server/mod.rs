@@ -1,8 +1,10 @@
 //! WebSocket servers.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
-use json_rpc_transport::CancellationToken;
+use json_rpc_transport::{
+    CancellationToken, SHUTDOWN_DEADLINE, SessionSet, shutdown_listener,
+};
 use tokio::task::JoinHandle;
 
 pub mod transports;
@@ -11,6 +13,8 @@ pub(crate) struct RunningWs {
     local_addr: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
 }
 
 impl RunningWs {
@@ -18,11 +22,14 @@ impl RunningWs {
         local_addr: SocketAddr,
         stop: CancellationToken,
         task: JoinHandle<()>,
+        sessions: SessionSet,
     ) -> Self {
         Self {
             local_addr,
             stop,
             task: Some(task),
+            sessions,
+            deadline: SHUTDOWN_DEADLINE,
         }
     }
 
@@ -30,11 +37,16 @@ impl RunningWs {
         self.local_addr
     }
 
+    pub(crate) fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     pub(crate) async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+        let deadline = self.deadline;
+        let stop = self.stop.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
     }
 }
 

@@ -14,6 +14,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -26,7 +27,8 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::{Frame, Incoming};
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::{
-    CancellationToken, Egress, JsonRpcProtocol, STREAM_BUFFER, SessionProtocol, TransportContext,
+    AssociationPermit, CancellationToken, Egress, JsonRpcProtocol, SHUTDOWN_DEADLINE, STREAM_BUFFER,
+    SessionProtocol, SessionSet, TransportContext, shutdown_listener, spawn_session,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -43,6 +45,8 @@ pub struct RunningHttp1 {
     local_addr: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
 }
 
 impl RunningHttp1 {
@@ -51,12 +55,25 @@ impl RunningHttp1 {
         self.local_addr
     }
 
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     /// Stop accepting and wait until the accept loop finishes.
-    pub async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    ///
+    /// The wait is at most the deadline set on this listener, or five seconds.
+    pub async fn shutdown(self) {
+        let deadline = self.deadline;
+        self.shutdown_within(deadline).await;
+    }
+
+    /// [`Self::shutdown`] with `deadline` instead of the stored one.
+    pub async fn shutdown_within(mut self, deadline: Duration) {
+        let stop = self.stop.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
     }
 }
 
@@ -85,6 +102,7 @@ impl<P> Clone for App<P> {
 struct SessionClose<P: JsonRpcProtocol> {
     protocol: Arc<P>,
     context: TransportContext,
+    _permit: AssociationPermit,
 }
 
 impl<P: JsonRpcProtocol> Drop for SessionClose<P> {
@@ -173,13 +191,17 @@ where
     let local_addr = listener.local_addr()?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
-        accept_http1(listener, protocol, health, task_stop).await;
+        accept_http1(listener, protocol, health, task_stop, task_sessions).await;
     });
     Ok(RunningHttp1 {
         local_addr,
         stop,
         task: Some(task),
+        sessions,
+        deadline: SHUTDOWN_DEADLINE,
     })
 }
 
@@ -188,6 +210,7 @@ async fn accept_http1<P>(
     protocol: Arc<P>,
     health: Option<Arc<dyn HttpHealthReport>>,
     stop: CancellationToken,
+    sessions: SessionSet,
 ) where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
@@ -215,7 +238,7 @@ async fn accept_http1<P>(
         };
         let task_stop = stop.clone();
         tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
-        tasks.push(tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
             serve_socket(socket, app, task_stop).await;
         }));
     }
@@ -228,10 +251,14 @@ async fn serve_socket<P>(socket: TcpStream, app: App<P>, stop: CancellationToken
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
+    let Some(permit) = app.protocol.try_admit() else {
+        return;
+    };
     app.protocol.session_opened(&app.context);
     let _close = SessionClose {
         protocol: Arc::clone(&app.protocol),
         context: app.context.clone(),
+        _permit: permit,
     };
     let io = hyper_util::rt::TokioIo::new(socket);
     let service = hyper::service::service_fn(move |request: Request<Incoming>| {

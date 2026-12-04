@@ -11,12 +11,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use bytes::Bytes;
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::{
-    Egress, JsonRpcProtocol, RuntimeMetrics, STREAM_BUFFER, SessionProtocol, TransportContext,
+    AdmittedSession, Egress, JsonRpcProtocol, RuntimeMetrics, SHUTDOWN_DEADLINE, STREAM_BUFFER,
+    SessionProtocol, SessionSet, TransportContext, shutdown_listener, spawn_session,
 };
 use quinn::{Connection, Endpoint, SendStream, VarInt};
 use serde_json::Value;
@@ -52,7 +54,9 @@ struct Bound {
 pub struct RunningQuic {
     local_addr: SocketAddr,
     shutdown: json_rpc_transport::CancellationToken,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
     metrics: Arc<RuntimeMetrics>,
     resets: tokio::sync::Mutex<mpsc::Receiver<u32>>,
     push: broadcast::Sender<Bytes>,
@@ -126,10 +130,25 @@ impl RunningQuic {
         datagrams.recv().await.ok_or(QuicDatagramError::Closed)
     }
 
+    /// How long [`Self::shutdown`] waits before it aborts open connections.
+    pub fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     /// Stop accepting, close connections with code 0, and wait until the task ends.
+    ///
+    /// The wait is at most the deadline set on this listener, or five seconds.
     pub async fn shutdown(self) {
-        self.shutdown.cancel();
-        let _ = self.task.await;
+        let deadline = self.deadline;
+        self.shutdown_within(deadline).await;
+    }
+
+    /// [`Self::shutdown`] with `deadline` instead of the stored one.
+    pub async fn shutdown_within(mut self, deadline: Duration) {
+        let stop = self.shutdown.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
     }
 }
 
@@ -185,6 +204,8 @@ where
         tx: datagram_tx,
     };
     let task_shutdown = shutdown.clone();
+    let sessions = SessionSet::new();
+    let task_sessions = sessions.clone();
     let listener = Listener {
         metrics: Arc::clone(&metrics),
         resets: reset_tx,
@@ -193,12 +214,22 @@ where
         ingress,
     };
     let task = tokio::spawn(async move {
-        accept_loop(endpoint, protocol, task_shutdown, listener, zero_rtt).await;
+        accept_loop(
+            endpoint,
+            protocol,
+            task_shutdown,
+            listener,
+            zero_rtt,
+            task_sessions,
+        )
+        .await;
     });
     Ok(RunningQuic {
         local_addr,
         shutdown,
-        task,
+        task: Some(task),
+        sessions,
+        deadline: SHUTDOWN_DEADLINE,
         metrics,
         resets: tokio::sync::Mutex::new(reset_rx),
         push,
@@ -213,6 +244,7 @@ async fn accept_loop<P>(
     shutdown: json_rpc_transport::CancellationToken,
     listener: Listener,
     zero_rtt: bool,
+    sessions: SessionSet,
 ) where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
@@ -223,7 +255,9 @@ async fn accept_loop<P>(
         connections,
         ingress,
     } = listener;
+    let mut tasks = Vec::new();
     loop {
+        tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
         let incoming = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
@@ -247,7 +281,7 @@ async fn accept_loop<P>(
                 tx: ingress.tx.clone(),
             },
         };
-        tokio::spawn(async move {
+        tasks.push(spawn_session(&sessions, async move {
             let Ok(connecting) = incoming.accept() else {
                 return;
             };
@@ -281,7 +315,10 @@ async fn accept_loop<P>(
                 }
             };
             serve_connection(connection, protocol, shutdown, push, bound, handshake).await;
-        });
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
     }
     endpoint.close(VarInt::from_u32(QUIC_NO_ERROR), b"server shutdown");
     endpoint.wait_idle().await;
@@ -315,7 +352,10 @@ async fn serve_connection<P>(
         transport: "quic".to_owned(),
         connection_id: format!("quic-{id}"),
     };
-    protocol.session_opened(&context);
+    let Some(_admitted) = AdmittedSession::open(Arc::clone(&protocol), context.clone()) else {
+        connection.close(VarInt::from_u32(QUIC_NO_ERROR), b"association refused");
+        return;
+    };
     loop {
         tokio::select! {
             biased;
@@ -346,7 +386,6 @@ async fn serve_connection<P>(
             }
         }
     }
-    protocol.session_closed(&context);
     connection.close(VarInt::from_u32(QUIC_NO_ERROR), b"server shutdown");
 }
 

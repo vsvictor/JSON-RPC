@@ -4,15 +4,22 @@
 //! session dispatcher, and publishes the reply where that client already
 //! reads it. Open, heartbeat, and close do not get a dispatcher reply.
 
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+use json_rpc_transport::AssociationPermit;
 use json_rpc_transport::{
     CancellationToken, Egress, JsonRpcProtocol, SessionProtocol, TransportContext, TransportError,
 };
 
 #[cfg(any(feature = "mqtt", feature = "amqp"))]
 use crate::wire::SessionMeta;
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
 use crate::wire::{self, Kind};
+#[cfg(not(any(feature = "mqtt", feature = "amqp")))]
+use crate::wire;
 use crate::{AmqpConfig, MqttConfig};
 
 /// Broker read loop. Dropping it stops the loop.
@@ -121,15 +128,53 @@ fn opened_rpc(bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
     }
 }
 
-fn note_lifecycle<P>(protocol: &P, kind: Kind, transport: &str, session_id: &str)
-where
-    P: JsonRpcProtocol,
-{
-    let context = context(transport, session_id);
-    match kind {
-        Kind::Open => protocol.session_opened(&context),
-        Kind::Close => protocol.session_closed(&context),
-        Kind::Heartbeat | Kind::Push | Kind::Rpc => {}
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+struct OpenSessions<P: JsonRpcProtocol> {
+    protocol: Arc<P>,
+    open: HashMap<String, (TransportContext, AssociationPermit)>,
+}
+
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+impl<P: JsonRpcProtocol> OpenSessions<P> {
+    fn new(protocol: Arc<P>) -> Self {
+        Self {
+            protocol,
+            open: HashMap::new(),
+        }
+    }
+
+    fn note(&mut self, kind: Kind, transport: &str, session_id: &str) {
+        let context = context(transport, session_id);
+        let key = context.connection_id.clone();
+        match kind {
+            Kind::Open => {
+                if self.open.contains_key(&key) {
+                    return;
+                }
+                let Some(permit) = self.protocol.try_admit() else {
+                    return;
+                };
+                self.protocol.session_opened(&context);
+                self.open.insert(key, (context, permit));
+            }
+            Kind::Close => {
+                if let Some((context, permit)) = self.open.remove(&key) {
+                    self.protocol.session_closed(&context);
+                    drop(permit);
+                }
+            }
+            Kind::Heartbeat | Kind::Push | Kind::Rpc => {}
+        }
+    }
+}
+
+#[cfg(any(feature = "mqtt", feature = "amqp"))]
+impl<P: JsonRpcProtocol> Drop for OpenSessions<P> {
+    fn drop(&mut self) {
+        for (_, (context, permit)) in self.open.drain() {
+            self.protocol.session_closed(&context);
+            drop(permit);
+        }
     }
 }
 
@@ -166,6 +211,7 @@ mod mqtt {
         let cancel = stop.clone();
         let topic = config.request_topic.clone();
         let task = tokio::spawn(async move {
+            let mut sessions = OpenSessions::new(protocol);
             let mut ready = Some(ready_tx);
             loop {
                 tokio::select! {
@@ -191,7 +237,7 @@ mod mqtt {
                             if packet.retain {
                                 continue;
                             }
-                            let _ = answer(&client, protocol.as_ref(), &packet.payload).await;
+                            let _ = answer(&client, &mut sessions, &packet.payload).await;
                         }
                         Ok(_) => {}
                         Err(_) => {
@@ -219,7 +265,7 @@ mod mqtt {
 
     async fn answer<P>(
         client: &rumqttc::AsyncClient,
-        protocol: &P,
+        sessions: &mut OpenSessions<P>,
         payload: &[u8],
     ) -> Result<(), TransportError>
     where
@@ -230,14 +276,14 @@ mod mqtt {
         let message = wire::decode_mqtt(payload)?;
         let session_id = wire::mqtt_session_id(payload);
         if message.kind != Kind::Rpc {
-            note_lifecycle(protocol, message.kind, "mqtt", &session_id);
+            sessions.note(message.kind, "mqtt", &session_id);
             return Ok(());
         }
         let Some((document, websocket)) = opened_rpc(&message.payload) else {
             return Ok(());
         };
         let Some(reply_to) = message.reply_to else {
-            let _ = dispatch(protocol, "mqtt", &session_id, &document).await;
+            let _ = dispatch(sessions.protocol.as_ref(), "mqtt", &session_id, &document).await;
             return Ok(());
         };
         let meta = SessionMeta {
@@ -248,7 +294,7 @@ mod mqtt {
             },
             push_to: reply_to.clone(),
         };
-        for frame in dispatch(protocol, "mqtt", &session_id, &document).await {
+        for frame in dispatch(sessions.protocol.as_ref(), "mqtt", &session_id, &document).await {
             let body = wire::prepare_body(&frame, websocket)?;
             let envelope =
                 wire::encode_mqtt(&body, None, &message.correlation_id, Kind::Rpc, &meta)?;
@@ -335,13 +381,14 @@ mod amqp {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         let task = tokio::spawn(async move {
+            let mut sessions = OpenSessions::new(protocol);
             loop {
                 let delivery = tokio::select! {
                     _ = cancel.cancelled() => break,
                     delivery = consumer.next() => delivery,
                 };
                 let Some(Ok(delivery)) = delivery else { break };
-                let _ = answer(&channel, protocol.as_ref(), &delivery).await;
+                let _ = answer(&channel, &mut sessions, &delivery).await;
                 let _ = delivery.acker.ack(BasicAckOptions::default()).await;
             }
         });
@@ -350,7 +397,7 @@ mod amqp {
 
     async fn answer<P>(
         channel: &lapin::Channel,
-        protocol: &P,
+        sessions: &mut OpenSessions<P>,
         delivery: &lapin::message::Delivery,
     ) -> Result<(), TransportError>
     where
@@ -360,7 +407,7 @@ mod amqp {
         let kind = kind_from_headers(delivery.properties.headers().as_ref());
         let session_id = wire::metadata_session_id(&metadata);
         if kind != Kind::Rpc {
-            note_lifecycle(protocol, kind, "amqp", &session_id);
+            sessions.note(kind, "amqp", &session_id);
             return Ok(());
         }
         let Some((document, websocket)) = opened_rpc(&delivery.data) else {
@@ -378,7 +425,7 @@ mod amqp {
             .map(ToString::to_string)
             .unwrap_or_default();
         let Some(reply_to) = reply_to else {
-            let _ = dispatch(protocol, "amqp", &session_id, &document).await;
+            let _ = dispatch(sessions.protocol.as_ref(), "amqp", &session_id, &document).await;
             return Ok(());
         };
         let meta = SessionMeta {
@@ -389,7 +436,7 @@ mod amqp {
             },
             push_to: reply_to.clone(),
         };
-        for frame in dispatch(protocol, "amqp", &session_id, &document).await {
+        for frame in dispatch(sessions.protocol.as_ref(), "amqp", &session_id, &document).await {
             let publication =
                 wire::amqp_publication(&frame, Kind::Rpc, &correlation, None, websocket, &meta)?;
             publish_publication(channel, &reply_to, publication).await?;

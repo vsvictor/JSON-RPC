@@ -27,9 +27,10 @@ use std::{
 use bytes::Bytes;
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::{
-    CancellationToken, ClientTransportFuture, ControlFuture, Egress, ExchangeFuture,
-    JsonRpcProtocol, MessageFlow, RpcClientTransport, STREAM_BUFFER, SessionProtocol,
-    TransportContext, TransportError,
+    AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
+    ExchangeFuture, JsonRpcProtocol, MessageFlow, RpcClientTransport, SHUTDOWN_DEADLINE,
+    STREAM_BUFFER, SessionProtocol, SessionSet, TransportContext, TransportError,
+    shutdown_listener,
 };
 use tokio::{
     net::UdpSocket,
@@ -74,6 +75,8 @@ pub struct RunningCoap {
     local_addr: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
+    sessions: SessionSet,
+    deadline: Duration,
 }
 
 impl RunningCoap {
@@ -82,12 +85,25 @@ impl RunningCoap {
         self.local_addr
     }
 
+    /// How long [`Self::shutdown`] waits before it aborts the read loop.
+    pub fn set_shutdown_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
+    }
+
     /// Stop the read loop and wait until it finishes.
-    pub async fn shutdown(mut self) {
-        self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    ///
+    /// The wait is at most the deadline set on this listener, or five seconds.
+    pub async fn shutdown(self) {
+        let deadline = self.deadline;
+        self.shutdown_within(deadline).await;
+    }
+
+    /// [`Self::shutdown`] with `deadline` instead of the stored one.
+    pub async fn shutdown_within(mut self, deadline: Duration) {
+        let stop = self.stop.clone();
+        let task = self.task.take();
+        let sessions = self.sessions.clone();
+        shutdown_listener(stop, task, &sessions, deadline).await;
     }
 }
 
@@ -926,6 +942,7 @@ where
     let local_addr = socket.local_addr().map_err(failed)?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
+    let sessions = SessionSet::new();
     let task = tokio::spawn(async move {
         run(socket, protocol, task_stop, wsu2).await;
     });
@@ -933,6 +950,8 @@ where
         local_addr,
         stop,
         task: Some(task),
+        sessions,
+        deadline: SHUTDOWN_DEADLINE,
     })
 }
 
@@ -1002,7 +1021,9 @@ where
                 document
             }
         };
-        let context = peers.open(peer, wsu2);
+        let Some(context) = peers.open(peer, wsu2) else {
+            continue;
+        };
         if request_is_stream(&document) {
             drive_stream(
                 &socket,
@@ -1064,30 +1085,42 @@ fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) ->
     RequestBody::Ready(joined)
 }
 
+struct HeldPeer {
+    context: TransportContext,
+    _permit: AssociationPermit,
+}
+
 struct PeerGuard<P: JsonRpcProtocol> {
     protocol: Arc<P>,
-    peers: HashMap<SocketAddr, TransportContext>,
+    peers: HashMap<SocketAddr, HeldPeer>,
 }
 
 impl<P: JsonRpcProtocol> PeerGuard<P> {
-    fn open(&mut self, peer: SocketAddr, wsu2: bool) -> TransportContext {
-        if let Some(context) = self.peers.get(&peer) {
-            return context.clone();
+    fn open(&mut self, peer: SocketAddr, wsu2: bool) -> Option<TransportContext> {
+        if let Some(held) = self.peers.get(&peer) {
+            return Some(held.context.clone());
         }
         let context = TransportContext {
             transport: if wsu2 { "ws-coap" } else { "coap" }.to_owned(),
             connection_id: peer.to_string(),
         };
+        let permit = self.protocol.try_admit()?;
         self.protocol.session_opened(&context);
-        self.peers.insert(peer, context.clone());
-        context
+        self.peers.insert(
+            peer,
+            HeldPeer {
+                context: context.clone(),
+                _permit: permit,
+            },
+        );
+        Some(context)
     }
 }
 
 impl<P: JsonRpcProtocol> Drop for PeerGuard<P> {
     fn drop(&mut self) {
-        for context in self.peers.values() {
-            self.protocol.session_closed(context);
+        for held in self.peers.values() {
+            self.protocol.session_closed(&held.context);
         }
     }
 }

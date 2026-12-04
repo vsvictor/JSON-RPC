@@ -46,8 +46,13 @@ pub use prefix::FramePrefix;
 pub use server::transports::http1::{RunningWsHttp1, serve_ws_http1};
 pub use server::transports::http3::{RunningWsHttp3, serve_ws_http3};
 pub use server::transports::quic::{RunningWsQuic, serve_ws_quic};
-pub use server::transports::sctp::{RunningSctp, RunningWsSctp, serve_sctp, serve_ws_sctp};
+pub use server::transports::sctp::{
+    RunningSctp, RunningWsSctp, serve_sctp, serve_sctp_with_hook, serve_ws_sctp,
+    serve_ws_sctp_with_hook,
+};
 #[cfg(feature = "srt")]
-pub use server::transports::srt::{RunningSrt, RunningWsSrt, serve_srt, serve_ws_srt};
+pub use server::transports::srt::{
+    RunningSrt, RunningWsSrt, serve_srt, serve_srt_with_hook, serve_ws_srt, serve_ws_srt_with_hook,
+};
 pub use server::transports::tcp::{RunningWsTcp, serve_ws_tcp};
 pub use server::transports::tls::{RunningWsTls, serve_ws_tls};
