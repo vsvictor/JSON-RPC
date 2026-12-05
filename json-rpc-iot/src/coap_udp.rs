@@ -6,9 +6,15 @@
 //! does not fit in 1152 bytes is split into Block1 or Block2 and joined before
 //! the dispatcher sees it. A stream keeps that POST's token. The first frame
 //! may ride the POST acknowledgement. Each later frame is a confirmable
-//! message with the same token and a larger message id. Option 6 is not
-//! written. One body is one JSON document. A confirmable packet follows RFC
-//! 7252 §4.8: the first timeout is drawn from 2 s to 3 s and then doubles, and
+//! message with the same token and a larger message id. Observe is option 6.
+//! A confirmable POST with value 0 registers that non-empty token for the
+//! peer. The Content acknowledgement carries Observe. Later notifications of
+//! an active token reuse it, one Observe value across every Block2 frame.
+//! Value 1 removes that token. After the last registration is gone, the next
+//! document is not sent. A peer that never registered still gets a new token
+//! and no Observe option. One body is one JSON document. A confirmable packet
+//! follows RFC 7252 §4.8: the first timeout is drawn from 2 s to 3 s and then
+//! doubles, and
 //! the fourth retransmission is the last. The listener answers a repeated
 //! message id from an exchange-lifetime cache (247 s on those constants) and
 //! does not call the dispatcher again. An empty ping accepts an empty
@@ -51,6 +57,10 @@ const MAX_LATENCY: Duration = Duration::from_secs(100);
 const DRAW_SCALE: u16 = 1000;
 const CACHE_CAP: usize = 4096;
 const INBOX_CAP: usize = 64;
+const OBSERVE_REGISTER: u32 = 0;
+const OBSERVE_CANCEL: u32 = 1;
+/// RFC 7641 sequence numbers are 24 bits.
+const OBSERVE_MASK: u32 = 0x00FF_FFFF;
 
 struct Inner {
     socket: Arc<UdpSocket>,
@@ -1105,8 +1115,13 @@ where
         let Some(context) = peers.open(peer, wsu2) else {
             continue;
         };
+        let Some(book) = peers.observe_of(peer) else {
+            continue;
+        };
+        // Register before the notify task can send. Later posts update `book`.
+        let ack_observe = registration_value(&book, &packet);
         if let Some(incoming) = peers.take_notify(peer) {
-            spawn_notify(Arc::clone(&socket), peer, wsu2, incoming);
+            spawn_notify(Arc::clone(&socket), peer, wsu2, incoming, Arc::clone(&book));
         }
         if request_is_stream(&document) {
             drive_stream(
@@ -1125,8 +1140,15 @@ where
             .await;
             continue;
         }
-        let Some(replies) =
-            reply_unary(&packet, peers.protocol.as_ref(), &context, wsu2, &document).await
+        let Some(replies) = reply_unary(
+            &packet,
+            peers.protocol.as_ref(),
+            &context,
+            wsu2,
+            &document,
+            ack_observe,
+        )
+        .await
         else {
             continue;
         };
@@ -1173,6 +1195,23 @@ struct HeldPeer {
     context: TransportContext,
     _permit: AssociationPermit,
     notify: Option<mpsc::Receiver<Vec<u8>>>,
+    observe: Arc<Mutex<ObserveState>>,
+}
+
+/// One Observe registration. `next` is the 24-bit value of the next notice.
+struct ObserveSlot {
+    token: Vec<u8>,
+    next: u32,
+}
+
+/// Registrations of one peer. The notify task reads this at send time.
+///
+/// `engaged` stays set after the last token is removed, so the next document
+/// is not sent on a fresh token.
+#[derive(Default)]
+struct ObserveState {
+    engaged: bool,
+    slots: Vec<ObserveSlot>,
 }
 
 struct PeerGuard<P: JsonRpcProtocol> {
@@ -1199,6 +1238,7 @@ impl<P: JsonRpcProtocol> PeerGuard<P> {
                 context: context.clone(),
                 _permit: permit,
                 notify: Some(rx),
+                observe: Arc::new(Mutex::new(ObserveState::default())),
             },
         );
         Some(context)
@@ -1207,6 +1247,64 @@ impl<P: JsonRpcProtocol> PeerGuard<P> {
     fn take_notify(&mut self, peer: SocketAddr) -> Option<mpsc::Receiver<Vec<u8>>> {
         self.peers.get_mut(&peer)?.notify.take()
     }
+
+    fn observe_of(&self, peer: SocketAddr) -> Option<Arc<Mutex<ObserveState>>> {
+        self.peers.get(&peer).map(|held| Arc::clone(&held.observe))
+    }
+}
+
+/// Observe 0 registers a non-empty token. Observe 1 removes it.
+///
+/// Any other value does neither. The returned value is what the Content
+/// acknowledgement carries. It does not advance the counter: the next
+/// notification sends this value and then advances it.
+fn registration_value(state: &Mutex<ObserveState>, packet: &Packet) -> Option<u32> {
+    if packet.token.is_empty() {
+        return None;
+    }
+    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+    match packet.observe {
+        Some(OBSERVE_REGISTER) => {
+            state.engaged = true;
+            if let Some(slot) = state.slots.iter().find(|slot| slot.token == packet.token) {
+                return Some(slot.next & OBSERVE_MASK);
+            }
+            state.slots.push(ObserveSlot {
+                token: packet.token.clone(),
+                next: 0,
+            });
+            Some(0)
+        }
+        Some(OBSERVE_CANCEL) => {
+            state.slots.retain(|slot| slot.token != packet.token);
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Active tokens, or one fresh token when this peer never registered.
+///
+/// An engaged peer with no tokens left yields nothing: the document is not
+/// sent on a new token. Counters advance here, before any await.
+fn notify_targets(state: &Mutex<ObserveState>, ids: &AtomicU16) -> Vec<(Vec<u8>, Option<u32>)> {
+    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+    if state.slots.is_empty() {
+        if state.engaged {
+            return Vec::new();
+        }
+        let token = alloc_non_id(ids).to_be_bytes().to_vec();
+        return vec![(token, None)];
+    }
+    state
+        .slots
+        .iter_mut()
+        .map(|slot| {
+            let value = slot.next & OBSERVE_MASK;
+            slot.next = value.wrapping_add(1) & OBSERVE_MASK;
+            (slot.token.clone(), Some(value))
+        })
+        .collect()
 }
 
 fn spawn_notify(
@@ -1214,11 +1312,13 @@ fn spawn_notify(
     peer: SocketAddr,
     wsu2: bool,
     mut incoming: mpsc::Receiver<Vec<u8>>,
+    observe: Arc<Mutex<ObserveState>>,
 ) {
     tokio::spawn(async move {
         let ids = AtomicU16::new(1);
         while let Some(document) = incoming.recv().await {
-            if send_notify(&socket, peer, wsu2, &ids, &document).await == NotifyStep::Stop {
+            if send_notify(&socket, peer, wsu2, &ids, &document, &observe).await == NotifyStep::Stop
+            {
                 break;
             }
         }
@@ -1231,34 +1331,46 @@ enum NotifyStep {
     Stop,
 }
 
-/// One document, one 2-byte token, every piece `NON` / Content / Block2.
+/// One document on the registrations that exist at send time.
 ///
-/// `frame_payload`, `split_body`, or `encode_with` failing stops the task.
-/// A `send_to` error drops the rest of this document and allows the next one.
+/// A peer that never registered gets one new 2-byte token, `NON` / Content,
+/// and no Observe option. Each active registration gets one full copy, the
+/// same token, and one Observe value on every Block2 frame. An engaged peer
+/// with no tokens left sends nothing. `frame_payload`, `split_body`, or
+/// `encode_with` failing stops the task. A `send_to` error drops the rest of
+/// this document and allows the next one.
 async fn send_notify(
     socket: &UdpSocket,
     peer: SocketAddr,
     wsu2: bool,
     ids: &AtomicU16,
     document: &[u8],
+    observe: &Mutex<ObserveState>,
 ) -> NotifyStep {
     let Some(payload) = frame_payload(document, wsu2) else {
         return NotifyStep::Stop;
     };
-    let token = alloc_non_id(ids).to_be_bytes();
-    let Ok(pieces) = split_body(token.len(), document_options(document), &payload, false) else {
-        return NotifyStep::Stop;
-    };
-    let mut frames = Vec::with_capacity(pieces.len());
-    for (opts, chunk) in &pieces {
-        let id = alloc_non_id(ids);
-        let Ok(bytes) = encode_with(TYPE_NON, CODE_CONTENT, id, &token, opts, chunk) else {
+    let targets = notify_targets(observe, ids);
+    if targets.is_empty() {
+        return NotifyStep::Next;
+    }
+    let mut frames = Vec::new();
+    for (token, observe_value) in &targets {
+        let mut options = document_options(document);
+        options.observe = *observe_value;
+        let Ok(pieces) = split_body(token.len(), options, &payload, false) else {
             return NotifyStep::Stop;
         };
-        if bytes.len() > MAX_PACKET {
-            return NotifyStep::Stop;
+        for (opts, chunk) in &pieces {
+            let id = alloc_non_id(ids);
+            let Ok(bytes) = encode_with(TYPE_NON, CODE_CONTENT, id, token, opts, chunk) else {
+                return NotifyStep::Stop;
+            };
+            if bytes.len() > MAX_PACKET {
+                return NotifyStep::Stop;
+            }
+            frames.push(bytes);
         }
-        frames.push(bytes);
     }
     for bytes in &frames {
         if socket.send_to(bytes, peer).await.is_err() {
@@ -1553,6 +1665,7 @@ async fn reply_unary<P>(
     context: &TransportContext,
     wsu2: bool,
     document: &[u8],
+    observe: Option<u32>,
 ) -> Option<Vec<Vec<u8>>>
 where
     P: JsonRpcProtocol,
@@ -1563,7 +1676,9 @@ where
     {
         Some(body) => {
             let payload = frame_payload(&body, wsu2)?;
-            (payload, document_options(&body))
+            let mut options = document_options(&body);
+            options.observe = observe;
+            (payload, options)
         }
         None => {
             let bytes = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"").ok()?;
@@ -1694,15 +1809,15 @@ mod tests {
         Egress, JsonRpcProtocol, ProtocolFuture, RpcClientTransport, SessionFuture,
         SessionProtocol, TransportContext,
     };
-    use tokio::{net::UdpSocket, time::timeout};
+    use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
     use super::{
         CoapClientTransport, DRAW_SCALE, WebSocketCoapClientTransport, exchange_lifetime,
         retransmit_delay, serve_coap, serve_ws_coap,
     };
     use crate::coap::{
-        CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON, TYPE_RST,
-        decode, encode,
+        CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON, TYPE_NON,
+        TYPE_RST, WireOptions, decode, encode, encode_with,
     };
     use crate::wsu2;
 
@@ -1719,6 +1834,49 @@ mod tests {
     }
 
     impl SessionProtocol for Counted {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let echoed = Bytes::from(input.to_vec());
+            Box::pin(async move { Ok(Some(echoed)) })
+        }
+    }
+
+    struct ObserveProbe {
+        tx: std::sync::Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    }
+
+    impl ObserveProbe {
+        fn new() -> Self {
+            Self {
+                tx: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn sender(&self) -> mpsc::Sender<Vec<u8>> {
+            self.tx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .expect("bind_notify")
+        }
+    }
+
+    impl JsonRpcProtocol for ObserveProbe {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            let echo = input.to_vec();
+            Box::pin(async move { Some(Bytes::from(echo)) })
+        }
+
+        fn bind_notify(&self, _context: &TransportContext, sender: mpsc::Sender<Vec<u8>>) {
+            *self.tx.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
+        }
+    }
+
+    impl SessionProtocol for ObserveProbe {
         fn on_message<'a>(
             &'a self,
             input: &'a [u8],
@@ -2087,7 +2245,10 @@ mod tests {
         parts.sort_by_key(|packet| packet.block2.as_ref().unwrap().num);
         assert!(parts[0].payload.starts_with(b"WSU2"));
         assert_eq!(
-            parts.iter().filter(|p| p.payload.starts_with(b"WSU2")).count(),
+            parts
+                .iter()
+                .filter(|p| p.payload.starts_with(b"WSU2"))
+                .count(),
             1
         );
         let mut joined = Vec::new();
@@ -2133,7 +2294,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let guard = super::lock(&state);
-            let mut slot = guard.observer.lock().unwrap_or_else(|error| error.into_inner());
+            let mut slot = guard
+                .observer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             *slot = Some(json_rpc_transport::SessionObserver::new(move |bytes| {
                 let tx = tx.clone();
                 async move {
@@ -2152,15 +2316,13 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(super::lock(&state).non_blocks.len(), super::INBOX_CAP);
         let fresh = u16::MAX.to_be_bytes();
-        super::route(
-            &socket,
-            &state,
-            false,
-            non_piece(&fresh, 0, true, b"no"),
-        )
-        .await;
+        super::route(&socket, &state, false, non_piece(&fresh, 0, true, b"no")).await;
         assert_eq!(super::lock(&state).non_blocks.len(), super::INBOX_CAP);
-        assert!(!super::lock(&state).non_blocks.contains_key(fresh.as_slice()));
+        assert!(
+            !super::lock(&state)
+                .non_blocks
+                .contains_key(fresh.as_slice())
+        );
         let token0 = 0_u16.to_be_bytes();
         super::route(
             &socket,
@@ -2172,7 +2334,11 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().as_ref(), document);
         let guard = super::lock(&state);
         assert!(!guard.non_blocks.contains_key(token0.as_slice()));
-        assert!(guard.non_blocks.contains_key(1_u16.to_be_bytes().as_slice()));
+        assert!(
+            guard
+                .non_blocks
+                .contains_key(1_u16.to_be_bytes().as_slice())
+        );
         assert!(!guard.non_blocks.contains_key(fresh.as_slice()));
         assert_eq!(guard.non_blocks.len(), super::INBOX_CAP - 1);
     }
@@ -2182,7 +2348,13 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = client.local_addr().unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        super::spawn_notify(Arc::new(server), peer, wsu2, rx);
+        super::spawn_notify(
+            Arc::new(server),
+            peer,
+            wsu2,
+            rx,
+            Arc::new(std::sync::Mutex::new(super::ObserveState::default())),
+        );
         for document in documents {
             tx.send(document).await.unwrap();
         }
@@ -2227,7 +2399,11 @@ mod tests {
         }
         parts.sort_by_key(|packet| packet.block2.as_ref().unwrap().num);
         assert_eq!(
-            parts.iter().map(|packet| packet.token.clone()).collect::<std::collections::HashSet<_>>().len(),
+            parts
+                .iter()
+                .map(|packet| packet.token.clone())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
             usize::from(!parts.is_empty())
         );
         (plain, parts)
@@ -2238,7 +2414,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let guard = super::lock(&state);
-            let mut slot = guard.observer.lock().unwrap_or_else(|error| error.into_inner());
+            let mut slot = guard
+                .observer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             *slot = Some(json_rpc_transport::SessionObserver::new(move |bytes| {
                 let tx = tx.clone();
                 async move {
@@ -2272,5 +2451,330 @@ mod tests {
         )
         .unwrap();
         decode(&bytes).unwrap()
+    }
+
+    fn notify_document(method: &str, fill: usize) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {"k": "x".repeat(fill)}
+        }))
+        .unwrap()
+    }
+
+    fn observe_packet(
+        token: &[u8],
+        message_id: u16,
+        observe: u32,
+        body: &[u8],
+        wsu2: bool,
+    ) -> Vec<u8> {
+        let payload = if wsu2 {
+            wsu2::encode_document(body).unwrap()
+        } else {
+            body.to_vec()
+        };
+        let options = WireOptions {
+            observe: Some(observe),
+            ..WireOptions::default()
+        };
+        encode_with(TYPE_CON, CODE_POST, message_id, token, &options, &payload).unwrap()
+    }
+
+    async fn exchange(socket: &UdpSocket, dest: std::net::SocketAddr, bytes: &[u8]) -> Packet {
+        socket.send_to(bytes, dest).await.unwrap();
+        recv_packet(socket).await
+    }
+
+    async fn silence(socket: &UdpSocket) -> Vec<Packet> {
+        let mut buffer = vec![0_u8; MAX_PACKET];
+        let mut packets = Vec::new();
+        let first = timeout(Duration::from_millis(400), socket.recv_from(&mut buffer)).await;
+        let Ok(Ok((size, _))) = first else {
+            return packets;
+        };
+        packets.push(decode(&buffer[..size]).unwrap());
+        while let Ok(Ok((size, _))) =
+            timeout(Duration::from_millis(50), socket.recv_from(&mut buffer)).await
+        {
+            packets.push(decode(&buffer[..size]).unwrap());
+        }
+        packets
+    }
+
+    fn by_observe(packets: &[Packet]) -> Vec<(u32, Vec<Packet>)> {
+        let mut order = Vec::new();
+        for packet in packets {
+            let value = packet.observe.expect("observe");
+            if !order.contains(&value) {
+                order.push(value);
+            }
+        }
+        order
+            .into_iter()
+            .map(|value| {
+                let group = packets
+                    .iter()
+                    .filter(|packet| packet.observe == Some(value))
+                    .cloned()
+                    .collect();
+                (value, group)
+            })
+            .collect()
+    }
+
+    fn join_blocks(packets: &[Packet]) -> Vec<u8> {
+        let mut ordered = packets.to_vec();
+        ordered.sort_by_key(|packet| packet.block2.as_ref().map(|block| block.num).unwrap_or(0));
+        let mut out = Vec::new();
+        for (index, packet) in ordered.iter().enumerate() {
+            let block = packet.block2.as_ref().expect("block2");
+            assert_eq!(block.num, u32::try_from(index).unwrap());
+            assert_eq!(block.more, index + 1 != ordered.len());
+            out.extend_from_slice(&packet.payload);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn observe_second_notice_uses_the_same_token() {
+        let probe = Arc::new(ObserveProbe::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x11_u8, 0x22];
+        let register = observe_packet(
+            &token,
+            40,
+            0,
+            br#"{"jsonrpc":"2.0","method":"watch","id":1}"#,
+            false,
+        );
+        let ack = exchange(&socket, server.local_addr(), &register).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.token, token);
+        let ack_observe = ack.observe.expect("registration ack");
+        assert!(ack_observe <= 0x00FF_FFFF);
+
+        let first = notify_document("one", 2_000);
+        let second = notify_document("two", 3_000);
+        assert!(first.len() > MAX_PACKET);
+        assert!(second.len() > MAX_PACKET);
+        assert!(first.len() < json_rpc_core::MAX_MESSAGE_BYTES);
+        assert!(second.len() < json_rpc_core::MAX_MESSAGE_BYTES);
+        let tx = probe.sender();
+        tx.send(first.clone()).await.unwrap();
+        tx.send(second.clone()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert!(packets.len() > 2);
+        let mut ids = std::collections::HashSet::new();
+        for packet in &packets {
+            assert_eq!(packet.ty, TYPE_NON);
+            assert_eq!(packet.code, CODE_CONTENT);
+            assert_eq!(packet.token, token);
+            assert!(packet.observe.is_some());
+            assert_ne!(packet.message_id, 0);
+            assert!(ids.insert(packet.message_id));
+            assert!(packet.block2.is_some());
+            assert!(packet.block1.is_none());
+        }
+        let groups = by_observe(&packets);
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].0 <= 0x00FF_FFFF);
+        assert!(groups[1].0 <= 0x00FF_FFFF);
+        assert!(groups[1].0 > groups[0].0);
+        for (value, group) in &groups {
+            assert!(group.len() > 1);
+            assert!(group.iter().all(|packet| packet.observe == Some(*value)));
+            assert!(group.iter().all(|packet| packet.token == token));
+        }
+        let body_one = join_blocks(&groups[0].1);
+        let body_two = join_blocks(&groups[1].1);
+        assert_eq!(body_one, first);
+        assert_eq!(body_two, second);
+        assert_ne!(body_one.len(), first.len() + second.len());
+        let seen = deliver_notify(false, &packets).await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].as_ref(), first.as_slice());
+        assert_eq!(seen[1].as_ref(), second.as_slice());
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn observe_cancel_stops_the_next_notice() {
+        let probe = Arc::new(ObserveProbe::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x33_u8, 0x44];
+        let register = observe_packet(
+            &token,
+            41,
+            0,
+            br#"{"jsonrpc":"2.0","method":"watch","id":1}"#,
+            false,
+        );
+        let ack = exchange(&socket, server.local_addr(), &register).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.token, token);
+        assert!(ack.observe.is_some());
+
+        let one = notify_document("one", 1);
+        let two = notify_document("two", 1);
+        let three = notify_document("three", 1);
+        let tx = probe.sender();
+        tx.send(one.clone()).await.unwrap();
+        tx.send(two.clone()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert_eq!(packets.len(), 2);
+        for packet in &packets {
+            assert_eq!(packet.ty, TYPE_NON);
+            assert_eq!(packet.code, CODE_CONTENT);
+            assert_eq!(packet.token, token);
+            assert!(packet.observe.is_some());
+            assert!(packet.block2.is_none());
+        }
+        let seen = deliver_notify(false, &packets).await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].as_ref(), one.as_slice());
+        assert_eq!(seen[1].as_ref(), two.as_slice());
+
+        let cancel = observe_packet(
+            &token,
+            42,
+            1,
+            br#"{"jsonrpc":"2.0","method":"watch","id":2}"#,
+            false,
+        );
+        let ack = exchange(&socket, server.local_addr(), &cancel).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.token, token);
+
+        tx.send(three).await.unwrap();
+        let later = silence(&socket).await;
+        assert!(
+            later
+                .iter()
+                .all(|packet| packet.ty != TYPE_NON || packet.token != token)
+        );
+        assert!(later.is_empty());
+        let seen = deliver_notify(false, &later).await;
+        assert!(seen.is_empty());
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn observe_second_token_is_not_mixed() {
+        let probe = Arc::new(ObserveProbe::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token_a = [0x01_u8, 0x0a];
+        let token_b = [0x02_u8, 0x0b];
+        let request = br#"{"jsonrpc":"2.0","method":"watch","id":1}"#;
+        let ack_a = exchange(
+            &socket,
+            server.local_addr(),
+            &observe_packet(&token_a, 50, 0, request, false),
+        )
+        .await;
+        assert_eq!(ack_a.token, token_a);
+        assert!(ack_a.observe.is_some());
+        let ack_b = exchange(
+            &socket,
+            server.local_addr(),
+            &observe_packet(&token_b, 51, 0, request, false),
+        )
+        .await;
+        assert_eq!(ack_b.token, token_b);
+        assert!(ack_b.observe.is_some());
+
+        let document = notify_document("copy", 8);
+        probe.sender().send(document.clone()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert_eq!(packets.len(), 2);
+        let mut ids = std::collections::HashSet::new();
+        let mut both = token_a.to_vec();
+        both.extend_from_slice(&token_b);
+        for packet in &packets {
+            assert_eq!(packet.ty, TYPE_NON);
+            assert_eq!(packet.code, CODE_CONTENT);
+            assert!(packet.observe.is_some());
+            assert_ne!(packet.message_id, 0);
+            assert!(ids.insert(packet.message_id));
+            assert!(packet.token == token_a || packet.token == token_b);
+            assert_ne!(packet.token, both);
+            assert!(packet.block2.is_none());
+        }
+        let body_a = packets
+            .iter()
+            .find(|packet| packet.token == token_a)
+            .unwrap()
+            .payload
+            .clone();
+        let body_b = packets
+            .iter()
+            .find(|packet| packet.token == token_b)
+            .unwrap()
+            .payload
+            .clone();
+        assert_eq!(body_a, document);
+        assert_eq!(body_b, document);
+        assert_ne!(body_a.len(), document.len() * 2);
+        assert_ne!(body_b.len(), document.len() * 2);
+        let seen = deliver_notify(false, &packets).await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].as_ref(), document.as_slice());
+        assert_eq!(seen[1].as_ref(), document.as_slice());
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_coap_observe_stays_wsu2() {
+        let probe = Arc::new(ObserveProbe::new());
+        let server = serve_ws_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x0c_u8, 0x0d];
+        let request = br#"{"jsonrpc":"2.0","method":"watch","id":1}"#;
+        let ack = exchange(
+            &socket,
+            server.local_addr(),
+            &observe_packet(&token, 60, 0, request, true),
+        )
+        .await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.token, token);
+        assert!(ack.observe.is_some());
+        assert!(ack.payload.starts_with(b"WSU2"));
+
+        let document = br#"{"jsonrpc":"2.0","method":"note","params":{"n":1}}"#;
+        probe.sender().send(document.to_vec()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert_eq!(packets.len(), 1);
+        let packet = &packets[0];
+        assert_eq!(packet.ty, TYPE_NON);
+        assert_eq!(packet.code, CODE_CONTENT);
+        assert_eq!(packet.token, token);
+        assert!(packet.observe.is_some());
+        assert!(packet.block2.is_none());
+        assert!(packet.payload.starts_with(b"WSU2"));
+        match wsu2::decode_frame(&packet.payload).unwrap() {
+            wsu2::Frame::Document(body) => assert_eq!(body, document),
+            wsu2::Frame::Close | wsu2::Frame::Control => {
+                panic!("ws-coap payload is not a document")
+            }
+        }
+        let seen = deliver_notify(true, &packets).await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].as_ref(), document);
+        server.shutdown().await;
     }
 }
