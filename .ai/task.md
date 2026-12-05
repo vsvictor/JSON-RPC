@@ -2,7 +2,51 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза M прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K і L прийняті. Фаза N не відкрита.
+Відкрите завдання — N. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L і M прийняті.
+
+## Фаза N. Явний тег у тесті діалектів
+
+План: `.ai/plan_check_1.md`, фаза N. Джерело меж: `.ai/analize_check_1.md`, плаваючі теги `json-rpc/tests/dialects_on_brokers.rs`. Фази A–M не переписувати. Наступної фази немає. Виробничий MQTT, AMQP і SRT не змінювати. `json-rpc-iot/tests/brokers.rs`, `json-rpc-iot/tests/brokers/compose.yaml` і `send_udp` не змінювати. `#[ignore]` у модулях клієнта не знімати.
+
+### Суть
+
+`dialects_on_brokers.rs` у `docker run` передає `eclipse-mosquitto:2` і `rabbitmq:3`. Це плаваючі теги. Compose фази I уже тримає явні `eclipse-mosquitto:2.1.4-alpine` і `rabbitmq:3.13.7`.
+
+### Структура
+
+Два файли в `json-rpc/tests`. Нового крейта і ребра графа немає. `.github/workflows/ci.yml` не змінювати. Нового кроку Docker немає. `continue-on-error` не додавати.
+
+### Контракт
+
+У `json-rpc/tests/dialects_on_brokers.rs` два аргументи образу стають рівно `eclipse-mosquitto:2.1.4-alpine` і `rabbitmq:3.13.7`. Інші аргументи `docker run` лишаються: порт `127.0.0.1`, команда `mosquitto -c /mosquitto-no-auth.conf`, користувач `RABBITMQ_DEFAULT_USER=rpc`, пароль `RABBITMQ_DEFAULT_PASS=rpc`. Кадр, тема `json-rpc/requests` і черга `json-rpc.requests` не змінюються. Користувач URL лишається `rpc` / `rpc`.
+
+Файл і далі починається з `#![cfg(all(feature = "mqtt", feature = "amqp"))]`. Без цих фіч інтеграційний тест не компілюється і Docker не стартує. `#[ignore]` на нього не ставити.
+
+Свідок — новий файл `json-rpc/tests/broker_image_pins.rs`. Він без фіч `mqtt` і `amqp`. Він читає текст `dialects_on_brokers.rs` і не кличе `docker`, `Command` і мережу. Приймання — два повні аргументи в лапках:
+
+- `"eclipse-mosquitto:2.1.4-alpine"`
+- `"rabbitmq:3.13.7"`
+
+Плаваючі аргументи в лапках відсутні: `"eclipse-mosquitto:2"` і `"rabbitmq:3"`. Префікс `eclipse-mosquitto:2` без закривної лапки не є тим самим тегом, що `eclipse-mosquitto:2.1.4-alpine`. Те саме для `rabbitmq:3` і `rabbitmq:3.13.7`. Свідок також бачить, що в тексті лишились `RABBITMQ_DEFAULT_USER=rpc`, `RABBITMQ_DEFAULT_PASS=rpc`, `json-rpc/requests` і `json-rpc.requests`.
+
+Прогін із живим брокером зеленим не називати. Образи Mosquitto 2.0, `2-openssl`, `latest`, `rabbitmq:4`, `rabbitmq:3-management` і плаваючі `2.1` чи `3.13` не ставити.
+
+### Приймання
+
+- У `dialects_on_brokers.rs` аргументи образів є рівно `eclipse-mosquitto:2.1.4-alpine` і `rabbitmq:3.13.7`.
+- `cargo test --offline -p json-rpc --test broker_image_pins` проходить без Docker.
+- `cargo test --offline -p json-rpc --test dialects_on_brokers -- --list` без фіч `mqtt` і `amqp` показує 0 тестів.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах.
+- `.github/workflows/ci.yml` лишається без Docker і без `srt-live-transmit`.
+- Compose фази I лишається на тих самих двох тегах. Його свідок не переписувати.
+
+### Ризики, які не реалізовувати
+
+- Поставити Mosquitto 2.0 або RabbitMQ 4. Це інший образ.
+- Вважати `contains("eclipse-mosquitto:2")` перевіркою явного тега.
+- Додати крок CI, який стартує контейнер і називає кадр зеленим.
+- Перенести плаваючий тег у compose фази F або зняти `#[ignore]` із клієнтських модулів.
+- Запустити `dialects_on_brokers` із фічами `mqtt` і `amqp` і назвати цей прогін зеленим.
 
 ## Фаза M. FFI передає extras у той самий listen
 
