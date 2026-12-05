@@ -571,6 +571,7 @@ pub fn apply_sctp_profile(
     Ok(report)
 }
 
+// linux/sctp.h has no SCTP_EXPLICIT_EOR. MSG_EOR on send ends the record.
 #[cfg(unix)]
 fn apply_options(
     socket: &socket2::Socket,
@@ -590,7 +591,6 @@ fn apply_options(
     } else {
         report.no_delay = false;
     }
-    // linux/sctp.h has no SCTP_EXPLICIT_EOR. MSG_EOR on send ends the record.
     // SCTP_DISABLE_FRAGMENTS stays off. SCTP_MAXSEG 0 keeps the kernel PMTU.
     let _ = set_assoc(fd, SCTP_MAXSEG, 0);
     apply_initmsg(fd, profile, report);
@@ -1191,6 +1191,19 @@ struct GetaddrsOld {
     addr_num: i32,
     addrs: *mut libc::sockaddr,
 }
+
+/// RFC 6458 §8.1.28 on the listening socket. Non-zero enables the option.
+///
+/// The name is the FreeBSD libc constant. A rejected call leaves `MSG_EOR`
+/// on `send` as it stands.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn enable_explicit_eor(fd: i32) {
+    let _ = set_int(fd, libc::SCTP_EXPLICIT_EOR, 1);
+}
+
+/// This libc pin has no name for the option. `send` still passes `MSG_EOR`.
+#[cfg(all(unix, not(target_os = "freebsd")))]
+pub(crate) fn enable_explicit_eor(_fd: i32) {}
 
 #[cfg(unix)]
 fn set_int(fd: i32, option: i32, value: i32) -> io::Result<()> {

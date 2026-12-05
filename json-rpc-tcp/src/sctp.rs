@@ -107,9 +107,10 @@ mod platform {
         SCTP_SHUTDOWN_EVENT, SCTP_STREAM_CHANGE_EVENT, SCTP_UNORDERED, SctpAssocStatus,
         SctpAuthKey, SctpExtension, SctpManyDelivery, SctpPeerPath, SctpProfile, SctpSocketEnd,
         SctpSocketReport, SctpSocketStyle, SndInfo, add_streams, apply_sctp_profile, bindx_remove,
-        ensure_many_peel_off, gate_sctp_profile, peel_off_fd, pr_policy_for, read_assoc_ids,
-        read_local_addrs, read_max_burst, read_peer_addr_info, read_peer_addrs, read_status,
-        reset_association, reset_streams, set_peer_primary, set_primary, tune_accepted_association,
+        enable_explicit_eor, ensure_many_peel_off, gate_sctp_profile, peel_off_fd, pr_policy_for,
+        read_assoc_ids, read_local_addrs, read_max_burst, read_peer_addr_info, read_peer_addrs,
+        read_status, reset_association, reset_streams, set_peer_primary, set_primary,
+        tune_accepted_association,
     };
 
     pub(super) fn probe() -> Option<&'static str> {
@@ -183,6 +184,8 @@ mod platform {
             prepare_bound(&socket, first)?;
             let report =
                 apply_sctp_profile(&socket, profile, SctpSocketEnd::Listener, addresses, key)?;
+            // RFC 6458 §8.1.28, once, before accept. A refusal leaves MSG_EOR on send.
+            enable_explicit_eor(socket.as_raw_fd());
             socket.listen(128)?;
             let local_addr = socket.local_addr()?.as_socket().ok_or_else(|| {
                 io::Error::new(
@@ -2241,5 +2244,167 @@ mod tests {
         if let Some(reason) = super::sctp_unavailable() {
             assert_eq!(reason, "SCTP is not available");
         }
+    }
+
+    #[test]
+    fn explicit_eor_uses_the_libc_constant() {
+        let listener = strip_cfg_test(include_str!("sctp.rs"));
+        let profile = strip_cfg_test(include_str!("sctp_profile.rs"));
+        let option = format!("{}{}", "SCTP_EXPLICIT", "_EOR");
+        let libc_option = format!("libc::{option}");
+        let flags = format!("{} | {}", "libc::MSG_EOR", "libc::MSG_NOSIGNAL");
+
+        for name in ["send_plain", "sendmsg_parts"] {
+            let body = sole_body(&listener, name);
+            assert!(body.contains(&flags), "{name}");
+        }
+
+        let arms = items_named(&profile, "enable_explicit_eor");
+        assert_eq!(arms.len(), 2);
+        let freebsd = arms
+            .iter()
+            .find(|item| {
+                item.prelude.contains("target_os = \"freebsd\"") && !item.prelude.contains("not(")
+            })
+            .expect("freebsd arm");
+        assert!(freebsd.body.contains(&libc_option));
+        let other = arms
+            .iter()
+            .find(|item| item.prelude.contains("not(target_os = \"freebsd\")"))
+            .expect("other arm");
+        assert!(!other.body.contains("setsockopt"));
+        assert!(!other.body.contains(&option));
+
+        let binds = items_named(&listener, "bind_with");
+        assert_eq!(binds.len(), 2);
+        let listening = binds
+            .iter()
+            .find(|item| item.body.contains("socket.listen"))
+            .expect("listening bind");
+        let call = listening
+            .body
+            .find("enable_explicit_eor")
+            .expect("bind calls the option");
+        let listen = listening.body.find("socket.listen").expect("listen");
+        assert!(call < listen);
+        let closed = binds
+            .iter()
+            .find(|item| !item.body.contains("socket.listen"))
+            .expect("non-unix bind");
+        assert!(!closed.body.contains("enable_explicit_eor"));
+
+        let apply = sole_body(&profile, "apply_options");
+        assert!(!apply.contains(&option));
+        let tuned = items_named(&profile, "tune_accepted_association");
+        assert_eq!(tuned.len(), 2);
+        for item in &tuned {
+            assert!(!item.body.contains(&option));
+        }
+
+        let typed = format!("const {option}: i32 =");
+        let hex = format!("{option} = 0x");
+        for source in [&listener, &profile] {
+            assert!(!source.contains(&typed));
+            assert!(!source.contains(&hex));
+        }
+    }
+
+    struct Item<'a> {
+        prelude: &'a str,
+        body: &'a str,
+    }
+
+    fn sole_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let items = items_named(source, name);
+        assert_eq!(items.len(), 1, "{name}");
+        items[0].body
+    }
+
+    fn items_named<'a>(source: &'a str, fn_name: &str) -> Vec<Item<'a>> {
+        let needle = format!("fn {fn_name}");
+        let mut search_from = 0;
+        let mut items = Vec::new();
+        while let Some(rel) = source[search_from..].find(&needle) {
+            let index = search_from + rel;
+            let after_name = index + needle.len();
+            let boundary = source[after_name..].chars().next();
+            if boundary.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                search_from = after_name;
+                continue;
+            }
+            let Some(open) = source[after_name..].find('{') else {
+                break;
+            };
+            let open_abs = after_name + open;
+            let Some(close_rel) = matching_close(&source[open_abs..]) else {
+                break;
+            };
+            let close_abs = open_abs + close_rel;
+            let prelude_start = source[..index].rfind("#[").unwrap_or(index);
+            items.push(Item {
+                prelude: &source[prelude_start..index],
+                body: &source[open_abs + 1..close_abs],
+            });
+            search_from = close_abs + 1;
+        }
+        items
+    }
+
+    fn matching_close(text: &str) -> Option<usize> {
+        let mut depth = 0_i32;
+        for (index, ch) in text.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn strip_cfg_test(text: &str) -> String {
+        let mut production = String::new();
+        let mut rest = text;
+        while let Some(index) = rest.find("#[cfg(test)]") {
+            production.push_str(&rest[..index]);
+            rest = skip_item(&rest[index + "#[cfg(test)]".len()..]);
+        }
+        production.push_str(rest);
+        production
+    }
+
+    fn skip_item(text: &str) -> &str {
+        let mut start = None;
+        for (index, ch) in text.char_indices() {
+            if ch == '{' {
+                start = Some(index);
+                break;
+            }
+            if ch == ';' {
+                return &text[index + 1..];
+            }
+        }
+        let Some(start) = start else {
+            return "";
+        };
+        let mut depth = 0_i32;
+        for (index, ch) in text[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[start + index + 1..];
+                    }
+                }
+                _ => {}
+            }
+        }
+        ""
     }
 }
