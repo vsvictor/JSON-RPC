@@ -2,6 +2,8 @@
 //!
 //! [`quic_identity_from_pem`] reads bytes and returns the certificate chain
 //! and the private key. [`quic_endpoint`] is the step that binds a UDP socket.
+//! [`quic_endpoint_with_client_roots`] is that same endpoint and also requires
+//! a client certificate that chains to the supplied roots.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -105,9 +107,60 @@ pub fn quic_endpoint_with_alpn(
     .with_single_cert(identity.certs, identity.key)
     .map_err(|error| QuicPemError::new(error.to_string()))?;
     tls.alpn_protocols = vec![alpn.to_vec()];
+    open_profiled_server(addr, tls)
+}
+
+/// Bind `addr` and require a client certificate that chains to `roots_pem`.
+///
+/// `roots_pem` is one or more `CERTIFICATE` blocks. [`quic_endpoint_with_alpn`]
+/// does not ask for a client certificate. This function uses
+/// `WebPkiClientVerifier` on the `ring` provider and TLS 1.3 only.
+/// `allow_unauthenticated` is not called, so a client without a certificate
+/// does not finish the handshake. [`apply_quic_profile`] runs once with
+/// [`QuicProfile::default`] before [`quinn::Endpoint::new`]. Early data stays
+/// off. The PEM bytes are not copied into the error.
+///
+/// # Errors
+///
+/// `empty ALPN` when `alpn` is empty. `empty PEM` when the server chain is
+/// empty, or when `roots_pem` is empty, holds no certificate, or does not
+/// parse. Those checks return before a socket is opened.
+pub fn quic_endpoint_with_client_roots(
+    addr: SocketAddr,
+    identity: QuicIdentity,
+    alpn: &[u8],
+    roots_pem: &[u8],
+) -> Result<quinn::Endpoint, QuicPemError> {
+    if alpn.is_empty() {
+        return Err(QuicPemError::new("empty ALPN"));
+    }
+    if identity.certs.is_empty() {
+        return Err(QuicPemError::new("empty PEM"));
+    }
+    let roots = client_root_store(roots_pem)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|error| QuicPemError::new(error.to_string()))?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| QuicPemError::new(error.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(identity.certs, identity.key)
+        .map_err(|error| QuicPemError::new(error.to_string()))?;
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    open_profiled_server(addr, tls)
+}
+
+fn open_profiled_server(
+    addr: SocketAddr,
+    mut tls: rustls::ServerConfig,
+) -> Result<quinn::Endpoint, QuicPemError> {
     let profile = QuicProfile::default();
     tls.max_early_data_size = early_data_limit(profile.zero_rtt);
-
     let mut endpoint_config = quinn::EndpointConfig::default();
     let mut transport = quinn::TransportConfig::default();
     apply_quic_profile(&mut endpoint_config, &mut transport, &profile)
@@ -126,6 +179,27 @@ pub fn quic_endpoint_with_alpn(
         .map_err(|error| QuicPemError::new(error.to_string()))?;
     quinn::Endpoint::new(endpoint_config, Some(server_config), socket, runtime)
         .map_err(|error| QuicPemError::new(error.to_string()))
+}
+
+/// Trust anchors for client certificates. A bad document is `empty PEM` and
+/// the bytes are not part of the error.
+fn client_root_store(pem: &[u8]) -> Result<rustls::RootCertStore, QuicPemError> {
+    if pem.is_empty() {
+        return Err(QuicPemError::new("empty PEM"));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    let mut found = false;
+    for item in CertificateDer::pem_slice_iter(pem) {
+        let cert = item.map_err(|_| QuicPemError::new("empty PEM"))?;
+        found = true;
+        if roots.add(cert).is_err() {
+            return Err(QuicPemError::new("empty PEM"));
+        }
+    }
+    if !found || roots.is_empty() {
+        return Err(QuicPemError::new("empty PEM"));
+    }
+    Ok(roots)
 }
 
 fn early_data_limit(zero_rtt: bool) -> u32 {
@@ -159,7 +233,10 @@ mod tests {
 
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-    use super::{QuicIdentity, early_data_limit, quic_endpoint_with_alpn, quic_identity_from_pem};
+    use super::{
+        QuicIdentity, early_data_limit, quic_endpoint_with_alpn, quic_endpoint_with_client_roots,
+        quic_identity_from_pem,
+    };
     use crate::QuicProfile;
 
     #[test]
@@ -187,6 +264,23 @@ mod tests {
         match quic_endpoint_with_alpn(addr, identity, b"") {
             Ok(_) => panic!("empty ALPN"),
             Err(error) => assert!(error.to_string().contains("empty ALPN")),
+        }
+    }
+
+    #[test]
+    fn client_roots_empty_inputs_return_before_a_socket() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+        let empty = || QuicIdentity {
+            certs: Vec::new(),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(vec![1_u8])),
+        };
+        match quic_endpoint_with_client_roots(addr, empty(), b"", b"") {
+            Ok(_) => panic!("empty ALPN"),
+            Err(error) => assert_eq!(error.to_string(), "empty ALPN"),
+        }
+        match quic_endpoint_with_client_roots(addr, empty(), b"json-rpc", b"") {
+            Ok(_) => panic!("empty PEM"),
+            Err(error) => assert_eq!(error.to_string(), "empty PEM"),
         }
     }
 

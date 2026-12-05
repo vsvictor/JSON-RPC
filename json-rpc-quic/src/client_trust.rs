@@ -236,17 +236,12 @@ fn client_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, QuicPemError> {
 mod tests {
     use std::net::SocketAddr;
     use std::path::Path;
-    use std::sync::Arc;
     use std::time::Duration;
-
-    use rustls::RootCertStore;
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     use super::QuicClientTrust;
     use crate::{
-        QUIC_ALPN, QuicClientTransport, QuicExtension, QuicProfile, apply_quic_profile,
-        quic_endpoint, quic_identity_from_pem,
+        QUIC_ALPN, QuicClientTransport, QuicExtension, QuicProfile, quic_endpoint,
+        quic_endpoint_with_client_roots, quic_identity_from_pem,
     };
 
     #[tokio::test]
@@ -338,6 +333,88 @@ mod tests {
                 .to_string(),
             "empty PEM"
         );
+    }
+
+    #[tokio::test]
+    async fn quic_endpoint_accepts_a_client_without_a_certificate() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let material = issued_material();
+            let mut anonymous = QuicClientTrust::new();
+            anonymous
+                .replace_roots(material.ca_pem.as_bytes())
+                .unwrap();
+            let opened = attempt(
+                &material.server_cert_pem,
+                &material.server_key_pem,
+                &anonymous,
+                "localhost",
+            )
+            .await;
+            assert!(opened.is_ok(), "{opened:?}");
+        })
+        .await
+        .expect("anonymous client");
+    }
+
+    #[tokio::test]
+    async fn client_cert_signed_by_another_root_is_rejected() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let material = issued_material();
+            let other_key = rcgen::KeyPair::generate().unwrap();
+            let mut other_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            other_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            other_params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+            ];
+            let other_ca = other_params.self_signed(&other_key).unwrap();
+            let client_key = rcgen::KeyPair::generate().unwrap();
+            let mut client_params =
+                rcgen::CertificateParams::new(vec!["other-client".into()]).unwrap();
+            client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            client_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            let client_cert = client_params
+                .signed_by(&client_key, &other_ca, &other_key)
+                .unwrap();
+            let mut trust = QuicClientTrust::new();
+            trust
+                .replace_roots(material.ca_pem.as_bytes())
+                .unwrap();
+            trust
+                .set_client_identity(
+                    client_cert.pem().as_bytes(),
+                    client_key.serialize_pem().as_bytes(),
+                )
+                .unwrap();
+            let rejected = handshake(&trust, &material).await;
+            assert!(rejected.is_err(), "{rejected:?}");
+        })
+        .await
+        .expect("other root");
+    }
+
+    #[test]
+    fn empty_client_roots_return_before_the_socket() {
+        let material = issued_material();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let identity = || {
+            quic_identity_from_pem(
+                material.server_cert_pem.as_bytes(),
+                material.server_key_pem.as_bytes(),
+            )
+            .unwrap()
+        };
+        for roots in [
+            &b""[..],
+            b"not-a-certificate".as_slice(),
+            b"-----BEGIN CERTIFICATE-----\n****\n-----END CERTIFICATE-----\n".as_slice(),
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".as_slice(),
+        ] {
+            match quic_endpoint_with_client_roots(addr, identity(), QUIC_ALPN, roots) {
+                Ok(_) => panic!("empty PEM"),
+                Err(error) => assert_eq!(error.to_string(), "empty PEM"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -486,42 +563,18 @@ mod tests {
     }
 
     fn server_requiring_client(material: &Issued) -> quinn::Endpoint {
-        let mut roots = RootCertStore::empty();
-        for item in CertificateDer::pem_slice_iter(material.ca_pem.as_bytes()) {
-            roots.add(item.expect("ca")).expect("anchor");
-        }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::clone(&provider),
+        let identity = quic_identity_from_pem(
+            material.server_cert_pem.as_bytes(),
+            material.server_key_pem.as_bytes(),
         )
-        .build()
-        .expect("verifier");
-        let certs: Vec<_> = CertificateDer::pem_slice_iter(material.server_cert_pem.as_bytes())
-            .map(|item| item.expect("server cert"))
-            .collect();
-        let key =
-            PrivateKeyDer::from_pem_slice(material.server_key_pem.as_bytes()).expect("server key");
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("tls 1.3")
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .expect("server identity");
-        tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-        tls.max_early_data_size = 0;
-        let profile = QuicProfile::default();
-        let mut endpoint_config = quinn::EndpointConfig::default();
-        let mut transport = quinn::TransportConfig::default();
-        apply_quic_profile(&mut endpoint_config, &mut transport, &profile).expect("profile");
-        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("crypto");
-        let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        server.transport_config(Arc::new(transport));
-        let runtime = quinn::default_runtime().expect("runtime");
-        let socket =
-            std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
-        socket.set_nonblocking(true).expect("nonblocking");
-        quinn::Endpoint::new(endpoint_config, Some(server), socket, runtime).expect("endpoint")
+        .expect("server identity");
+        quic_endpoint_with_client_roots(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            identity,
+            QUIC_ALPN,
+            material.ca_pem.as_bytes(),
+        )
+        .expect("endpoint")
     }
 
     async fn handshake(trust: &QuicClientTrust, material: &Issued) -> Result<(), String> {

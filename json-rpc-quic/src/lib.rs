@@ -37,7 +37,8 @@ pub use client::transports::http3::Http3ClientTransport;
 pub use client::transports::quic::QuicClientTransport;
 pub use client_trust::QuicClientTrust;
 pub use identity::{
-    QuicIdentity, QuicPemError, quic_endpoint, quic_endpoint_with_alpn, quic_identity_from_pem,
+    QuicIdentity, QuicPemError, quic_endpoint, quic_endpoint_with_alpn,
+    quic_endpoint_with_client_roots, quic_identity_from_pem,
 };
 pub use profile::{
     QuicCongestion, QuicConnectionReport, QuicDatagramError, QuicEndpointReport, QuicExtension,
