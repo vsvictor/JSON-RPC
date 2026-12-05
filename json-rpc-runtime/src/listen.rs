@@ -47,11 +47,27 @@ pub struct ListenPlan {
 }
 
 /// TLS acceptor, QUIC identity, and the PEM bytes [`prepare_pem`] accepted.
+///
+/// `client_roots` starts empty. Empty roots keep [`json_rpc_quic::quic_endpoint`]
+/// and [`json_rpc_quic::quic_endpoint_with_alpn`]. TCP TLS is unchanged.
 pub struct PreparedCrypto {
     tls: TlsAcceptor,
     quic: QuicIdentity,
     cert_pem: Vec<u8>,
     key_pem: Vec<u8>,
+    client_roots: Vec<u8>,
+}
+
+impl PreparedCrypto {
+    /// Replace the client-root PEM used by the QUIC listeners.
+    ///
+    /// An empty slice keeps the former path. A non-empty slice is passed to
+    /// [`json_rpc_quic::quic_endpoint_with_client_roots`]. The bytes are not
+    /// copied into [`ListenError`].
+    pub fn with_client_roots(mut self, roots_pem: &[u8]) -> Self {
+        self.client_roots = roots_pem.to_vec();
+        self
+    }
 }
 
 /// Listeners started by [`listen`].
@@ -176,6 +192,7 @@ pub fn prepare_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<PreparedCrypto, Li
         quic,
         cert_pem: cert_pem.to_vec(),
         key_pem: key_pem.to_vec(),
+        client_roots: Vec::new(),
     })
 }
 
@@ -211,10 +228,12 @@ pub async fn listen(
         quic,
         cert_pem,
         key_pem,
+        client_roots,
     } = crypto;
-    let mut bound = bind_four(&server, &plan, tls, quic).await?;
+    let mut bound = bind_four(&server, &plan, tls, quic, &client_roots).await?;
     bound.cert_pem = cert_pem;
     bound.key_pem = key_pem;
+    bound.client_roots = client_roots;
     for (kind, addr) in &plan.extras {
         if let Err(error) = bound
             .add(*kind, *addr, &server, plan.srt_passphrase.as_deref())
@@ -293,6 +312,7 @@ struct Bound {
     quic: json_rpc_quic::RunningQuic,
     cert_pem: Vec<u8>,
     key_pem: Vec<u8>,
+    client_roots: Vec<u8>,
     extras: Vec<(TransportKind, SocketAddr)>,
     extra_listeners: Vec<ExtraListener>,
     brokers: Vec<json_rpc_iot::RunningBroker>,
@@ -383,6 +403,7 @@ async fn bind_four(
     plan: &ListenPlan,
     tls_acceptor: TlsAcceptor,
     quic_identity: QuicIdentity,
+    client_roots: &[u8],
 ) -> Result<Bound, ListenError> {
     let deadline = plan.shutdown_deadline;
     let tcp_listener = TcpListener::bind(plan.tcp)
@@ -419,7 +440,17 @@ async fn bind_four(
     };
     tls.set_shutdown_deadline(deadline);
 
-    let endpoint = match json_rpc_quic::quic_endpoint(plan.quic, quic_identity) {
+    let endpoint = if client_roots.is_empty() {
+        json_rpc_quic::quic_endpoint(plan.quic, quic_identity)
+    } else {
+        json_rpc_quic::quic_endpoint_with_client_roots(
+            plan.quic,
+            quic_identity,
+            json_rpc_quic::QUIC_ALPN,
+            client_roots,
+        )
+    };
+    let endpoint = match endpoint {
         Ok(endpoint) => endpoint,
         Err(error) => {
             tcp.shutdown().await;
@@ -446,6 +477,7 @@ async fn bind_four(
         quic,
         cert_pem: Vec::new(),
         key_pem: Vec::new(),
+        client_roots: Vec::new(),
         extras: Vec::new(),
         extra_listeners: Vec::new(),
         brokers: Vec::new(),
@@ -458,8 +490,18 @@ macro_rules! quic_family {
     ($addr:expr, $bound:expr, $alpn:expr) => {{
         let identity = json_rpc_quic::quic_identity_from_pem(&$bound.cert_pem, &$bound.key_pem)
             .map_err(|error| ListenError::new(error.to_string()))?;
-        json_rpc_quic::quic_endpoint_with_alpn($addr, identity, $alpn)
+        if $bound.client_roots.is_empty() {
+            json_rpc_quic::quic_endpoint_with_alpn($addr, identity, $alpn)
+                .map_err(|error| ListenError::new(error.to_string()))?
+        } else {
+            json_rpc_quic::quic_endpoint_with_client_roots(
+                $addr,
+                identity,
+                $alpn,
+                &$bound.client_roots,
+            )
             .map_err(|error| ListenError::new(error.to_string()))?
+        }
     }};
 }
 

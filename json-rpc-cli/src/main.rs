@@ -621,6 +621,27 @@ async fn start_listen(
         .map_err(|error| hide_broker_urls(error.to_string(), brokers))
 }
 
+/// [`start_listen`] with an explicit client-root PEM. Empty bytes keep the former path.
+///
+/// This does not read a new environment variable and does not pass `JSON_RPC_CA`
+/// into the switch. The PEM bytes are not copied into the error.
+async fn start_listen_with_client_roots(
+    server: &Arc<RpcServer>,
+    ip: IpAddr,
+    extras: &[TransportKind],
+    material: &Material,
+    brokers: &BrokerPair,
+    client_roots_pem: &[u8],
+) -> Result<ListenHandle, String> {
+    let crypto = prepare_pem(&material.cert_pem, &material.key_pem)
+        .map_err(|error| error.to_string())?
+        .with_client_roots(client_roots_pem);
+    let plan = listen_plan(ip, extras, brokers, srt_passphrase());
+    listen(Arc::clone(server), plan, crypto)
+        .await
+        .map_err(|error| hide_broker_urls(error.to_string(), brokers))
+}
+
 fn print_bound(handle: &ListenHandle, extras: &[TransportKind]) {
     for kind in [
         TransportKind::Tcp,
@@ -1212,6 +1233,44 @@ mod broker_plan {
             };
             assert_eq!(error, json_rpc::AMQP_NOT_LINKED);
             assert!(!error.contains(amqp_url));
+        });
+    }
+
+    #[test]
+    fn explicit_client_roots_do_not_read_json_rpc_ca() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let identity =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let material = super::Material {
+                cert_pem: identity.cert.pem().into_bytes(),
+                key_pem: identity.key_pair.serialize_pem().into_bytes(),
+            };
+            let server = super::echo_server().unwrap();
+            let roots = b"not-a-certificate SECRET-ROOTS";
+            let error = match super::start_listen_with_client_roots(
+                &server,
+                std::net::IpAddr::from([127, 0, 0, 1]),
+                &[],
+                &material,
+                &super::broker_pair(None, None),
+                roots,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    handle.close().await;
+                    panic!("bad PEM kept the listeners");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(error, "empty PEM");
+            assert!(!error.contains("SECRET-ROOTS"));
+            assert!(!error.contains("JSON_RPC_CA"));
         });
     }
 }

@@ -48,58 +48,45 @@ impl FfiListener {
         extras: Vec<String>,
         srt_passphrase: Option<String>,
     ) -> Result<Arc<Self>, BindingError> {
-        let named = match named_extras(&extras) {
-            Ok(named) => named,
-            Err(message) => return Err(BindingError::FfiError(message)),
-        };
-        let mqtt = present_url(mqtt_url);
-        let amqp = present_url(amqp_url);
-        let passphrase = present_url(srt_passphrase);
-        let hidden = [mqtt.clone(), amqp.clone()];
-        let hidden_passphrase = passphrase.clone();
-        let plan_extras = named.iter().map(|(_, kind)| (*kind, loopback())).collect();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|error| BindingError::FfiError(error.to_string()))?;
-        let started = runtime.block_on(async move {
-            let crypto = json_rpc::prepare_pem(cert_pem.as_bytes(), key_pem.as_bytes())
-                .map_err(|error| error.to_string())?;
-            let server = Arc::new(json_rpc::RpcServer::new());
-            json_rpc::listen(
-                server,
-                listen_plan(mqtt, amqp, plan_extras, passphrase),
-                crypto,
-            )
-            .await
-            .map_err(|error| error.to_string())
-        });
-        let handle = match started {
-            Ok(handle) => handle,
-            Err(message) => {
-                return Err(BindingError::FfiError(hide_urls(
-                    message,
-                    &hidden,
-                    hidden_passphrase.as_deref(),
-                )));
-            }
-        };
-        let mut extra_addrs = BTreeMap::new();
-        for (name, kind) in named {
-            if let Some(addr) = handle.listener_addr(kind) {
-                extra_addrs.insert(name, addr.to_string());
-            }
-        }
-        Ok(Arc::new(Self {
-            tcp: handle.tcp_addr().to_string(),
-            udp: handle.udp_addr().to_string(),
-            tls: handle.tls_addr().to_string(),
-            quic: handle.quic_addr().to_string(),
-            extras: extra_addrs,
-            handle: Mutex::new(Some(handle)),
-            runtime,
-        }))
+        open(
+            cert_pem,
+            key_pem,
+            mqtt_url,
+            amqp_url,
+            extras,
+            srt_passphrase,
+            None,
+        )
+    }
+
+    /// [`Self::listen`] with an explicit client-root PEM for the QUIC listeners.
+    ///
+    /// An empty string keeps the former path. This does not read the environment
+    /// and does not use `JSON_RPC_CA`. The PEM bytes are not copied into the error.
+    ///
+    /// # Errors
+    ///
+    /// The same refusals as [`Self::listen`]. A non-empty PEM that does not parse
+    /// is `empty PEM` and leaves no listener.
+    #[uniffi::constructor]
+    pub fn listen_with_client_roots(
+        cert_pem: String,
+        key_pem: String,
+        mqtt_url: Option<String>,
+        amqp_url: Option<String>,
+        extras: Vec<String>,
+        srt_passphrase: Option<String>,
+        client_roots_pem: String,
+    ) -> Result<Arc<Self>, BindingError> {
+        open(
+            cert_pem,
+            key_pem,
+            mqtt_url,
+            amqp_url,
+            extras,
+            srt_passphrase,
+            Some(client_roots_pem),
+        )
     }
 
     /// Local TCP address. The plan port was 0, so this port is the one the OS chose.
@@ -155,6 +142,72 @@ impl Drop for FfiListener {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn open(
+    cert_pem: String,
+    key_pem: String,
+    mqtt_url: Option<String>,
+    amqp_url: Option<String>,
+    extras: Vec<String>,
+    srt_passphrase: Option<String>,
+    client_roots_pem: Option<String>,
+) -> Result<Arc<FfiListener>, crate::bind::BindingError> {
+    let named = match named_extras(&extras) {
+        Ok(named) => named,
+        Err(message) => return Err(crate::bind::BindingError::FfiError(message)),
+    };
+    let mqtt = present_url(mqtt_url);
+    let amqp = present_url(amqp_url);
+    let passphrase = present_url(srt_passphrase);
+    let hidden = [mqtt.clone(), amqp.clone()];
+    let hidden_passphrase = passphrase.clone();
+    let plan_extras = named.iter().map(|(_, kind)| (*kind, loopback())).collect();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|error| crate::bind::BindingError::FfiError(error.to_string()))?;
+    let started = runtime.block_on(async move {
+        let mut crypto = json_rpc::prepare_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+            .map_err(|error| error.to_string())?;
+        if let Some(roots) = client_roots_pem {
+            crypto = crypto.with_client_roots(roots.as_bytes());
+        }
+        let server = Arc::new(json_rpc::RpcServer::new());
+        json_rpc::listen(
+            server,
+            listen_plan(mqtt, amqp, plan_extras, passphrase),
+            crypto,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    });
+    let handle = match started {
+        Ok(handle) => handle,
+        Err(message) => {
+            return Err(crate::bind::BindingError::FfiError(hide_urls(
+                message,
+                &hidden,
+                hidden_passphrase.as_deref(),
+            )));
+        }
+    };
+    let mut extra_addrs = BTreeMap::new();
+    for (name, kind) in named {
+        if let Some(addr) = handle.listener_addr(kind) {
+            extra_addrs.insert(name, addr.to_string());
+        }
+    }
+    Ok(Arc::new(FfiListener {
+        tcp: handle.tcp_addr().to_string(),
+        udp: handle.udp_addr().to_string(),
+        tls: handle.tls_addr().to_string(),
+        quic: handle.quic_addr().to_string(),
+        extras: extra_addrs,
+        handle: Mutex::new(Some(handle)),
+        runtime,
+    }))
 }
 
 fn present_url(value: Option<String>) -> Option<String> {
@@ -537,6 +590,29 @@ mod tests {
         let error = refused(None, vec!["tcp".to_owned()], None);
         assert_eq!(error, "Tcp uses a dedicated port");
         assert!(!error.contains("gateway"));
+    }
+
+    #[test]
+    fn bad_client_roots_are_empty_pem_and_leave_no_listener() {
+        let (cert, key) = pem();
+        let error = match FfiListener::listen_with_client_roots(
+            cert,
+            key,
+            None,
+            None,
+            Vec::new(),
+            None,
+            "not-a-certificate SECRET-ROOTS".to_owned(),
+        ) {
+            Ok(listener) => {
+                listener.close();
+                panic!("bad PEM kept the listeners");
+            }
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(error, "empty PEM");
+        assert!(!error.contains("SECRET-ROOTS"));
+        assert!(!error.contains("JSON_RPC_CA"));
     }
 
     #[test]
