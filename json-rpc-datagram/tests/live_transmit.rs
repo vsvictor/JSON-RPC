@@ -54,9 +54,13 @@ fn free_udp() -> u16 {
 fn send_udp(port: u16, payload: &[u8]) {
     let socket = match std::net::UdpSocket::bind("127.0.0.1:0") {
         Ok(socket) => socket,
-        Err(_) => return,
+        Err(error) => panic!("udp bind failed: {error}"),
     };
-    let _ = socket.send_to(payload, SocketAddr::from(([127, 0, 0, 1], port)));
+    let sent = match socket.send_to(payload, SocketAddr::from(([127, 0, 0, 1], port))) {
+        Ok(sent) => sent,
+        Err(error) => panic!("udp send failed: {error}"),
+    };
+    assert_eq!(sent, payload.len(), "udp send was short");
 }
 
 fn spawn_transmit(binary: &PathBuf, udp_port: u16, srt_port: u16, passphrase: &str) -> StopChild {

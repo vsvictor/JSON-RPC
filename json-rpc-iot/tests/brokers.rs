@@ -200,6 +200,24 @@ mod witness {
         }
     }
 
+    #[test]
+    fn compose_pins_explicit_broker_images() {
+        let compose = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/brokers/compose.yaml");
+        let text = std::fs::read_to_string(&compose).expect("compose fixture is missing");
+        let images: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("image:"))
+            .collect();
+        assert_eq!(
+            images,
+            vec![
+                "image: eclipse-mosquitto:2.1.4-alpine",
+                "image: rabbitmq:3.13.7",
+            ]
+        );
+    }
+
     fn compose_restart(service: &str) {
         let compose = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/brokers/compose.yaml");
         assert!(compose.is_file(), "compose fixture is missing");

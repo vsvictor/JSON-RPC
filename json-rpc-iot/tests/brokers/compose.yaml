@@ -5,7 +5,7 @@
 # JSON_RPC_TEST_AMQP_URL=amqp://json-rpc-amqp:json-rpc-amqp-fixture@127.0.0.1:56721/%2f
 services:
   mosquitto:
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:2.1.4-alpine
     ports:
       - "127.0.0.1:18831:1883"
     volumes:
@@ -13,7 +13,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command: "mosquitto_passwd -b -c /tmp/json-rpc-mqtt.pw json-rpc-mqtt json-rpc-mqtt-fixture && exec mosquitto -c /mosquitto/config/mosquitto.conf"
   rabbitmq:
-    image: rabbitmq:3
+    image: rabbitmq:3.13.7
     ports:
       - "127.0.0.1:56721:5672"
     environment:
