@@ -2,7 +2,74 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита.
+Черга: фаза X. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Типовий діалект фази — `"4.0"`.
+
+## Фаза X. Типовий діалект `"4.0"`
+
+План: `.ai/plan_next.md`, фаза X. Власник назвав `"4.0"`. Кроки 1–14 не переробляти.
+
+Здача — типовий `RpcServer` і шлюз разом пропонують `"4.0"`. Викликач, який лишається на `"2.0"`, має явний `stay_dialect_2`. Декодер `"2.0"` з `options` лишається `-32600`. Вердикт у `.ai/result.md` пише рев’юер після здачі.
+
+### Суть
+
+`RpcServer::new` і `new_with_limits` ставлять `dialect_4` у `true`. `builder().build()` іде через `new_with_limits`, тож теж. `allowed` лишається `DialectSet::v2_only()`. Нове з’єднання починає з `"2.0"`. Документ `"4.0"` до успішного `rpc.negotiate` цієї сесії лишається відхиленим. Перше повідомлення negotiate лишається `"2.0"`. `enable_dialect_4` лишається і далі ставить прапор у `true`. `enable_dialect_3` лишається окремим дозволом `"3.0"`.
+
+`RpcServer::stay_dialect_2` ставить `dialect_4` у `false` і повертає `&Self`. Відкрита сесія тримає знімок із `session_opened`. Наступна сесія цього прапора не має.
+
+`ControlClient::new` шле сповіщення з `jsonrpc` `"4.0"`. `ControlClient::stay_dialect_2` на `&mut self` повертає наступні сповіщення на `"2.0"`. Команда `register_client` лишається документом `action` без поля `jsonrpc`.
+
+### Контракт
+
+`stay_dialect_2` не знімає `Dialect::V3`, якщо викликач уже кликав `enable_dialect_3`. Найновіший спільний діалект лишається порядком `V4`, `V3`, `V2`.
+
+- Типовий сервер і пропозиція `["2.0","3.0","4.0"]` дають `"4.0"`.
+- `stay_dialect_2` і та сама пропозиція дають `"2.0"`.
+- `stay_dialect_2`, потім `enable_dialect_3`, і та сама пропозиція дають `"3.0"`.
+- Типовий сервер із `enable_dialect_3` і та сама пропозиція дають `"4.0"`.
+
+Сесія, відкрита до `stay_dialect_2`, на тій самій пропозиції лишає `"4.0"`. Сесія, відкрита після, дає `"2.0"`.
+
+`"2.0"` разом із `options` лишається `-32600`. Декодер цього правила не переписується. Клієнтський `DialectPreference::StayV2` лишається типовим і `rpc.negotiate` не шле.
+
+`encode_notification` у `json-rpc-callback` лишається `"2.0"`. Його приклад і тест лишаються. `decode_notification` лишається на `"2.0"`. Шлюз може кликати нову функцію з діалектом. Сповіщення шлюзу має `jsonrpc`, `method` і за потреби `params`. Полів `id` і `options` немає. Порожній метод, метод із префіксом `rpc.` і `params` не об’єкт і не масив лишаються відмовою, як у `encode_notification`.
+
+У `docs/JSON-RPC-4.md` змінюється одне речення: сервер без `enable_dialect_4()` не повертає `"4.0"`. На його місці: типовий сервер повертає `"4.0"`, коли клієнт його пропонує; `stay_dialect_2()` знімає цю пропозицію з нових сесій. Решта розділу, зокрема «нове з’єднання починає з `"2.0"`» і перше повідомлення negotiate, лишається.
+
+У `docs/CONFORMANCE.md` змінюються два речення про типовий діалект і вимкнені прапори. Нове з’єднання і клієнт jsonrpsee лишаються на `"2.0"`. Типовий сервер пропонує `"4.0"` через `rpc.negotiate`. `enable_dialect_3` лишається вимкненим. `dialect_4` у типовому сервері увімкнений. `stay_dialect_2` вимикає його для нових сесій. Типове `DialectPreference` лишається `StayV2`. Поле `jsonrpc` сесії змінюється після успішного `rpc.negotiate`.
+
+`docs/GLOSSARY.md`, `docs/FFI.md`, `docs/TRANSPORTS.md` і `RFCS.md` не змінюються. Шестиаргументний `FfiListener::listen` не змінюється і далі будує `RpcServer::new()`.
+
+Нового крейта і нового ребра немає. `Cargo.toml` не змінюється.
+
+### Приймання
+
+Свідки локальні. Публічний сокет не відкривається. Docker, брокери і живий пристрій зеленим не називаються.
+
+Новий свідок `stock_server_offers_4_and_stay_dialect_2_stops_at_2` у `json-rpc-server`:
+
+- `RpcServer::new`, сесія, повна пропозиція: результат `"4.0"`, кадр відповіді negotiate лишається `"2.0"`.
+- До negotiate документ `"4.0"` дає `-32600`.
+- Документ `"2.0"` з `options` дає `-32600`.
+- `stay_dialect_2`, нова сесія, та сама пропозиція: `"2.0"`.
+- Сесія, відкрита до `stay_dialect_2`, лишає `"4.0"`.
+
+Наявні свідки, які тримали старий типовий прапор, підганяються під цей контракт і лишаються зеленими:
+
+- `negotiate_follows_the_server_flags_and_repeat_is_stable`: блок без пропозиції `"4.0"` кличе `stay_dialect_2`. Блок `"3.0"` кличе `stay_dialect_2` перед `enable_dialect_3`.
+- `open_session_keeps_its_negotiate_policy`: `stay_dialect_2` до ранньої сесії, потім `enable_dialect_4`. Рання сесія дає `"2.0"`, пізня дає `"4.0"`.
+- `metrics_follow_success_and_error_and_ignore_unknown_and_broken_input`: безсесійна повна пропозиція дає `"4.0"`. Лічильники метрик лишаються.
+
+`unknown_feature_does_not_change_the_session` лишає результат `"2.0"`, бо пропозиція містить лише `"2.0"`.
+
+Свідок шлюзу: `control_sends_register_and_push_commands` бачить у payload `jsonrpc` `"4.0"`, той самий метод і відсутній `id`. `encode_notification` у тому ж тесті лишається `"2.0"` і не дорівнює цьому payload. Новий свідок після `stay_dialect_2` бачить payload `"2.0"`. Документ `register_client` лишається без `jsonrpc`.
+
+Архітектура лишається 20 крейтів.
+
+`git diff` кроку може містити `json-rpc-server/src/lib.rs`, `json-rpc-server/src/tests.rs`, `json-rpc-gateway/src/lib.rs`, `json-rpc-callback/src/lib.rs`, `docs/JSON-RPC-4.md` і `docs/CONFORMANCE.md`. У ньому немає `RFCS.md`, `idempotency.rs`, `coap.rs`, `coap_udp.rs`, `sctp.rs`, `sctp_profile.rs`, `identity.rs`, `client_trust.rs`, `docs/TRANSPORTS.md`, `docs/GLOSSARY.md`, `docs/FFI.md`, workflow і `tools/phase-13-*.txt`.
+
+### Поза фазою
+
+`"3.0"` типовим не стає. Клієнтський `StayV2` не змінюється. `native-roots` і `zero_rtt` не вмикаються. Кеш ідемпотентності не переписується.
 
 ## Крок 14. SCTP_EXPLICIT_EOR на клієнті і peel-off
 
