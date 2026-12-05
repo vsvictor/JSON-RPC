@@ -2,7 +2,55 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза J і завдання J.1 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I і I.1 прийняті. Фаза K не відкрита.
+Відкрите завдання — K. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J і J.1 прийняті.
+
+## Фаза K. FFI слухає тим самим планом
+
+План: `.ai/plane_check.md`, фаза K. Джерело меж: `.ai/analize_check.md`, потік FFI. Фази A–J і J.1 не переписувати. `listen`, `ListenPlan`, `serve_mqtt`, `serve_amqp` і клієнтські `connect_*` не змінювати. Нового крейта і ребра графа немає.
+
+### Суть
+
+`json-rpc-ffi` вміє лише клієнта. Тридесять `connect_*` уже є. Слухача немає, тож чужий рантайм не може підняти той самий `ListenPlan`, який піднімає фаза G.
+
+Один вхід будує план і кличе наявний `json_rpc::listen`. Окремих тридцяти `serve_*` немає.
+
+### Структура
+
+Лише `json-rpc-ffi`. Залежність серед крейтів workspace лишається одна: `json-rpc`. `json-rpc-iot` і `json-rpc-runtime` у звичайні залежності не додавати. Фічі `mqtt`, `amqp` і `srt` лишаються типово вимкненими і як і раніше лише вмикають ті самі фічі `json-rpc`.
+
+`tools/check-architecture.py` і далі бачить 20 крейтів і ребро `json-rpc-ffi` → `json-rpc`. Dev-залежність перевірка проминає. Її можна взяти лише для свідка, як `rcgen` у тесті `listen`.
+
+### Контракт
+
+Один `#[uniffi::export]`. Він не приймає адресу з оточення і не читає `JSON_RPC_BIND`. Чотири сокети — `127.0.0.1:0`. PEM сертифіката і ключа йде в наявний `json_rpc::prepare_pem`. Сервер — наявний `RpcServer::new`. План — наявний `ListenPlan`: `extras` порожній, `srt_passphrase` є `None`, `shutdown_deadline` є 5 секунд. Нового типу політики зупинки немає.
+
+Поля брокера — два рядки URL. Порожній рядок, пробіли і відсутнє значення стають `None`. `None` брокер не стартує. `MqttConfig::default` і `AmqpConfig::default` URL не підставляють: ні `mqtt://127.0.0.1:1883`, ні `amqp://guest:guest@127.0.0.1:5672/%2f`. Непорожній MQTT URL — це `MqttConfig` із цим рядком у `broker_url` і рештою полів наявного `Default`. Непорожній AMQP URL — те саме для `AmqpConfig`. Тема лишається `json-rpc/requests`, черга лишається `json-rpc.requests`. URL у помилку і в лог не друкувати.
+
+Чотири брокерні імені в `extras` не класти. Слово `gateway` в тексті цього входу не з’являється.
+
+Вимкнена фіча і непорожній URL повертають той самий текст, що `serve_mqtt` і `serve_amqp`, до сокета брокера:
+
+- `rumqttc is not linked; json-rpc-iot was built without feature mqtt`
+- `lapin is not linked; json-rpc-iot was built without feature amqp`
+
+Успіх віддає чотири локальні адреси з наявного `ListenHandle`: TCP, UDP, TLS, QUIC. Об’єкт тримає цей handle і рантайм, на якому слухачі живуть. Закриття кличе наявний `ListenHandle::close` на тому рантаймі. Другого сервера немає.
+
+`connect_*`, `call`, пакет, `StreamHandler` і `SessionNotify` не змінюються. `resolved_url` клієнта AMQP не змінюється.
+
+### Приймання
+
+- Без URL `cargo test --offline -p json-rpc-ffi` піднімає чотири сокети, віддає їхні адреси і закриває handle. Порт у плані був 0, повернутий порт не 0. Docker і брокер не стартують.
+- Той самий прогін, без фічі `mqtt`, з непорожнім MQTT URL повертає текст `MQTT_NOT_LINKED`. У тексті немає `gateway`. Сокет брокера не відкривається.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах. Звичайна залежність `json-rpc-ffi` серед workspace — лише `json-rpc`.
+- Живий Mosquitto і RabbitMQ цим пунктом не фарбувати в зелений.
+
+### Ризики, які не реалізовувати
+
+- Порожній URL замінити на `MqttConfig::default` або гість/гість. Слухач відкриє брокер, якого викликач не просив.
+- Покласти `Mqtt`, `Amqp`, `WebSocketMqtt` або `WebSocketAmqp` в `extras`. Це знову локальний порт або текст не того входу.
+- Додати ребро на `json-rpc-iot` чи `json-rpc-runtime` або ввімкнути `mqtt` типовою фічею.
+- Завести другий `serve_mqtt` для `ws-mqtt`. Наявний сервер уже бачить `WSU2`.
+- Змінити клієнтські `connect_*` або тіло `listen`.
 
 ## Завдання J.1. Сторінка повторює імена
 
