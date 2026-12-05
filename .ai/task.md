@@ -2,7 +2,45 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза X і фаза X.1 прийняті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Черга: крок 1 з `.ai/plane_other.md`, зняття TLS 1.2. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 1 плану `.ai/plane_other.md`. Зняття TLS 1.2
+
+План: `.ai/plane_other.md`, крок 1. Нумерація цього кроку не є кроком 1 черги. Кроки 1–14, фази A–Y, X і X.1 не переробляти. Крок 2 плану не відкривати.
+
+Здача — TCP і WebSocket пропонують лише TLS 1.3. QUIC уже на TLS 1.3 і не змінюється. RFC 8996 TLS 1.2 не знімає. Цей крок є рядком власника.
+
+### Суть
+
+Три прод-списки `&[&rustls::version::TLS12, &rustls::version::TLS13]` стають `&[&rustls::version::TLS13]`:
+
+- `json-rpc-tcp/src/server/transports/tcp.rs`, `tls_acceptor_from_pem_with_alpn`;
+- `json-rpc-cli/src/main.rs`, `tls_config`;
+- `json-rpc-ffi/src/bind.rs`, `tls_config`.
+
+Ті самі списки в тестах фасаду стають лише TLS 1.3: `json-rpc/tests/tcp_stream.rs` (`tls_config`), `json-rpc/tests/ws_rfc6455.rs` (`wss_config`), `json-rpc/tests/dialects_on_ordered.rs` (обидва списки).
+
+Клієнт, зібраний лише з `rustls::version::TLS12`, проти цього акцептора рукостискання не завершує і документ JSON не пише. Feature `tls12` у `json-rpc-tcp` і `json-rpc-websockets` лишається, щоб свідок міг зібрати такий клієнт.
+
+### Контракт
+
+ALPN, сертифікати, корені і `with_no_client_auth` лишаються. `native-roots` у типовий набір не входить. `zero_rtt` лишається `false`. Рядки ALPN не змінюються.
+
+`json-rpc-quic`, `vendor/quinn-proto` і списки, які вже містять лише `TLS13`, не змінюються. `Cargo.toml` і `Cargo.lock` не змінюються.
+
+`RFCS.md`, секція `tls`. Речення про feature `tls12` лишається. Клітинка RFC 5246 каже, що шлях `tls` і `ws-tls` передає лише TLS 1.3, а версію вимикає список `with_protocol_versions`. Клітинка слова «відповідає» не отримує. Дата читання `2026-12-02` і решта клітинок лишаються.
+
+### Свідок
+
+Наявні `tcp_tls_and_ws_tcp_carry_a_stream_on_one_connection` і `ws_http1_and_ws_tls_carry_a_stream_on_one_connection` лишаються зеленими і завершують рукостискання на TLS 1.3.
+
+Новий свідок кличе прод-акцептор `tls_acceptor_from_pem_with_alpn`. Клієнт лише з TLS 1.2 падає до байтів документа. Сокет `127.0.0.1:0`.
+
+### Поза кроком
+
+Кроки 2–16 плану не відкривати. Діалект `"4.0"`, `StayV2`, декодер `"2.0"` з `options`, кеш ідемпотентності, `WSU2`, `ws-coap`, `rudp`, BBR, ACK frequency і `publish` не змінюються.
+
+`git diff` кроку може містити `json-rpc-tcp/src/server/transports/tcp.rs`, `json-rpc-cli/src/main.rs`, `json-rpc-ffi/src/bind.rs`, `json-rpc/tests/tcp_stream.rs`, `json-rpc/tests/ws_rfc6455.rs`, `json-rpc/tests/dialects_on_ordered.rs` і клітинку RFC 5246 в `RFCS.md`. У ньому немає `Cargo.toml`, `vendor/quinn-proto`, `json-rpc-quic`, `idempotency.rs`, `coap_udp.rs` і `sctp.rs`.
 
 ## Фаза X.1. Речення conformance про jsonrpc
 
