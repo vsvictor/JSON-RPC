@@ -56,7 +56,7 @@ async fn broker_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
         vec![
             "-p".to_owned(),
             format!("127.0.0.1:{mqtt_port}:1883"),
-            "eclipse-mosquitto:2".to_owned(),
+            "eclipse-mosquitto:2.1.4-alpine".to_owned(),
             "mosquitto".to_owned(),
             "-c".to_owned(),
             "/mosquitto-no-auth.conf".to_owned(),
@@ -72,7 +72,7 @@ async fn broker_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
             "RABBITMQ_DEFAULT_USER=rpc".to_owned(),
             "-e".to_owned(),
             "RABBITMQ_DEFAULT_PASS=rpc".to_owned(),
-            "rabbitmq:3".to_owned(),
+            "rabbitmq:3.13.7".to_owned(),
         ],
     )
     .await;
