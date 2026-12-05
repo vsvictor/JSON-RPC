@@ -2,7 +2,51 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза R прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P і Q прийняті. Фаза S не відкрита.
+Відкрита фаза S. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q і R прийняті. Фазу T не відкривати.
+
+## Фаза S. Типовий тест на Windows
+
+План: `.ai/plan_next.md`, фаза S. Новий файл — `.github/workflows/windows.yml`. `.github/workflows/ci.yml`, `brokers.yml` і `fuzz.yml` не змінювати. Фазу T не відкривати. `tools/phase-13-linux.txt`, `tools/phase-13-abi.txt` і решта `tools/phase-13-*.txt` не змінювати. Виробничий код носіїв не змінювати наперед. Mac цей job не замінює.
+
+Здача — новий workflow. Вердикт у `.ai/result.md` пише рев’юер після здачі. Зелений job є прогоном типової збірки без фіч. Він не є прогоном сокета UDP-Lite, DCCP або SRT і не є прогоном `armeabi-v7a`.
+
+### Суть
+
+На `windows-latest` виконується той самий типовий набір, що перший крок `ci.yml`: перевірка архітектури і `cargo test --locked` без фіч. Фічі `mqtt`, `amqp` і `srt` не вмикаються.
+
+### Структура
+
+Подія та сама, що в `ci.yml`: `push` і `pull_request`. Один job на `windows-latest`. Кроки йдуть по черзі. Падіння попереднього наступний не запускає.
+
+1. `actions/checkout@v4`.
+2. `dtolnay/rust-toolchain@stable`. Nightly з `fuzz.yml` сюди не переносити.
+3. `tools/check-architecture.py`, потім `cargo test --locked`. У команді тесту немає `--features` і немає імен `mqtt`, `amqp`, `srt`. Інтерпретатор скрипта — `python3`, якщо ця команда є на runner. Якщо її немає, той самий скрипт запускає `py -3`. Пропуск скрипта успіхом не є.
+
+Кроку брокерів, Docker, fuzz і `srt-live-transmit` у цьому файлі немає.
+
+`continue-on-error` немає ні на job, ні на кроці. Немає `|| true` і немає `set +e`, після якого ненульовий код cargo стає успіхом. У тексті workflow немає твердження, що UDP-Lite, DCCP, SRT або `armeabi-v7a` пройдені.
+
+### Якщо Windows не збирається
+
+Модуль, який уже закритий `cfg` під Unix або під Linux і Android, на Windows не збирається. Це лишається так. Помилка компіляції через виклик Unix без `cfg` закривається тим самим `cfg`, який цей модуль уже має. Носій із дерева не викидається. Сокет UDP-Lite, DCCP або SRT для Windows не пишеться. Текст відмови `UDP-Lite is not available`, `DCCP is not available` і `SCTP is not available` не змінюється.
+
+Поки такої помилки компіляції немає, файли `.rs` не чіпати. Локальний Mac цю помилку не підміняє.
+
+### Приймання
+
+- `windows.yml` не вмикає `mqtt`, `amqp`, `srt`.
+- У тексті job немає заяви, що UDP-Lite, DCCP, SRT або `armeabi-v7a` пройдені.
+- `ci.yml`, `brokers.yml` і `fuzz.yml` цього кроку не отримали.
+- `python3 tools/check-architecture.py` на цьому Mac лишається на 20 крейтах.
+- `tools/phase-13-*.txt` не змінені.
+
+### Ризики, які не реалізовувати
+
+- Дописати у `phase-13-abi.txt`, що `armeabi-v7a` пройдений, або у `phase-13-linux.txt`, що Windows пройдений.
+- Видалити носій, який на Windows не має сокета.
+- Увімкнути `mqtt`, `amqp` або `srt`, щоб назвати це типовою збіркою.
+- Поставити `continue-on-error`, коли тест на Windows червоний.
+- Назвати прогін на Mac прогоном `windows-latest`.
 
 ## Фаза R. Fuzz у окремому workflow
 
