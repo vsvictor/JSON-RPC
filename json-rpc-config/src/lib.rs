@@ -1205,4 +1205,85 @@ mod tests {
         assert!(ProcessConfig::from_dotenv_at(&dir, std::iter::empty::<(&str, &str)>()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Name cells of `docs/TRANSPORTS.md`, in file order. The flow cell is not read.
+    fn catalog_names() -> Vec<&'static str> {
+        let text = include_str!("../../docs/TRANSPORTS.md");
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            if line.starts_with('|') && lines.peek().is_some_and(|next| next.contains("---")) {
+                lines.next();
+                break;
+            }
+        }
+        let mut names = Vec::new();
+        for line in lines {
+            if !line.starts_with('|') {
+                break;
+            }
+            let name = line
+                .split('|')
+                .map(str::trim)
+                .find(|cell| !cell.is_empty())
+                .expect("name")
+                .trim_matches('`');
+            names.push(name);
+        }
+        names
+    }
+
+    fn catalog_kinds() -> [TransportKind; 30] {
+        [
+            TransportKind::Quic,
+            TransportKind::Tcp,
+            TransportKind::Tls,
+            TransportKind::WebSocketTcp,
+            TransportKind::WebSocketHttp1,
+            TransportKind::WebSocketTls,
+            TransportKind::WebSocketQuic,
+            TransportKind::WebSocketHttp3,
+            TransportKind::Srt,
+            TransportKind::WebSocketSrt,
+            TransportKind::Sctp,
+            TransportKind::WebSocketSctp,
+            TransportKind::Mqtt,
+            TransportKind::Amqp,
+            TransportKind::WebSocketMqtt,
+            TransportKind::WebSocketAmqp,
+            TransportKind::Http1,
+            TransportKind::Http3,
+            TransportKind::Coap,
+            TransportKind::WebSocketCoap,
+            TransportKind::Udp,
+            TransportKind::Rtp,
+            TransportKind::Rudp,
+            TransportKind::UdpLite,
+            TransportKind::Dccp,
+            TransportKind::WebSocketUdp,
+            TransportKind::WebSocketRtp,
+            TransportKind::WebSocketRudp,
+            TransportKind::WebSocketUdpLite,
+            TransportKind::WebSocketDccp,
+        ]
+    }
+
+    #[test]
+    fn transport_names_follow_the_catalog_once() {
+        let names = catalog_names();
+        let kinds = catalog_kinds();
+        assert_eq!(names.len(), kinds.len());
+        let mut seen = Vec::new();
+        for (name, kind) in names.iter().zip(kinds) {
+            let parsed = ProcessConfig::transport_by_name(name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            // The pair is the variant, so two names with one flow still fail when swapped.
+            assert_eq!(parsed, kind, "{name}");
+            assert_eq!(ProcessConfig::transport_name(kind), *name, "{name}");
+            assert!(!seen.contains(&kind), "duplicate {name}");
+            seen.push(kind);
+        }
+        assert_eq!(seen.len(), kinds.len());
+        assert!(ProcessConfig::transport_by_name("").is_none());
+        assert!(ProcessConfig::transport_by_name("not-a-transport").is_none());
+    }
 }
