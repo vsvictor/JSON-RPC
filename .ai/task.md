@@ -2,7 +2,59 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза I і завдання I.1 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H і H.1 прийняті. Фази J і K не відкриті.
+Відкрите завдання — J. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I і I.1 прийняті. Фаза K не відкрита.
+
+## Фаза J. Публічна матриця
+
+План: `.ai/plane_check.md`, фаза J. Джерело меж: `.ai/analize_check.md`, розділ «Доказ і випуск». Фази A–I і I.1 не переписувати. Фазу K не відкривати. Продуктовий код, тести, маніфести, `vendor/`, `RFCS.md`, `docs/TRANSPORTS.md` і workflow не змінювати. Windows і `armeabi-v7a` пройденими не оголошувати. Живий Mosquitto, RabbitMQ і `srt-live-transmit` зеленими не називати.
+
+### Суть
+
+`docs/README.md` має два рядки: посилання на `JSON-RPC-3.md` і `JSON-RPC-4.md`. Матриці імен, платформ, фіч і ліцензійного розколу там немає. Викликач бачить каталог лише після читання інших файлів.
+
+Сторінка лишається входом документів. Вона не стає другим `RFCS.md` і не підвищує вердикт «частково» до «відповідає».
+
+### Структура
+
+Один файл: `docs/README.md`. Нового крейта, тесту, ребра графа і кореневого `README` немає.
+
+Посилання на діалекти лишаються в цьому ж каталозі: `JSON-RPC-3.md` і `JSON-RPC-4.md`. Вказівник на носії — `TRANSPORTS.md` у тому ж каталозі. Вказівник на вердикти RFC — `../RFCS.md`. Інший шлях до `RFCS.md` зі сторінки в `docs/` не відкривається.
+
+### Контракт
+
+Сторінка називає ті самі тридцять імен, що таблиця `docs/TRANSPORTS.md`, і більше жодного імені носія. Порядок таблиці: `quic`, `tcp`, `tls`, `ws-tcp`, `ws-http1`, `ws-tls`, `ws-quic`, `ws-http3`, `srt`, `ws-srt`, `sctp`, `ws-sctp`, `mqtt`, `amqp`, `ws-mqtt`, `ws-amqp`, `http1`, `http3`, `coap`, `ws-coap`, `udp`, `rtp`, `rudp`, `udplite`, `dccp`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`, `ws-dccp`. Стовпець `MessageFlow` не копіювати: він лишається в `TRANSPORTS.md`. Жодне ім’я не називати `Unary`.
+
+Фічі `mqtt`, `amqp` і `srt` типово вимкнені. Сторінка наводить тексти відмови до сокета:
+
+- `rumqttc is not linked; json-rpc-iot was built without feature mqtt`
+- `lapin is not linked; json-rpc-iot was built without feature amqp`
+- `libsrt is not linked; json-rpc-datagram was built without feature srt`
+
+`udplite`, `ws-udplite`, `dccp` і `ws-dccp` відкривають сокет лише на Linux і Android. Поза цими двома системами текст є `UDP-Lite is not available` або `DCCP is not available`, і сокет не відкривається. `sctp` і `ws-sctp` поза Unix відмовляють текстом `SCTP is not available` до сокета. На Unix ядро пробується; відмова ядра має той самий текст. Сторінка не пише, що macOS, Windows або `armeabi-v7a` пройдені.
+
+Дванадцять імен несуть конверт `WSU2`, і це не RFC 6455: `ws-tcp`, `ws-quic`, `ws-sctp`, `ws-srt`, `ws-mqtt`, `ws-amqp`, `ws-coap`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`, `ws-dccp`. RFC 6455 є на `ws-http1`, `ws-tls` і `ws-http3`. Ці три імені конверта `WSU2` не несуть.
+
+JSON-RPC на QUIC лишається на path 0, навіть якщо профіль узгодив multipath. Типовий профіль multipath не вмикає. Відкриття адрес і планувальник трафіку сторінка не обіцяє.
+
+Фіча `srt` лінкує дерево `vendor/tstrans-srt-sys/vendor/srt`, і це дерево є MPL-2.0. Решта коду workspace лишається `MIT OR Apache-2.0`. Рядок `license` у маніфесті не змінюється. Поле `license` крейта `tstrans-srt-sys` не переписувати.
+
+`publish = false`, бо корінь підставляє path-патчі `vendor/quinn-proto` і `vendor/tstrans-srt-sys`. Прапорець публікації не вмикати. Обидва каталоги лишаються в `exclude` workspace.
+
+`RFCS.md` не переписується. IANA-реєстрація суфікса RFC 8615 і ALPN цим пунктом не подається. `tools/phase-13-linux.txt` і `tools/phase-13-abi.txt` не переписуються.
+
+### Приймання
+
+Сторінка містить кожен пункт контракту: тридцять імен, обидва вказівники, три тексти незлінкованих фіч, межу Linux і Android для UDP-Lite і DCCP, текст `SCTP is not available`, дванадцять імен `WSU2`, три імені RFC 6455, path 0, MPL-2.0, `MIT OR Apache-2.0` і `publish = false`. Посилання на діалекти `"3.0"` і `"4.0"` лишаються.
+
+Корінь `Cargo.toml` після правки має ті самі `license = "MIT OR Apache-2.0"`, `publish = false` і обидва path-патчі. `git diff` не містить `vendor/`, `RFCS.md`, `docs/TRANSPORTS.md` і жодного `.rs`.
+
+### Ризики, які не реалізовувати
+
+- Підняти в `RFCS.md` вердикт «частково» до «відповідає» або переписати таблицю розходжень на сторінку входу.
+- Поставити `publish = true` або змінити рядок `license`.
+- Назвати всі п’ятнадцять `ws-*` або RFC 6455, або `WSU2`.
+- Написати, що multipath переносить JSON-RPC з path 0.
+- Увімкнути `mqtt`, `amqp` або `srt` типовою фічею чи відкрити слухач FFI. Це фаза K, вона закрита.
 
 ## Завдання I.1. Речення паніки у кроці без URL
 
