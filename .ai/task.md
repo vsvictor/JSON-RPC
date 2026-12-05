@@ -2,7 +2,46 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза S прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q і R прийняті. Фаза T не відкрита.
+Відкрита фаза T. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R і S прийняті. Фазу U не відкривати.
+
+## Фаза T. `srt-live-transmit` на Linux
+
+План: `.ai/plan_next.md`, фаза T. Новий файл — `.github/workflows/srt-live-transmit.yml`. `ci.yml`, `brokers.yml`, `fuzz.yml` і `windows.yml` не змінювати. Фазу U не відкривати. `json-rpc-datagram/tests/live_transmit.rs`, `send_udp` і виробничий SRT не змінювати. `tools/phase-13-linux.txt` і решта `tools/phase-13-*.txt` не змінювати. Шлях `/opt/homebrew` не використовувати. Mac цей job не замінює.
+
+Здача — новий workflow. Вердикт у `.ai/result.md` пише рев’юер після здачі. Зелений job є прогоном наявного тесту на `ubuntu-latest` з бінарником дистрибутива. Він не є прогоном macOS, Windows чи `armeabi-v7a`.
+
+### Суть
+
+Пакунок Ubuntu `srt-tools` ставить `/usr/bin/srt-live-transmit`. Це пакунок, який manpage Ubuntu називає постачальником цього бінарника. Сторонній репозиторій і окремо завантажений бінарник не використовуються. Далі job запускає наявний `json-rpc-datagram/tests/live_transmit.rs` з фічею `srt`.
+
+### Структура
+
+Подія та сама, що в `ci.yml`: `push` і `pull_request`. Один job на `ubuntu-latest`. Кроки йдуть по черзі. Падіння попереднього наступний не запускає.
+
+1. `actions/checkout@v4`.
+2. `dtolnay/rust-toolchain@stable`.
+3. `apt-get update` і `apt-get install -y srt-tools`. Невдале встановлення лишає job червоним.
+4. Шлях бінарника береться з `command -v srt-live-transmit`. Порожній результат або шлях, який не є файлом, завершує крок кодом 1 до тестів. `SRT_LIVE_TRANSMIT` вказує на цей файл.
+5. `cargo test --locked -p json-rpc-datagram --features srt --test live_transmit`.
+
+Інших фіч немає. `mqtt` і `amqp` не вмикаються. `#[ignore]` у тест не додається. `cfg` файла лишається `all(target_os = "linux", feature = "srt")`.
+
+`continue-on-error` немає ні на job, ні на кроці. Немає `|| true` і немає `set +e`, після якого відсутній пакунок або ненульовий код cargo стає успіхом.
+
+### Приймання
+
+- Job збирає тест із фічею `srt` і без `continue-on-error`.
+- Текст job ставить `srt-tools`, задає `SRT_LIVE_TRANSMIT` і не містить `/opt/homebrew`.
+- Текст job не називає macOS, Windows або `armeabi-v7a` зеленим прогоном `srt-live-transmit`.
+- `send_udp` і `phase-13-linux.txt` не змінені.
+- `python3 tools/check-architecture.py` на цьому Mac лишається на 20 крейтах.
+
+### Ризики, які не реалізовувати
+
+- Пропустити крок, якщо пакунка немає, і назвати пропуск успіхом.
+- Переписати `send_udp` так, щоб він ковтав помилку відправлення.
+- Поставити інший пакунок або завантажити бінарник повз `srt-tools`.
+- Назвати прогін на Mac прогоном цього workflow.
 
 ## Фаза S. Типовий тест на Windows
 
