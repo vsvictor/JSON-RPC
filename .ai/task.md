@@ -2,7 +2,63 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза P прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N і O прийняті. Фаза Q не відкрита.
+Відкрита фаза Q. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O і P прийняті. Фазу R не відкривати.
+
+## Фаза Q. Живий брокер у окремому workflow
+
+План: `.ai/plan_next.md`, фаза Q. `.github/workflows/ci.yml` не змінювати. Новий файл — `.github/workflows/brokers.yml`. Іншого workflow немає. Фазу R не відкривати. `json-rpc-iot/src`, `json-rpc-iot/tests/brokers.rs`, `mosquitto.conf`, `json-rpc/tests/dialects_on_brokers.rs`, `send_udp` і `tools/phase-13-*.txt` не змінювати. Виробничий MQTT і AMQP не змінювати.
+
+Здача — новий workflow і один коментар у `json-rpc-iot/tests/brokers/compose.yaml`. Вердикт у `.ai/result.md` пише рев’юер після здачі. Локальний Mac цей job не замінює і зеленим CI не називається.
+
+### Суть
+
+`brokers.rs` як і раніше сам `compose up` не кличе. `compose_restart` лишається `docker compose restart`. Контейнери піднімає лише новий workflow. Образи, порти й облікові записи compose лишаються тими самими.
+
+### Структура
+
+`ubuntu-latest`. Подія та сама, що в `ci.yml`: `push` і `pull_request`. Один job. Кроки йдуть по черзі, і падіння попереднього наступний не запускає.
+
+1. `actions/checkout@v4`.
+2. `dtolnay/rust-toolchain@stable`.
+3. Перевірка тексту compose до `up`. Job червоний, якщо у файлі немає рівно рядків `image: eclipse-mosquitto:2.1.4-alpine` і `image: rabbitmq:3.13.7`. Префікс `eclipse-mosquitto:2` чи `rabbitmq:3` цим рядком не є.
+4. `docker compose -f json-rpc-iot/tests/brokers/compose.yaml up -d` з кореня репозиторія. Том `./mosquitto.conf` лишається відносним до файла compose.
+5. Очікування, поки `127.0.0.1:18831` і `127.0.0.1:56721` приймуть TCP. Межа 60 с. Після неї job червоний. Healthcheck у compose не додавати.
+6. `cargo test --locked -p json-rpc-iot --features mqtt,amqp --test brokers` з рівно такими змінними:
+   - `JSON_RPC_TEST_MQTT_URL=mqtt://json-rpc-mqtt:json-rpc-mqtt-fixture@127.0.0.1:18831`
+   - `JSON_RPC_TEST_AMQP_URL=amqp://json-rpc-amqp:json-rpc-amqp-fixture@127.0.0.1:56721/%2f`
+
+`dialects_on_brokers` у цей job не входить. Другої пари контейнерів немає.
+
+`continue-on-error` немає ні на job, ні на кроці. Немає `|| true` і немає `set +e`, після якого ненульовий код cargo стає успіхом. Крок без URL із `ci.yml` сюди не копіювати: тут успіх — нульовий код тесту. `compose down` не додавати.
+
+### Контракт compose
+
+Змінюється лише коментар на початку файла. Він каже обидві речі: Rust-свідок `compose up` не кличе, а `.github/workflows/brokers.yml` контейнери стартує. Речення про порти `127.0.0.1` і про облікові записи не `guest/guest` лишаються.
+
+Без змін лишаються:
+
+- `image: eclipse-mosquitto:2.1.4-alpine` і `image: rabbitmq:3.13.7`
+- порти `127.0.0.1:18831:1883` і `127.0.0.1:56721:5672`
+- користувачі `json-rpc-mqtt` / `json-rpc-mqtt-fixture` і `json-rpc-amqp` / `json-rpc-amqp-fixture`
+- команда Mosquitto і `mosquitto.conf`
+
+### Приймання
+
+- `ci.yml` без Docker і без `continue-on-error`.
+- `brokers.yml` містить обидва повні URL і обидва повні теги образів.
+- У `brokers.yml` немає `continue-on-error`, `|| true` і `dialects_on_brokers`.
+- `compose.yaml` має ті самі два рядки `image:`.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах.
+- `tools/phase-13-*.txt` не змінені. Зелений рядок туди не пишеться.
+
+### Ризики, які не реалізовувати
+
+- Додати Docker у наявний `ci.yml`.
+- Поставити `eclipse-mosquitto:2`, `rabbitmq:3` або інший тег.
+- Запустити `dialects_on_brokers` у цьому job.
+- Зробити крок зеленим, коли контейнер або тест упав.
+- Назвати прогін на Mac прогоном цього workflow.
+- Дописати зелений рядок у `tools/phase-13-*.txt`.
 
 ## Фаза P. Файл ідемпотентності за явним шляхом
 
