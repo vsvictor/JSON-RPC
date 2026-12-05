@@ -14,10 +14,10 @@ use std::{
 };
 
 use json_rpc::{
-    CallEvent, Http1ClientTransport, Http3ClientTransport, ListenHandle, ListenPlan, RpcClient,
-    RpcClientConfig, RpcClientTransport, RpcServer, TcpClientTransport, TlsClientTransport,
-    TransportKind, WsHttp1ClientTransport, WsHttp3ClientTransport, WsQuicClientTransport,
-    WsTcpClientTransport, WsTlsClientTransport, listen, prepare_pem,
+    AmqpConfig, CallEvent, Http1ClientTransport, Http3ClientTransport, ListenHandle, ListenPlan,
+    MqttConfig, RpcClient, RpcClientConfig, RpcClientTransport, RpcServer, TcpClientTransport,
+    TlsClientTransport, TransportKind, WsHttp1ClientTransport, WsHttp3ClientTransport,
+    WsQuicClientTransport, WsTcpClientTransport, WsTlsClientTransport, listen, prepare_pem,
 };
 use json_rpc_config::ProcessConfig;
 use rustls::pki_types::CertificateDer;
@@ -420,9 +420,11 @@ async fn serve(kinds: Vec<TransportKind>, process: ProcessConfig) -> Result<(), 
     let material = load_material(&process)?;
     let server = echo_server()?;
     let extras = extra_kinds(&selected);
+    let brokers = broker_pair_from_env()?;
     let mut handles = Vec::new();
-    for ip in &process.bind {
-        match start_listen(&server, *ip, &extras, &material).await {
+    for (index, ip) in process.bind.iter().enumerate() {
+        let chosen = brokers_for_index(&brokers, index);
+        match start_listen(&server, *ip, &extras, &material, &chosen).await {
             Ok(handle) => {
                 print_bound(&handle, &extras);
                 handles.push(handle);
@@ -448,9 +450,11 @@ async fn demo(process: ProcessConfig) -> Result<(), String> {
     let server_name = tls_name(&process);
     let server = echo_server()?;
     let extras = extra_kinds(&process.transports);
+    let brokers = broker_pair_from_env()?;
     let mut handles = Vec::new();
-    for ip in &process.bind {
-        match start_listen(&server, *ip, &extras, &material).await {
+    for (index, ip) in process.bind.iter().enumerate() {
+        let chosen = brokers_for_index(&brokers, index);
+        match start_listen(&server, *ip, &extras, &material, &chosen).await {
             Ok(handle) => handles.push(handle),
             Err(error) => {
                 close_all(handles).await;
@@ -499,15 +503,75 @@ fn echo_server() -> Result<Arc<RpcServer>, String> {
     Ok(Arc::new(server))
 }
 
-async fn start_listen(
-    server: &Arc<RpcServer>,
+#[derive(Clone)]
+struct BrokerPair {
+    mqtt: Option<MqttConfig>,
+    amqp: Option<AmqpConfig>,
+}
+
+fn broker_pair(mqtt_url: Option<&str>, amqp_url: Option<&str>) -> BrokerPair {
+    BrokerPair {
+        mqtt: present_broker_url(mqtt_url).map(mqtt_config),
+        amqp: present_broker_url(amqp_url).map(amqp_config),
+    }
+}
+
+fn broker_pair_from_env() -> Result<BrokerPair, String> {
+    let mqtt = read_broker_url("JSON_RPC_MQTT_URL")?;
+    let amqp = read_broker_url("JSON_RPC_AMQP_URL")?;
+    Ok(broker_pair(mqtt.as_deref(), amqp.as_deref()))
+}
+
+fn read_broker_url(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(present_broker_url(Some(&value))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not Unicode")),
+    }
+}
+
+fn present_broker_url(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn mqtt_config(broker_url: String) -> MqttConfig {
+    MqttConfig {
+        broker_url,
+        ..MqttConfig::default()
+    }
+}
+
+fn amqp_config(broker_url: String) -> AmqpConfig {
+    AmqpConfig {
+        broker_url,
+        ..AmqpConfig::default()
+    }
+}
+
+fn brokers_for_index(brokers: &BrokerPair, index: usize) -> BrokerPair {
+    if index == 0 {
+        brokers.clone()
+    } else {
+        BrokerPair {
+            mqtt: None,
+            amqp: None,
+        }
+    }
+}
+
+fn listen_plan(
     ip: IpAddr,
     extras: &[TransportKind],
-    material: &Material,
-) -> Result<ListenHandle, String> {
-    let crypto =
-        prepare_pem(&material.cert_pem, &material.key_pem).map_err(|error| error.to_string())?;
-    let plan = ListenPlan {
+    brokers: &BrokerPair,
+    passphrase: Option<String>,
+) -> ListenPlan {
+    ListenPlan {
         tcp: SocketAddr::new(ip, 0),
         udp: SocketAddr::new(ip, 0),
         tls: SocketAddr::new(ip, 0),
@@ -516,14 +580,45 @@ async fn start_listen(
             .iter()
             .map(|kind| (*kind, SocketAddr::new(ip, 0)))
             .collect(),
-        srt_passphrase: srt_passphrase(),
+        srt_passphrase: passphrase,
         shutdown_deadline: Duration::from_secs(5),
-        mqtt: None,
-        amqp: None,
-    };
+        mqtt: brokers.mqtt.clone(),
+        amqp: brokers.amqp.clone(),
+    }
+}
+
+#[cfg(test)]
+fn plans_for(ips: &[IpAddr], extras: &[TransportKind], brokers: &BrokerPair) -> Vec<ListenPlan> {
+    ips.iter()
+        .enumerate()
+        .map(|(index, ip)| listen_plan(*ip, extras, &brokers_for_index(brokers, index), None))
+        .collect()
+}
+
+fn hide_broker_urls(message: String, brokers: &BrokerPair) -> String {
+    let mut message = message;
+    if let Some(config) = &brokers.mqtt {
+        message = message.replace(&config.broker_url, "<redacted>");
+    }
+    if let Some(config) = &brokers.amqp {
+        message = message.replace(&config.broker_url, "<redacted>");
+    }
+    message
+}
+
+async fn start_listen(
+    server: &Arc<RpcServer>,
+    ip: IpAddr,
+    extras: &[TransportKind],
+    material: &Material,
+    brokers: &BrokerPair,
+) -> Result<ListenHandle, String> {
+    let crypto =
+        prepare_pem(&material.cert_pem, &material.key_pem).map_err(|error| error.to_string())?;
+    let plan = listen_plan(ip, extras, brokers, srt_passphrase());
     listen(Arc::clone(server), plan, crypto)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| hide_broker_urls(error.to_string(), brokers))
 }
 
 fn print_bound(handle: &ListenHandle, extras: &[TransportKind]) {
@@ -997,6 +1092,127 @@ mod broker_plan {
             TransportKind::WebSocketAmqp,
         ]);
         assert_eq!(extras, vec![TransportKind::Http1]);
+        let url = "mqtt://broker.example:1883";
+        let brokers = super::broker_pair(Some(url), None);
+        let error = super::screen_listen_kind(TransportKind::Mqtt).unwrap_err();
+        assert_eq!(
+            error,
+            "Mqtt is a broker URL on ListenPlan, not a bind address"
+        );
+        assert!(!error.contains("gateway"));
+        let plans = super::plans_for(&[std::net::IpAddr::from([127, 0, 0, 1])], &extras, &brokers);
+        assert!(
+            plans[0]
+                .extras
+                .iter()
+                .all(|(kind, _)| *kind != TransportKind::Mqtt)
+        );
+        assert_eq!(plans[0].mqtt.as_ref().unwrap().broker_url, url);
+    }
+
+    #[test]
+    fn blank_broker_urls_stay_unset_and_a_real_url_is_not_the_default() {
+        for urls in [None, Some(""), Some("  "), Some("\n\t")] {
+            let brokers = super::broker_pair(urls, urls);
+            assert!(brokers.mqtt.is_none());
+            assert!(brokers.amqp.is_none());
+        }
+        let mqtt_url = "  mqtt://broker.example:1883  ";
+        let amqp_url = " amqp://caller:secret@broker.example:5672/%2f ";
+        let brokers = super::broker_pair(Some(mqtt_url), Some(amqp_url));
+        let mqtt = brokers.mqtt.expect("mqtt");
+        assert_eq!(mqtt.broker_url, "mqtt://broker.example:1883");
+        assert_eq!(mqtt.request_topic, "json-rpc/requests");
+        assert_ne!(mqtt.broker_url, json_rpc::MqttConfig::default().broker_url);
+        let amqp = brokers.amqp.expect("amqp");
+        assert_eq!(
+            amqp.broker_url,
+            "amqp://caller:secret@broker.example:5672/%2f"
+        );
+        assert_eq!(amqp.request_queue, "json-rpc.requests");
+        assert_ne!(amqp.broker_url, json_rpc::AmqpConfig::default().broker_url);
+    }
+
+    #[test]
+    fn two_bind_addresses_put_the_url_on_the_first_plan_only() {
+        let brokers = super::broker_pair(
+            Some("mqtt://broker.example:1883"),
+            Some("amqp://caller:secret@broker.example:5672/%2f"),
+        );
+        let plans = super::plans_for(
+            &[
+                std::net::IpAddr::from([127, 0, 0, 1]),
+                std::net::IpAddr::from([127, 0, 0, 2]),
+            ],
+            &[],
+            &brokers,
+        );
+        assert_eq!(plans.len(), 2);
+        assert_eq!(
+            plans[0].mqtt.as_ref().unwrap().broker_url,
+            "mqtt://broker.example:1883"
+        );
+        assert!(plans[0].amqp.is_some());
+        assert!(plans[1].mqtt.is_none());
+        assert!(plans[1].amqp.is_none());
+    }
+
+    #[cfg(not(any(feature = "mqtt", feature = "amqp")))]
+    #[test]
+    fn mqtt_url_without_the_feature_is_the_unlinked_text() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let identity =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let material = super::Material {
+                cert_pem: identity.cert.pem().into_bytes(),
+                key_pem: identity.key_pair.serialize_pem().into_bytes(),
+            };
+            let server = super::echo_server().unwrap();
+            let url = "mqtt://127.0.0.1:9";
+            let brokers = super::broker_pair(Some(url), None);
+            let error = match super::start_listen(
+                &server,
+                std::net::IpAddr::from([127, 0, 0, 1]),
+                &[],
+                &material,
+                &brokers,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    handle.close().await;
+                    panic!("mqtt feature off still returned listeners");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(error, json_rpc::MQTT_NOT_LINKED);
+            assert!(!error.contains("gateway"));
+            assert!(!error.contains(url));
+            let amqp_url = "amqp://127.0.0.1:9";
+            let brokers = super::broker_pair(None, Some(amqp_url));
+            let error = match super::start_listen(
+                &server,
+                std::net::IpAddr::from([127, 0, 0, 1]),
+                &[],
+                &material,
+                &brokers,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    handle.close().await;
+                    panic!("amqp feature off still returned listeners");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(error, json_rpc::AMQP_NOT_LINKED);
+            assert!(!error.contains(amqp_url));
+        });
     }
 }
 
