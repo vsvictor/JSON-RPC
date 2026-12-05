@@ -1136,6 +1136,7 @@ where
                 wsu2,
                 &stop,
                 &mut buffer,
+                ack_observe,
             )
             .await;
             continue;
@@ -1409,6 +1410,7 @@ async fn drive_stream<P>(
     wsu2: bool,
     stop: &CancellationToken,
     buffer: &mut [u8],
+    ack_observe: Option<u32>,
 ) where
     P: SessionProtocol,
 {
@@ -1438,6 +1440,7 @@ async fn drive_stream<P>(
                 &mut pending,
                 &mut sent_any,
                 &frame,
+                ack_observe,
             )
             .await
             {
@@ -1460,6 +1463,7 @@ async fn drive_stream<P>(
                     &mut pending,
                     &mut sent_any,
                     &document,
+                    ack_observe,
                 )
                 .await
                 {
@@ -1563,11 +1567,19 @@ async fn send_frame(
     pending: &mut Option<PendingPush>,
     sent_any: &mut bool,
     frame: &[u8],
+    ack_observe: Option<u32>,
 ) -> bool {
     let Some(payload) = frame_payload(frame, wsu2) else {
         return false;
     };
-    let options = document_options(frame);
+    // The value is the one `registration_value` already returned. Only the
+    // first frame of this response carries it. Later frames stay on
+    // `document_options`, which leaves Observe empty. `split_body` copies
+    // these options onto every Block2 piece of this frame.
+    let mut options = document_options(frame);
+    if *first {
+        options.observe = ack_observe;
+    }
     let Ok(pieces) = split_body(token.len(), options, &payload, false) else {
         return false;
     };
@@ -1911,6 +1923,53 @@ mod tests {
         }
     }
 
+    /// Two stream frames plus the notify sender the listener binds.
+    struct StreamObserve {
+        tx: std::sync::Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    }
+
+    impl StreamObserve {
+        fn new() -> Self {
+            Self {
+                tx: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn sender(&self) -> mpsc::Sender<Vec<u8>> {
+            self.tx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .expect("bind_notify")
+        }
+    }
+
+    impl JsonRpcProtocol for StreamObserve {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            let echo = input.to_vec();
+            Box::pin(async move { Some(Bytes::from(echo)) })
+        }
+
+        fn bind_notify(&self, _context: &TransportContext, sender: mpsc::Sender<Vec<u8>>) {
+            *self.tx.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
+        }
+    }
+
+    impl SessionProtocol for StreamObserve {
+        fn on_message<'a>(
+            &'a self,
+            _input: &'a [u8],
+            egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            Box::pin(async move {
+                let _ = egress.send(Bytes::from_static(br#"{"n":1}"#)).await;
+                let _ = egress.send(Bytes::from_static(br#"{"n":2}"#)).await;
+                Ok(None)
+            })
+        }
+    }
+
     #[tokio::test]
     async fn repeated_message_id_reuses_the_body() {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1974,6 +2033,197 @@ mod tests {
         let ack = encode(TYPE_ACK, CODE_EMPTY, second.message_id, &token, b"").unwrap();
         socket.send_to(&ack, server.local_addr()).await.unwrap();
         server.shutdown().await;
+    }
+
+    const STREAM_BODY: &[u8] =
+        br#"{"jsonrpc":"3.0","method":"once","id":1,"options":{"stream":true}}"#;
+
+    #[tokio::test]
+    async fn stream_observe_register_ack_carries_zero_and_the_next_frame_does_not() {
+        let probe = Arc::new(StreamObserve::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x21_u8, 0x22];
+        let request = observe_packet(&token, 11, 0, STREAM_BODY, false);
+        let (first, second) = take_stream(&socket, server.local_addr(), &request).await;
+        assert_eq!(first.ty, TYPE_ACK);
+        assert_eq!(first.code, CODE_CONTENT);
+        assert_eq!(first.message_id, 11);
+        assert_eq!(first.token, token);
+        assert_eq!(first.observe, Some(0));
+        assert_eq!(first.payload, br#"{"n":1}"#);
+        assert_eq!(second.ty, TYPE_CON);
+        assert_eq!(second.code, CODE_CONTENT);
+        assert_eq!(second.token, token);
+        assert_eq!(second.observe, None);
+        assert_eq!(second.payload, br#"{"n":2}"#);
+        let note = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
+        probe.sender().send(note.to_vec()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].ty, TYPE_NON);
+        assert_eq!(packets[0].code, CODE_CONTENT);
+        assert_eq!(packets[0].token, token);
+        assert_eq!(packets[0].observe, Some(0));
+        assert_eq!(packets[0].payload, note);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_observe_repeat_ack_keeps_the_counter() {
+        let probe = Arc::new(StreamObserve::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x31_u8, 0x32];
+        let first_request = observe_packet(&token, 12, 0, STREAM_BODY, false);
+        let (first, second) = take_stream(&socket, server.local_addr(), &first_request).await;
+        assert_eq!(first.ty, TYPE_ACK);
+        assert_eq!(first.code, CODE_CONTENT);
+        assert_eq!(first.token, token);
+        assert_eq!(first.observe, Some(0));
+        assert_eq!(second.observe, None);
+        let note = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
+        probe.sender().send(note.to_vec()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].token, token);
+        assert_eq!(packets[0].observe, Some(0));
+        let again = observe_packet(&token, 13, 0, STREAM_BODY, false);
+        let (ack, next) = take_stream(&socket, server.local_addr(), &again).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.message_id, 13);
+        assert_eq!(ack.token, token);
+        assert_eq!(ack.observe, Some(1));
+        assert_eq!(ack.payload, br#"{"n":1}"#);
+        assert_eq!(next.ty, TYPE_CON);
+        assert_eq!(next.code, CODE_CONTENT);
+        assert_eq!(next.token, token);
+        assert_eq!(next.observe, None);
+        assert_eq!(next.payload, br#"{"n":2}"#);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_observe_cancel_ack_has_no_observe() {
+        let probe = Arc::new(StreamObserve::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x41_u8, 0x42];
+        let register = observe_packet(&token, 14, 0, STREAM_BODY, false);
+        let (ack, next) = take_stream(&socket, server.local_addr(), &register).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.token, token);
+        assert_eq!(ack.observe, Some(0));
+        assert_eq!(next.observe, None);
+        let cancel = observe_packet(&token, 15, 1, STREAM_BODY, false);
+        let (ack, next) = take_stream(&socket, server.local_addr(), &cancel).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.message_id, 15);
+        assert_eq!(ack.token, token);
+        assert_eq!(ack.observe, None);
+        assert_eq!(ack.payload, br#"{"n":1}"#);
+        assert_eq!(next.observe, None);
+        assert_eq!(next.payload, br#"{"n":2}"#);
+        let note = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
+        probe.sender().send(note.to_vec()).await.unwrap();
+        let later = silence(&socket).await;
+        assert!(
+            later
+                .iter()
+                .all(|packet| packet.ty != TYPE_NON || packet.token != token)
+        );
+        assert!(later.is_empty());
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_observe_empty_token_and_other_value_do_not_register() {
+        assert_unregistered_stream(&[], 0, 16).await;
+        assert_unregistered_stream(&[0x7a, 0x7b], 2, 17).await;
+    }
+
+    async fn assert_unregistered_stream(token: &[u8], observe: u32, message_id: u16) {
+        let probe = Arc::new(StreamObserve::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let request = observe_packet(token, message_id, observe, STREAM_BODY, false);
+        let (first, second) = take_stream(&socket, server.local_addr(), &request).await;
+        assert_eq!(first.ty, TYPE_ACK);
+        assert_eq!(first.code, CODE_CONTENT);
+        assert_eq!(first.message_id, message_id);
+        assert_eq!(first.token, token);
+        assert_eq!(first.observe, None);
+        assert_eq!(first.payload, br#"{"n":1}"#);
+        assert_eq!(second.ty, TYPE_CON);
+        assert_eq!(second.code, CODE_CONTENT);
+        assert_eq!(second.token, token);
+        assert_eq!(second.observe, None);
+        assert_eq!(second.payload, br#"{"n":2}"#);
+        let note = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
+        probe.sender().send(note.to_vec()).await.unwrap();
+        let packets = collect_notify(&socket).await;
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].ty, TYPE_NON);
+        assert_eq!(packets[0].code, CODE_CONTENT);
+        assert_eq!(packets[0].token.len(), 2);
+        assert_ne!(packets[0].token.as_slice(), token);
+        assert_eq!(packets[0].observe, None);
+        assert_eq!(packets[0].payload, note);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_coap_stream_observe_ack_stays_wsu2() {
+        let probe = Arc::new(StreamObserve::new());
+        let server = serve_ws_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x51_u8, 0x52];
+        let request = observe_packet(&token, 18, 0, STREAM_BODY, true);
+        let (first, second) = take_stream(&socket, server.local_addr(), &request).await;
+        assert_eq!(first.ty, TYPE_ACK);
+        assert_eq!(first.code, CODE_CONTENT);
+        assert_eq!(first.message_id, 18);
+        assert_eq!(first.token, token);
+        assert_eq!(first.observe, Some(0));
+        match wsu2::decode_frame(&first.payload).unwrap() {
+            wsu2::Frame::Document(body) => assert_eq!(body, br#"{"n":1}"#),
+            wsu2::Frame::Close | wsu2::Frame::Control => {
+                panic!("ws-coap payload is not a document")
+            }
+        }
+        assert_eq!(second.ty, TYPE_CON);
+        assert_eq!(second.code, CODE_CONTENT);
+        assert_eq!(second.token, token);
+        assert_eq!(second.observe, None);
+        match wsu2::decode_frame(&second.payload).unwrap() {
+            wsu2::Frame::Document(body) => assert_eq!(body, br#"{"n":2}"#),
+            wsu2::Frame::Close | wsu2::Frame::Control => {
+                panic!("ws-coap payload is not a document")
+            }
+        }
+        server.shutdown().await;
+    }
+
+    async fn take_stream(socket: &UdpSocket, dest: std::net::SocketAddr, request: &[u8]) -> (Packet, Packet) {
+        socket.send_to(request, dest).await.unwrap();
+        let first = recv_packet(socket).await;
+        let second = recv_packet(socket).await;
+        let ack = encode(TYPE_ACK, CODE_EMPTY, second.message_id, &second.token, b"").unwrap();
+        socket.send_to(&ack, dest).await.unwrap();
+        (first, second)
     }
 
     #[tokio::test]
