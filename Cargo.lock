@@ -2365,6 +2365,7 @@ dependencies = [
  "bytes",
  "json-rpc",
  "quinn",
+ "rcgen",
  "rustls",
  "serde_json",
  "tokio",

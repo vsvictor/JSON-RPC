@@ -6,6 +6,7 @@ uniffi::setup_scaffolding!();
 
 mod bind;
 mod client;
+mod listen;
 
 pub use bind::{
     BindingError, BoundClient, connect_amqp, connect_coap, connect_dccp, connect_http1,
