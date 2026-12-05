@@ -2401,6 +2401,154 @@ mod tests {
         server.shutdown().await;
     }
 
+    struct Bodies {
+        hits: Arc<AtomicUsize>,
+        seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl JsonRpcProtocol for Bodies {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(input.to_vec());
+            let echo = input.to_vec();
+            Box::pin(async move { Some(Bytes::from(echo)) })
+        }
+    }
+
+    impl SessionProtocol for Bodies {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let echoed = Bytes::from(input.to_vec());
+            Box::pin(async move { Ok(Some(echoed)) })
+        }
+    }
+
+    fn block1(token: &[u8], message_id: u16, num: u32, more: bool, payload: &[u8]) -> Vec<u8> {
+        let options = WireOptions {
+            block1: Some(crate::coap::Block { num, more, szx: 6 }),
+            ..WireOptions::default()
+        };
+        encode_with(TYPE_CON, CODE_POST, message_id, token, &options, payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_block1_tokens_on_one_server_stay_apart() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Bodies {
+                hits: Arc::clone(&hits),
+                seen: Arc::clone(&seen),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        let token_a = [0xA1_u8, 0x01];
+        let token_b = [0xB2_u8, 0x02];
+        let alpha = br#"{"jsonrpc":"2.0","method":"alpha"}"#;
+        let beta = br#"{"jsonrpc":"2.0","method":"beta"}"#;
+        let (alpha_head, alpha_tail) = alpha.split_at(alpha.len() / 2);
+        let (beta_head, beta_tail) = beta.split_at(beta.len() / 2);
+
+        socket
+            .send_to(&block1(&token_a, 10, 0, true, alpha_head), dest)
+            .await
+            .unwrap();
+        let ack = recv_packet(&socket).await;
+        assert_eq!(ack.ty, TYPE_ACK);
+        assert_eq!(ack.code, CODE_EMPTY);
+        assert_eq!(ack.token, token_a);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        socket
+            .send_to(&block1(&token_b, 11, 0, true, beta_head), dest)
+            .await
+            .unwrap();
+        let ack = recv_packet(&socket).await;
+        assert_eq!(ack.code, CODE_EMPTY);
+        assert_eq!(ack.token, token_b);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        socket
+            .send_to(&block1(&token_b, 12, 1, false, beta_tail), dest)
+            .await
+            .unwrap();
+        let ack = recv_packet(&socket).await;
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.token, token_b);
+        assert_eq!(ack.payload, beta);
+        assert!(!ack.payload.windows(alpha.len()).any(|part| part == alpha));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        socket
+            .send_to(&block1(&token_a, 13, 1, false, alpha_tail), dest)
+            .await
+            .unwrap();
+        let ack = recv_packet(&socket).await;
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert_eq!(ack.token, token_a);
+        assert_eq!(ack.payload, alpha);
+        assert!(!ack.payload.windows(beta.len()).any(|part| part == beta));
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let bodies = seen.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], beta);
+        assert_eq!(bodies[1], alpha);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn two_block2_tokens_on_one_client_stay_apart() {
+        let (state, rx, socket) = open_watch().await;
+        let token_a = [0xC1_u8, 0x01];
+        let token_b = [0xC2_u8, 0x02];
+        let alpha = br#"{"jsonrpc":"2.0","method":"alpha"}"#;
+        let beta = br#"{"jsonrpc":"2.0","method":"beta"}"#;
+        let (alpha_head, alpha_tail) = alpha.split_at(alpha.len() / 2);
+        let (beta_head, beta_tail) = beta.split_at(beta.len() / 2);
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_piece(&token_a, 0, true, alpha_head),
+        )
+        .await;
+        assert!(drain(&rx).is_empty());
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_piece(&token_b, 0, true, beta_head),
+        )
+        .await;
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_piece(&token_b, 1, false, beta_tail),
+        )
+        .await;
+        assert_eq!(drain(&rx), vec![Bytes::from(beta.to_vec())]);
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_piece(&token_a, 1, false, alpha_tail),
+        )
+        .await;
+        assert_eq!(drain(&rx), vec![Bytes::from(alpha.to_vec())]);
+    }
+
     #[tokio::test]
     async fn client_post_keeps_a_slash_inside_one_uri_path() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
