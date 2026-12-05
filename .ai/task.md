@@ -2,7 +2,67 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза L прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1 і K прийняті. Фази M і N не відкриті.
+Відкрите завдання — M. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K і L прийняті. Фаза N не відкрита.
+
+## Фаза M. FFI передає extras у той самий listen
+
+План: `.ai/plan_check_1.md`, фаза M. Джерело меж: `.ai/analize_check_1.md`, дірка FFI. Фази A–L не переписувати. Фазу N не відкривати. Тіло `listen`, `ListenPlan`, `serve_mqtt`, `serve_amqp`, клієнтські `connect_*`, `call`, пакет і спостерігач не змінювати. Нового крейта і ребра графа немає.
+
+### Суть
+
+`FfiListener::listen` піднімає чотири сокети і два необов’язкові URL. Список `extras` завжди порожній, пароля SRT немає. Той самий `json_rpc::listen` уже вміє extras і один пароль.
+
+### Структура
+
+Лише `json-rpc-ffi`. Залежність серед крейтів workspace лишається `json-rpc`. `json-rpc-config`, `json-rpc-iot` і `json-rpc-runtime` не додавати. Фічі `mqtt`, `amqp` і `srt` типово вимкнені. Імена розбирає цей крейт тими самими тридцятьма рядками, що `ProcessConfig::transport_by_name`. Окремих тридцяти `serve_*` немає.
+
+### Контракт
+
+Той самий конструктор. Перші чотири аргументи лишаються `cert_pem`, `key_pem`, `mqtt_url`, `amqp_url`. Далі йдуть `extras: Vec<String>` і `srt_passphrase: Option<String>`. Другого конструктора немає. Оточення, `JSON_RPC_BIND` і `JSON_RPC_SRT_PASSPHRASE` цей вхід не читає.
+
+Порожній список extras тримає план K: чотири сокети `127.0.0.1:0`, порожній URL лишається `None`, тексти `MQTT_NOT_LINKED` і `AMQP_NOT_LINKED`, URL у помилці замінений на `<redacted>`. `close` і `Drop` і далі кличуть `ListenHandle::close`. Чотири методи адрес лишаються.
+
+Кожне ім’я обрізається `trim`. Порожнє після `trim` і невідоме ім’я дають `unknown transport` до `listen` і до сокета. Слова `gateway` немає.
+
+`tcp`, `udp`, `tls` і `quic` у `ListenPlan.extras` не кладуться. Виклик до `listen` повертає `{kind:?} uses a dedicated port`.
+
+`mqtt`, `amqp`, `ws-mqtt` і `ws-amqp` у `extras` не кладуться і сокет брокера не відкривають. Виклик до `listen` повертає `{kind:?} is a broker URL on ListenPlan, not a bind address`. Заданий URL брокера це речення не скасовує. `ws-mqtt` не стає другим `serve_mqtt`.
+
+Решта імен іде в `ListenPlan.extras` у тому самому порядку. Кожна адреса є `127.0.0.1:0`. Далі один виклик наявного `listen`. `srt` і `ws-srt` лишаються одним сокетом того `listen`. FFI другий сокет для цієї пари не відкриває.
+
+`srt_passphrase`: `None`, порожній рядок і самі пробіли є `None`. Непорожній рядок після `trim` стає полем плану. Типовий пароль не підставляється. Якщо текст помилки містить пароль або URL, виклик замінює їх на `<redacted>`.
+
+Ім’я, яке `listen` відхиляє рівно текстом `DCCP is not available`, пропускає наявний `listen`. FFI цей пропуск не повторює. У відповіді адреси цього імені немає. Чотири сокети і решта піднятих extras лишаються. Інша відмова валить виклик, і `listen` гасить уже підняте.
+
+Без фічі `srt` ім’я `srt` або `ws-srt` віддає текст наявного `srt_unavailable`, до сокета libsrt:
+
+`libsrt is not linked; json-rpc-datagram was built without feature srt`
+
+Уже підняті сокети гасить той самий `listen`.
+
+Успіх зберігає адреси чотирьох сокетів і адреси extras, які `ListenHandle::listener_addr` справді віддав. Новий метод `extra_addr(name: String) -> Option<String>` повертає цю адресу. Пропущене ім’я і ім’я, якого не було в списку, дають `None`. Порт у відданій адресі не 0. Після `close` збережений рядок лишається, як у `tcp_addr`.
+
+### Приймання
+
+- Порожній список extras і порожній пароль піднімають чотири сокети на `127.0.0.1`, порт не 0, і `close` відпускає TCP. Старі свідки порожнього URL і текстів `NOT_LINKED` лишаються зеленими.
+- Ім’я `http1` піднімає його на `127.0.0.1`, `extra_addr` віддає порт не 0, чотири сокети теж є.
+- Ім’я `mqtt` дає `Mqtt is a broker URL on ListenPlan, not a bind address`, без `gateway`, навіть коли MQTT URL заданий. Слухач не повертається.
+- Ім’я `tcp` дає `Tcp uses a dedicated port`, без `gateway`. Слухач не повертається.
+- Невідоме ім’я дає `unknown transport` до сокета.
+- На хості, де DCCP недоступний, ім’я `dccp` дає успіх, `extra_addr("dccp")` є `None`, чотири сокети лишаються. Це не зелений Linux-прогін DCCP. На Linux і Android цей свідок успіх DCCP не записує.
+- Без фічі `srt` ім’я `srt` і непорожній пароль дають повний текст `libsrt is not linked; json-rpc-datagram was built without feature srt`. Пароля в тексті немає. `srt-live-transmit` не стартує.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах. Ребро `json-rpc-ffi` → `json-rpc`.
+- Живий брокер і Docker не стартують.
+
+### Ризики, які не реалізовувати
+
+- Завести тридцять `serve_*` або друге `serve_mqtt` для `ws-mqtt`.
+- Покласти `tcp`, `udp`, `tls`, `quic` або чотири брокерні імена в `extras`.
+- Пропуск UDP-Lite зробити таким самим, як пропуск DCCP. Його відмова і далі валить виклик.
+- Додати ребро на `json-rpc-config`, `json-rpc-iot` чи `json-rpc-runtime`.
+- Увімкнути `mqtt`, `amqp` або `srt` типовою фічею.
+- Вважати пропуск DCCP на macOS пройденим Linux.
+- Назвати живий Mosquitto або `srt-live-transmit` зеленим.
 
 ## Фаза L. URL брокера в CLI
 
