@@ -1965,3 +1965,223 @@ fn zero_max_connections_still_panics() {
         ..ServerLimits::default()
     });
 }
+
+const SAME_ID_1: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":1,"options":{"idempotencyKey":"retry-1"}}"#;
+const SAME_ID_2: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2,"options":{"idempotencyKey":"retry-1"}}"#;
+const SAME_ID_4: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":4,"options":{"idempotencyKey":"retry-1"}}"#;
+const OTHER_BODY: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":2},"id":3,"options":{"idempotencyKey":"retry-1"}}"#;
+
+fn counting_charge(calls: Arc<AtomicUsize>) -> RpcServer {
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    server
+        .register("charge", move |_params| {
+            let calls = Arc::clone(&calls);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({ "n": n }))
+            }
+        })
+        .unwrap();
+    server
+}
+
+fn gating_charge(calls: Arc<AtomicUsize>, gate: tokio::sync::watch::Receiver<bool>) -> RpcServer {
+    let server = RpcServer::new();
+    server.enable_dialect_3();
+    server
+        .register("charge", move |_params| {
+            let calls = Arc::clone(&calls);
+            let mut gate = gate.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                while !*gate.borrow() {
+                    if gate.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(json!("leader"))
+            }
+        })
+        .unwrap();
+    server
+}
+
+async fn entered(calls: &AtomicUsize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("handler entered");
+}
+
+async fn still_parked(task: &mut tokio::task::JoinHandle<Value>) {
+    for _ in 0..64 {
+        tokio::select! {
+            biased;
+            _ = &mut *task => panic!("waiter finished while the leader is inside the handler"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_sessions_share_one_execution() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = counting_charge(Arc::clone(&calls));
+    let first_ctx = context("conn-a");
+    let second_ctx = context("conn-b");
+    server.session_opened(&first_ctx);
+    server.session_opened(&second_ctx);
+    let first = session_response(&server, &first_ctx, SAME_ID_1).await;
+    let second = session_response(&server, &second_ctx, SAME_ID_2).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second, first);
+    assert_eq!(first["id"], 1);
+}
+
+#[tokio::test]
+async fn other_connection_other_body_is_conflict() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = counting_charge(Arc::clone(&calls));
+    let first_ctx = context("conn-a");
+    let second_ctx = context("conn-b");
+    server.session_opened(&first_ctx);
+    server.session_opened(&second_ctx);
+    let _first = session_response(&server, &first_ctx, SAME_ID_1).await;
+    let conflict = session_response(&server, &second_ctx, OTHER_BODY).await;
+    assert_eq!(conflict["error"]["code"], -32602);
+    assert_eq!(conflict["error"]["data"]["reason"], "idempotency_conflict");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn session_closed_keeps_the_stored_body() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = counting_charge(Arc::clone(&calls));
+    let first_ctx = context("conn-a");
+    server.session_opened(&first_ctx);
+    let first = session_response(&server, &first_ctx, SAME_ID_1).await;
+    server.session_closed(&first_ctx);
+    let next_ctx = context("conn-c");
+    server.session_opened(&next_ctx);
+    let again = session_response(&server, &next_ctx, SAME_ID_2).await;
+    assert_eq!(again, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn handle_bytes_does_not_share_the_cache() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = counting_charge(Arc::clone(&calls));
+    let first = value_of(&server.handle_bytes(SAME_ID_1).await.unwrap());
+    let second = value_of(&server.handle_bytes(SAME_ID_2).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(first["result"]["n"], 1);
+    assert_eq!(second["result"]["n"], 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiter_does_not_run_the_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let server = gating_charge(Arc::clone(&calls), gate_rx);
+    let first_ctx = context("conn-a");
+    let second_ctx = context("conn-b");
+    server.session_opened(&first_ctx);
+    server.session_opened(&second_ctx);
+    let leader_server = server.clone();
+    let leader_ctx = first_ctx.clone();
+    let leader =
+        tokio::spawn(async move { session_response(&leader_server, &leader_ctx, SAME_ID_1).await });
+    entered(&calls).await;
+    let waiter_server = server.clone();
+    let waiter_ctx = second_ctx.clone();
+    let mut waiter =
+        tokio::spawn(async move { session_response(&waiter_server, &waiter_ctx, SAME_ID_2).await });
+    still_parked(&mut waiter).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate_tx.send(true).expect("release");
+    let first = leader.await.expect("leader");
+    let second = waiter.await.expect("waiter");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second, first);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_after_session_closed_wakes_the_waiter() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let server = gating_charge(Arc::clone(&calls), gate_rx);
+    let leader_ctx = context("conn-a");
+    let waiter_ctx = context("conn-b");
+    server.session_opened(&leader_ctx);
+    server.session_opened(&waiter_ctx);
+    let leader_server = server.clone();
+    let leader_call = leader_ctx.clone();
+    let leader =
+        tokio::spawn(
+            async move { session_response(&leader_server, &leader_call, SAME_ID_1).await },
+        );
+    entered(&calls).await;
+    let waiter_server = server.clone();
+    let waiter_call = waiter_ctx.clone();
+    let mut waiter =
+        tokio::spawn(
+            async move { session_response(&waiter_server, &waiter_call, SAME_ID_2).await },
+        );
+    still_parked(&mut waiter).await;
+    server.session_closed(&leader_ctx);
+    still_parked(&mut waiter).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate_tx.send(true).expect("release");
+    let first = leader.await.expect("leader");
+    let second = waiter.await.expect("waiter");
+    assert_eq!(second, first);
+    assert_eq!(first["result"], "leader");
+    let next_ctx = context("conn-c");
+    server.session_opened(&next_ctx);
+    let again = session_response(&server, &next_ctx, SAME_ID_4).await;
+    assert_eq!(again, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_leader_wakes_lost_and_the_next_call_runs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let server = gating_charge(Arc::clone(&calls), gate_rx);
+    let leader_ctx = context("conn-a");
+    let waiter_ctx = context("conn-b");
+    server.session_opened(&leader_ctx);
+    server.session_opened(&waiter_ctx);
+    let leader_server = server.clone();
+    let leader_call = leader_ctx.clone();
+    let leader =
+        tokio::spawn(
+            async move { session_response(&leader_server, &leader_call, SAME_ID_1).await },
+        );
+    entered(&calls).await;
+    let waiter_server = server.clone();
+    let waiter_call = waiter_ctx.clone();
+    let mut waiter =
+        tokio::spawn(
+            async move { session_response(&waiter_server, &waiter_call, SAME_ID_2).await },
+        );
+    still_parked(&mut waiter).await;
+    leader.abort();
+    let woken = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter")
+        .expect("join");
+    assert_eq!(woken["error"]["code"], -32030);
+    assert_eq!(woken["error"]["data"]["reason"], "connection_failure");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate_tx.send(true).expect("release");
+    let again = session_response(&server, &waiter_ctx, SAME_ID_4).await;
+    assert_eq!(again["result"], "leader");
+    assert_eq!(again["id"], 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

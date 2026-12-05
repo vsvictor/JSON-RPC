@@ -154,8 +154,6 @@ struct SessionState {
     inflight: HashSet<RpcId>,
     /// Stream calls that can still be cancelled.
     streams: HashMap<RpcId, Arc<stream::StreamControl>>,
-    /// Terminal responses for this connection. Dropped in `session_closed`.
-    idempotency: idempotency::Cache,
 }
 
 #[derive(Clone)]
@@ -229,6 +227,8 @@ struct State {
     allowed: RwLock<DialectSet>,
     dialect_4: RwLock<bool>,
     sessions: Mutex<HashMap<String, SessionState>>,
+    /// Terminal responses for this process. `session_closed` does not drop the map.
+    idempotency: Mutex<idempotency::Cache>,
     stateless_inflight: Mutex<HashSet<RpcId>>,
     permits: Arc<Semaphore>,
     connections: Arc<Semaphore>,
@@ -301,6 +301,7 @@ impl RpcServer {
                 allowed: RwLock::new(DialectSet::v2_only()),
                 dialect_4: RwLock::new(false),
                 sessions: Mutex::new(HashMap::new()),
+                idempotency: Mutex::new(idempotency::Cache::new()),
                 stateless_inflight: Mutex::new(HashSet::new()),
                 permits: Arc::new(Semaphore::new(limits.max_concurrent_requests)),
                 connections: Arc::new(Semaphore::new(limits.max_connections)),
@@ -601,7 +602,6 @@ impl RpcServer {
                 negotiated: None,
                 inflight: HashSet::new(),
                 streams: HashMap::new(),
-                idempotency: idempotency::Cache::new(),
             },
         );
     }
@@ -609,9 +609,8 @@ impl RpcServer {
     fn close_session(&self, context: &TransportContext) {
         lock(&self.state.notify).remove(&context.connection_id);
         let session = lock(&self.state.sessions).remove(&context.connection_id);
-        // The map lock is already released. Dropping the session closes every
-        // in-flight oneshot, so waiters finish with connection_failure and do
-        // not run the handler. A later remember finds no session to recreate.
+        // The session map is gone. The idempotency cache stays. This drop
+        // cancels streams of this session and does not cancel a unary handler.
         if let Some(session) = session {
             for control in session.streams.values() {
                 control.cancel.cancel();
@@ -922,21 +921,25 @@ impl RpcServer {
         trace: &observe::CallTrace,
         cache_id: Option<&str>,
     ) -> Option<Gate> {
-        let key = trace.key.clone()?;
-        let connection_id = cache_id?.to_owned();
-        let begun = {
-            let mut sessions = lock(&self.state.sessions);
-            let Some(session) = sessions.get_mut(&connection_id) else {
+        let Some(key) = trace.key.clone() else {
+            return None;
+        };
+        let Some(connection_id) = cache_id else {
+            return None;
+        };
+        {
+            let sessions = lock(&self.state.sessions);
+            if !sessions.contains_key(connection_id) {
                 return None;
-            };
-            session
-                .idempotency
-                .begin(key.clone(), trace.method.clone(), trace.params_raw.clone())
+            }
+        }
+        let begun = {
+            let mut cache = lock(&self.state.idempotency);
+            cache.begin(key.clone(), trace.method.clone(), trace.params_raw.clone())
         };
         match begun {
             idempotency::Begin::Lead(attempt) => Some(Gate::Lead(Reservation {
                 state: Arc::clone(&self.state),
-                connection_id,
                 key,
                 attempt,
                 done: false,
@@ -1510,7 +1513,6 @@ enum Gate {
 /// Owns one in-flight attempt. Drop without `remember` cancels it and wakes waiters.
 struct Reservation {
     state: Arc<State>,
-    connection_id: String,
     key: IdempotencyKey,
     attempt: u64,
     done: bool,
@@ -1520,13 +1522,8 @@ impl Reservation {
     fn remember(mut self, bytes: Vec<u8>) {
         self.done = true;
         let waiters = {
-            let mut sessions = lock(&self.state.sessions);
-            let Some(session) = sessions.get_mut(&self.connection_id) else {
-                return;
-            };
-            session
-                .idempotency
-                .finish(&self.key, self.attempt, bytes.clone())
+            let mut cache = lock(&self.state.idempotency);
+            cache.finish(&self.key, self.attempt, bytes.clone())
         };
         idempotency::deliver(waiters, idempotency::Outcome::Terminal(bytes));
     }
@@ -1538,11 +1535,8 @@ impl Drop for Reservation {
             return;
         }
         let waiters = {
-            let mut sessions = lock(&self.state.sessions);
-            let Some(session) = sessions.get_mut(&self.connection_id) else {
-                return;
-            };
-            session.idempotency.abandon(&self.key, self.attempt)
+            let mut cache = lock(&self.state.idempotency);
+            cache.abandon(&self.key, self.attempt)
         };
         idempotency::deliver(waiters, idempotency::Outcome::Lost);
     }

@@ -1,11 +1,13 @@
-//! One attempt per idempotency key inside a session.
+//! One attempt per idempotency key on the server.
 //!
-//! The key is `(TransportContext.connection_id, IdempotencyKey)`. The map lives
-//! on the session, so `session_closed` drops it and closes every waiter.
-//! A call that does not name a live session does not read or write this map.
+//! The map key is [`IdempotencyKey`]. `connection_id` is not part of the key.
+//! The cache lives for the process, so `session_closed` does not drop it and
+//! does not close waiters. A call that does not name a live session does not
+//! read or write this map.
 //!
 //! `InFlight` is the single attempt. Waiters block on a oneshot outside the
-//! session lock. Only that attempt number may become `Stored`.
+//! cache lock. Only that attempt number may become `Stored`. `finish` and
+//! `abandon` still run when the leader session is already gone.
 
 use std::{
     collections::HashMap,
@@ -40,7 +42,7 @@ enum Slot {
     },
 }
 
-/// What `begin` decided while the session map was locked.
+/// What `begin` decided while the cache lock was held.
 pub(crate) enum Begin {
     /// This call owns the attempt. Dropping it without [`Cache::finish`] cancels it.
     Lead(u64),
@@ -75,7 +77,29 @@ impl Cache {
         method: String,
         params: Option<String>,
     ) -> Begin {
-        self.purge(Instant::now());
+        self.decide(key, method, params, Instant::now())
+    }
+
+    /// Same decision as [`Self::begin`] at `now`. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn begin_at(
+        &mut self,
+        key: IdempotencyKey,
+        method: String,
+        params: Option<String>,
+        now: Instant,
+    ) -> Begin {
+        self.decide(key, method, params, now)
+    }
+
+    fn decide(
+        &mut self,
+        key: IdempotencyKey,
+        method: String,
+        params: Option<String>,
+        now: Instant,
+    ) -> Begin {
+        self.purge(now);
         let found = self.map.get(&key).map(|slot| match slot {
             Slot::InFlight {
                 method: stored_method,
@@ -138,6 +162,28 @@ impl Cache {
         attempt: u64,
         bytes: Vec<u8>,
     ) -> Vec<oneshot::Sender<Outcome>> {
+        self.complete(key, attempt, bytes, Instant::now())
+    }
+
+    /// Same store as [`Self::finish`] with `stored` as the entry's age. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn finish_at(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt: u64,
+        bytes: Vec<u8>,
+        stored: Instant,
+    ) -> Vec<oneshot::Sender<Outcome>> {
+        self.complete(key, attempt, bytes, stored)
+    }
+
+    fn complete(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt: u64,
+        bytes: Vec<u8>,
+        stored: Instant,
+    ) -> Vec<oneshot::Sender<Outcome>> {
         if !self.owns(key, attempt) {
             return Vec::new();
         }
@@ -155,7 +201,7 @@ impl Cache {
             Slot::Stored {
                 method,
                 params,
-                stored: Instant::now(),
+                stored,
                 bytes,
             },
         );
@@ -331,5 +377,52 @@ mod tests {
             cache.begin(stored, "charge".into(), None),
             Begin::Full
         ));
+    }
+
+    #[test]
+    fn stored_entry_expires_at_sixty_seconds() {
+        let mut cache = Cache::new();
+        let stored_key = key("ttl");
+        let stored_at = Instant::now();
+        let Begin::Lead(attempt) = cache.begin_at(
+            stored_key.clone(),
+            "charge".into(),
+            Some("{}".into()),
+            stored_at,
+        ) else {
+            panic!("lead");
+        };
+        cache.finish_at(&stored_key, attempt, b"kept".to_vec(), stored_at);
+        let Begin::Replay(bytes) = cache.begin_at(
+            stored_key.clone(),
+            "charge".into(),
+            Some("{}".into()),
+            stored_at + Duration::from_secs(59),
+        ) else {
+            panic!("younger than 60s");
+        };
+        assert_eq!(bytes, b"kept");
+        let Begin::Lead(_) = cache.begin_at(
+            stored_key,
+            "charge".into(),
+            Some("{}".into()),
+            stored_at + Duration::from_secs(60),
+        ) else {
+            panic!("60s removes the stored entry");
+        };
+
+        let flight = key("flight");
+        let Begin::Lead(_) = cache.begin_at(flight.clone(), "charge".into(), None, stored_at)
+        else {
+            panic!("in flight");
+        };
+        let Begin::Wait(_) = cache.begin_at(
+            flight,
+            "charge".into(),
+            None,
+            stored_at + Duration::from_secs(60),
+        ) else {
+            panic!("in flight was purged");
+        };
     }
 }
