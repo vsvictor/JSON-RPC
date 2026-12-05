@@ -2,7 +2,64 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза Y прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V і W прийняті. Фаза X не відкрита.
+Черга: крок 1. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита.
+
+## Крок 1. Унарний HTTP читає кеш своєї сесії
+
+План: `.ai/full_analize.md`, крок 1. Фазу X не відкривати. Кроки 2–7 не відкривати.
+
+Здача — унарний POST уже відкритої сесії `http1` і `http3` входить у той самий кеш, що й потік цієї сесії. Вердикт у `.ai/result.md` пише рев’юер після здачі.
+
+### Суть
+
+Сесія `http1` і `http3` відкривається до першого POST. Потік іде через `SessionProtocol::on_message`, і `forward_unary` передає `context.connection_id` у `cached_terminal`. Унарний POST іде через `JsonRpcProtocol::handle_message_with_context`, а `RpcServer` передає туди `cache_id = None`. Повтор того самого унарного POST на тому самому з’єднанні виконує обробник знову.
+
+Фаза O лишається. Ключ кеша — `IdempotencyKey`. `connection_id` у ключ не входить і лишається лише брамою «сесія з цим id існує». Два живі `connection_id` з одним ключем, методом і params ділять один `Stored`. Речення плану «два різні connection_id кеш не ділять» цей крок не виконує: воно розходиться з фазою O і з тестом `two_sessions_share_one_execution`.
+
+`handle_message_with_context` кличе також унарний CoAP. Цей крок CoAP не переводить на кеш.
+
+### Контракт
+
+У `RpcServer::handle_message_with_context` брама кеша вмикається лише для `context.transport` рівного `http1` або `http3`: у диспетчер іде `cache_id = Some(connection_id)`. Для будь-якого іншого `transport`, зокрема `coap`, `ws-coap` і `test`, лишається `None`.
+
+`cached_terminal` лишається як є. Немає ключа в документі — кеш не читається. Немає сесії з цим `connection_id` — кеш не читається і не пишеться. `Begin::Replay`, `Conflict`, `Full` і `Wait` лишаються тими самими. Повтор унарного виклику повертає збережені байти першого виконання, разом із його `id`. Новий `id` другого запиту в ці байти не підставляється.
+
+`handle_bytes` і `handle_message` лишаються без кеша. `on_message` / `forward_unary` не змінюються: потік і далі передає `connection_id` для кожного носія, який уже так робить.
+
+`http1.rs` уже ставить `transport: "http1"` і для унарного POST кличе `handle_message_with_context`. `http3.rs` уже ставить `transport: "http3"` і робить те саме. Кадр, статус і шлях потоку (`on_message`) у цих файлах не змінюються. Чіпати їх лише якщо цей виклик або це ім’я транспорту там відсутні.
+
+Коментар у `handle_message_with_context`, що два унарні HTTP POST кеш не ділять, замінюється на цей контракт.
+
+Свідки живуть у `json-rpc-server` і кличуть `handle_message_with_context`, як унарний POST. Діалект тіла — `"3.0"`, сервер із `enable_dialect_3`, ключ той самий вид, що в `SAME_ID_1`. Обидва імені `http1` і `http3` покриті.
+
+- Два унарні виклики одного `connection_id` з тим самим ключем, методом і params: обробник один раз, друга відповідь дорівнює збереженим байтам першої.
+- Два живі `connection_id` з транспортом `http1` або `http3` і тим самим ключем, методом і params: обробник один раз, друга відповідь дорівнює першій.
+- Той самий ключ і інші params на тому самому HTTP-з’єднанні: `idempotency_conflict`, обробник один раз.
+- `http1` або `http3` без `session_opened`: обробник двічі, кеш порожній для наступної вже відкритої сесії з тим самим ключем не потрібен як передумова; кожен із двох викликів без сесії виконує обробник.
+- `transport` `coap` після `session_opened`: два виклики з тим самим ключем виконують обробник двічі.
+- `"2.0"` з `options` лишається `-32600` і в кеш не потрапляє.
+
+Наявні тести лишаються зеленими: `two_sessions_share_one_execution`, `other_connection_other_body_is_conflict`, `session_closed_keeps_the_stored_body`, `handle_bytes_does_not_share_the_cache`, `open_session_keeps_the_dialect_it_captured`.
+
+### Приймання
+
+- Унарний POST відкритої сесії `http1` і `http3` з тим самим ключем виконує обробник один раз.
+- Два живі з’єднання з одним ключем і далі ділять один `Stored`.
+- `handle_bytes` кеш не пише.
+- Виклик без сесії кеш не пише.
+- Унарний CoAP через `handle_message_with_context` кеш не пише.
+- `git diff` цього кроку не містить `json-rpc-iot`, `json-rpc-tcp/src/sctp.rs`, `json-rpc-tcp/src/sctp_profile.rs`, `RFCS.md`, `Cargo.toml`, `Cargo.lock`, workflow і `tools/phase-13-*.txt`.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах.
+- `cargo test --offline -p json-rpc-server --lib` зелений.
+
+### Поза кроком
+
+- Кроки 2–7. Черга сповіщень HTTP, Observe на ACK потоку CoAP, `SCTP_EXPLICIT_EOR` після `accept`, зведення `RFCS.md`, сертифікат клієнта QUIC і свідок двох таблиць потоків.
+- Ключ із `connection_id`. Окрема мапа на з’єднання. Замок між процесами. Зміна ємності 1024 і TTL 60 с. `session_closed` як і раніше не знімає `Stored`.
+- `json-rpc-store`.
+- Правка `coap_udp.rs`, `coap.rs`, SCTP, QUIC-профілю, шлюзу, CLI, FFI.
+- Фаза X. Типовий діалект лишається `"2.0"`. Декодер `"2.0"` разом із `options` лишається `-32600`.
+- Підняття вердиктів RFC. Прогін брокерів, fuzz, Windows і `srt-live-transmit`.
 
 ## Фаза Y. Вердикт RFC наздоганяє V і W
 
