@@ -1,8 +1,10 @@
 //! One listener on the existing [`json_rpc::listen`] plan.
 //!
-//! A blank broker string does not start a broker. The four sockets are
-//! `127.0.0.1:0`. This module does not read an address from the environment.
+//! A blank broker string does not start a broker. The four sockets and each
+//! extra are `127.0.0.1:0`. A blank SRT passphrase stays unset. This module
+//! does not read an address or a passphrase from the environment.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,30 +20,44 @@ pub struct FfiListener {
     udp: String,
     tls: String,
     quic: String,
+    extras: BTreeMap<String, String>,
 }
 
 #[uniffi::export]
 impl FfiListener {
-    /// Bind TCP, UDP, TLS, and QUIC, then start a broker only for a real URL.
+    /// Bind TCP, UDP, TLS, and QUIC, then the named extras, then a broker only for a real URL.
     ///
-    /// `None`, an empty string, and whitespace leave that broker unset.
-    /// A set URL keeps the other fields of [`json_rpc::MqttConfig::default`] or
-    /// [`json_rpc::AmqpConfig::default`].
+    /// `None`, an empty string, and whitespace leave that broker and the SRT
+    /// passphrase unset. A set URL keeps the other fields of
+    /// [`json_rpc::MqttConfig::default`] or [`json_rpc::AmqpConfig::default`].
+    /// Each extra name is trimmed. An empty or unknown name, a dedicated port
+    /// (`tcp`, `udp`, `tls`, `quic`), or a broker name (`mqtt`, `amqp`,
+    /// `ws-mqtt`, `ws-amqp`) fails before [`json_rpc::listen`].
     ///
     /// # Errors
     ///
-    /// [`BindingError`] when the PEM is rejected, a socket does not bind, or
-    /// the broker refuses the URL. The refusal text does not include the URL.
+    /// [`BindingError`] when a name is refused, the PEM is rejected, a socket
+    /// does not bind, or the broker refuses the URL. The refusal text does not
+    /// include the URL or the passphrase.
     #[uniffi::constructor]
     pub fn listen(
         cert_pem: String,
         key_pem: String,
         mqtt_url: Option<String>,
         amqp_url: Option<String>,
+        extras: Vec<String>,
+        srt_passphrase: Option<String>,
     ) -> Result<Arc<Self>, BindingError> {
+        let named = match named_extras(&extras) {
+            Ok(named) => named,
+            Err(message) => return Err(BindingError::FfiError(message)),
+        };
         let mqtt = present_url(mqtt_url);
         let amqp = present_url(amqp_url);
+        let passphrase = present_url(srt_passphrase);
         let hidden = [mqtt.clone(), amqp.clone()];
+        let hidden_passphrase = passphrase.clone();
+        let plan_extras = named.iter().map(|(_, kind)| (*kind, loopback())).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_io()
             .enable_time()
@@ -51,19 +67,36 @@ impl FfiListener {
             let crypto = json_rpc::prepare_pem(cert_pem.as_bytes(), key_pem.as_bytes())
                 .map_err(|error| error.to_string())?;
             let server = Arc::new(json_rpc::RpcServer::new());
-            json_rpc::listen(server, listen_plan(mqtt, amqp), crypto)
-                .await
-                .map_err(|error| error.to_string())
+            json_rpc::listen(
+                server,
+                listen_plan(mqtt, amqp, plan_extras, passphrase),
+                crypto,
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         let handle = match started {
             Ok(handle) => handle,
-            Err(message) => return Err(BindingError::FfiError(hide_urls(message, &hidden))),
+            Err(message) => {
+                return Err(BindingError::FfiError(hide_urls(
+                    message,
+                    &hidden,
+                    hidden_passphrase.as_deref(),
+                )));
+            }
         };
+        let mut extra_addrs = BTreeMap::new();
+        for (name, kind) in named {
+            if let Some(addr) = handle.listener_addr(kind) {
+                extra_addrs.insert(name, addr.to_string());
+            }
+        }
         Ok(Arc::new(Self {
             tcp: handle.tcp_addr().to_string(),
             udp: handle.udp_addr().to_string(),
             tls: handle.tls_addr().to_string(),
             quic: handle.quic_addr().to_string(),
+            extras: extra_addrs,
             handle: Mutex::new(Some(handle)),
             runtime,
         }))
@@ -87,6 +120,14 @@ impl FfiListener {
     /// Local QUIC address. The plan port was 0, so this port is the one the OS chose.
     pub fn quic_addr(&self) -> String {
         self.quic.clone()
+    }
+
+    /// Address [`json_rpc::ListenHandle::listener_addr`] reported for `name`.
+    ///
+    /// A name this call skipped and a name that was not requested are `None`.
+    /// The string stays after [`Self::close`].
+    pub fn extra_addr(&self, name: String) -> Option<String> {
+        self.extras.get(name.trim()).cloned()
     }
 
     /// Stop the listeners on the runtime that started them.
@@ -126,15 +167,24 @@ fn present_url(value: Option<String>) -> Option<String> {
     }
 }
 
-fn listen_plan(mqtt: Option<String>, amqp: Option<String>) -> json_rpc::ListenPlan {
-    let socket = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 0));
+fn loopback() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 0))
+}
+
+fn listen_plan(
+    mqtt: Option<String>,
+    amqp: Option<String>,
+    extras: Vec<(json_rpc::TransportKind, SocketAddr)>,
+    srt_passphrase: Option<String>,
+) -> json_rpc::ListenPlan {
+    let socket = loopback();
     json_rpc::ListenPlan {
         tcp: socket,
         udp: socket,
         tls: socket,
         quic: socket,
-        extras: Vec::new(),
-        srt_passphrase: None,
+        extras,
+        srt_passphrase,
         shutdown_deadline: Duration::from_secs(5),
         mqtt: mqtt.map(mqtt_config),
         amqp: amqp.map(amqp_config),
@@ -155,14 +205,87 @@ fn amqp_config(broker_url: String) -> json_rpc::AmqpConfig {
     }
 }
 
-fn hide_urls(message: String, urls: &[Option<String>]) -> String {
+fn hide_urls(message: String, urls: &[Option<String>], passphrase: Option<&str>) -> String {
     let mut message = message;
     for url in urls.iter().flatten() {
         if !url.is_empty() {
             message = message.replace(url, "<redacted>");
         }
     }
+    if let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) {
+        message = message.replace(passphrase, "<redacted>");
+    }
     message
+}
+
+/// The thirty CLI names, in the same order as `ProcessConfig::transport_by_name`.
+fn kind_by_name(name: &str) -> Option<json_rpc::TransportKind> {
+    use json_rpc::TransportKind;
+    Some(match name {
+        "http1" => TransportKind::Http1,
+        "quic" => TransportKind::Quic,
+        "tcp" => TransportKind::Tcp,
+        "tls" => TransportKind::Tls,
+        "ws-tcp" => TransportKind::WebSocketTcp,
+        "ws-http1" => TransportKind::WebSocketHttp1,
+        "ws-tls" => TransportKind::WebSocketTls,
+        "ws-quic" => TransportKind::WebSocketQuic,
+        "ws-http3" => TransportKind::WebSocketHttp3,
+        "srt" => TransportKind::Srt,
+        "ws-srt" => TransportKind::WebSocketSrt,
+        "sctp" => TransportKind::Sctp,
+        "ws-sctp" => TransportKind::WebSocketSctp,
+        "mqtt" => TransportKind::Mqtt,
+        "amqp" => TransportKind::Amqp,
+        "ws-mqtt" => TransportKind::WebSocketMqtt,
+        "ws-amqp" => TransportKind::WebSocketAmqp,
+        "udp" => TransportKind::Udp,
+        "rtp" => TransportKind::Rtp,
+        "rudp" => TransportKind::Rudp,
+        "udplite" => TransportKind::UdpLite,
+        "dccp" => TransportKind::Dccp,
+        "ws-udp" => TransportKind::WebSocketUdp,
+        "ws-rtp" => TransportKind::WebSocketRtp,
+        "ws-rudp" => TransportKind::WebSocketRudp,
+        "ws-udplite" => TransportKind::WebSocketUdpLite,
+        "ws-dccp" => TransportKind::WebSocketDccp,
+        "http3" => TransportKind::Http3,
+        "coap" => TransportKind::Coap,
+        "ws-coap" => TransportKind::WebSocketCoap,
+        _ => return None,
+    })
+}
+
+fn refuse_before_socket(kind: json_rpc::TransportKind) -> Option<String> {
+    match kind {
+        json_rpc::TransportKind::Tcp
+        | json_rpc::TransportKind::Udp
+        | json_rpc::TransportKind::Tls
+        | json_rpc::TransportKind::Quic => Some(format!("{kind:?} uses a dedicated port")),
+        json_rpc::TransportKind::Mqtt
+        | json_rpc::TransportKind::Amqp
+        | json_rpc::TransportKind::WebSocketMqtt
+        | json_rpc::TransportKind::WebSocketAmqp => Some(format!(
+            "{kind:?} is a broker URL on ListenPlan, not a bind address"
+        )),
+        _ => None,
+    }
+}
+
+fn named_extras(names: &[String]) -> Result<Vec<(String, json_rpc::TransportKind)>, String> {
+    let mut named = Vec::with_capacity(names.len());
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("unknown transport".to_owned());
+        }
+        let kind = kind_by_name(trimmed).ok_or_else(|| "unknown transport".to_owned())?;
+        if let Some(message) = refuse_before_socket(kind) {
+            return Err(message);
+        }
+        named.push((trimmed.to_owned(), kind));
+    }
+    Ok(named)
 }
 
 #[cfg(test)]
@@ -184,12 +307,27 @@ mod tests {
         address
     }
 
+    fn refused(
+        mqtt_url: Option<String>,
+        extras: Vec<String>,
+        passphrase: Option<String>,
+    ) -> String {
+        let (cert, key) = pem();
+        match FfiListener::listen(cert, key, mqtt_url, None, extras, passphrase) {
+            Ok(listener) => {
+                listener.close();
+                panic!("refused name returned listeners");
+            }
+            Err(error) => error.to_string(),
+        }
+    }
+
     #[test]
     fn blank_urls_stay_unset_and_the_plan_ports_are_zero() {
         assert!(present_url(None).is_none());
         assert!(present_url(Some(String::new())).is_none());
         assert!(present_url(Some(" \n\t".to_owned())).is_none());
-        let plan = listen_plan(None, None);
+        let plan = listen_plan(None, None, Vec::new(), None);
         assert_eq!(plan.tcp.port(), 0);
         assert_eq!(plan.udp.port(), 0);
         assert_eq!(plan.tls.port(), 0);
@@ -210,21 +348,118 @@ mod tests {
         );
         assert_eq!(amqp.request_queue, "json-rpc.requests");
         assert_ne!(amqp.broker_url, json_rpc::AmqpConfig::default().broker_url);
+        let phrase = listen_plan(
+            None,
+            None,
+            Vec::new(),
+            present_url(Some("  phrase  ".to_owned())),
+        );
+        assert_eq!(phrase.srt_passphrase.as_deref(), Some("phrase"));
+        assert!(
+            listen_plan(None, None, Vec::new(), present_url(Some(" \t".to_owned())),)
+                .srt_passphrase
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn names_are_trimmed_and_dedicated_or_broker_kinds_stay_out_of_extras() {
+        assert_eq!(
+            named_extras(&[String::new()]).unwrap_err(),
+            "unknown transport"
+        );
+        assert_eq!(
+            named_extras(&["  ".to_owned()]).unwrap_err(),
+            "unknown transport"
+        );
+        assert_eq!(
+            named_extras(&["nope".to_owned()]).unwrap_err(),
+            "unknown transport"
+        );
+        for (name, text) in [
+            ("tcp", "Tcp uses a dedicated port"),
+            ("udp", "Udp uses a dedicated port"),
+            ("tls", "Tls uses a dedicated port"),
+            ("quic", "Quic uses a dedicated port"),
+            (
+                " mqtt ",
+                "Mqtt is a broker URL on ListenPlan, not a bind address",
+            ),
+            (
+                "amqp",
+                "Amqp is a broker URL on ListenPlan, not a bind address",
+            ),
+            (
+                "ws-mqtt",
+                "WebSocketMqtt is a broker URL on ListenPlan, not a bind address",
+            ),
+            (
+                "ws-amqp",
+                "WebSocketAmqp is a broker URL on ListenPlan, not a bind address",
+            ),
+        ] {
+            let error = named_extras(&[name.to_owned()]).unwrap_err();
+            assert_eq!(error, text);
+            assert!(!error.contains("gateway"));
+        }
+        let named = named_extras(&[" http1 ".to_owned(), "rtp".to_owned(), "ws-srt".to_owned()])
+            .expect("extras");
+        assert_eq!(
+            named,
+            vec![
+                ("http1".to_owned(), json_rpc::TransportKind::Http1),
+                ("rtp".to_owned(), json_rpc::TransportKind::Rtp),
+                ("ws-srt".to_owned(), json_rpc::TransportKind::WebSocketSrt),
+            ]
+        );
+        let plan = listen_plan(
+            None,
+            None,
+            named.iter().map(|(_, kind)| (*kind, loopback())).collect(),
+            None,
+        );
+        assert!(
+            plan.extras
+                .iter()
+                .all(|(_, addr)| { addr.port() == 0 && addr.ip() == Ipv4Addr::new(127, 0, 0, 1) })
+        );
+    }
+
+    #[test]
+    fn error_text_hides_the_url_and_the_passphrase() {
+        let url = "mqtt://127.0.0.1:9";
+        let passphrase = "phase-m-srt-secret";
+        let hidden = hide_urls(
+            format!("down {url} {passphrase}"),
+            &[Some(url.to_owned()), None],
+            Some(passphrase),
+        );
+        assert_eq!(hidden, "down <redacted> <redacted>");
+        assert!(!hidden.contains(url));
+        assert!(!hidden.contains(passphrase));
     }
 
     #[test]
     fn absent_broker_url_binds_four_sockets_and_closes() {
-        for urls in [
-            (None, None),
-            (Some(String::new()), Some(String::new())),
-            (Some("  ".to_owned()), Some(" \t".to_owned())),
+        for (urls, passphrase) in [
+            ((None, None), None),
+            (
+                (Some(String::new()), Some(String::new())),
+                Some(String::new()),
+            ),
+            (
+                (Some("  ".to_owned()), Some(" \t".to_owned())),
+                Some(" \t".to_owned()),
+            ),
         ] {
             let (cert, key) = pem();
-            let listener = FfiListener::listen(cert, key, urls.0, urls.1).expect("listen");
+            let listener = FfiListener::listen(cert, key, urls.0, urls.1, Vec::new(), passphrase)
+                .expect("listen");
             let tcp = opened(&listener.tcp_addr());
             opened(&listener.udp_addr());
             opened(&listener.tls_addr());
             opened(&listener.quic_addr());
+            assert!(listener.extra_addr("http1".to_owned()).is_none());
             listener.close();
             std::net::TcpListener::bind(tcp).expect("tcp port stayed open");
         }
@@ -234,7 +469,8 @@ mod tests {
     fn mqtt_url_without_the_feature_is_the_unlinked_text() {
         let (cert, key) = pem();
         let url = "mqtt://127.0.0.1:9".to_owned();
-        let error = match FfiListener::listen(cert, key, Some(url.clone()), None) {
+        let error = match FfiListener::listen(cert, key, Some(url.clone()), None, Vec::new(), None)
+        {
             Ok(listener) => {
                 listener.close();
                 panic!("mqtt feature off still returned listeners");
@@ -250,7 +486,8 @@ mod tests {
     fn amqp_url_without_the_feature_is_the_unlinked_text() {
         let (cert, key) = pem();
         let url = "amqp://127.0.0.1:9".to_owned();
-        let error = match FfiListener::listen(cert, key, None, Some(url.clone())) {
+        let error = match FfiListener::listen(cert, key, None, Some(url.clone()), Vec::new(), None)
+        {
             Ok(listener) => {
                 listener.close();
                 panic!("amqp feature off still returned listeners");
@@ -260,5 +497,89 @@ mod tests {
         assert_eq!(error, json_rpc::AMQP_NOT_LINKED);
         assert!(!error.contains("gateway"));
         assert!(!error.contains(&url));
+    }
+
+    #[test]
+    fn http1_extra_binds_beside_the_four_sockets() {
+        let (cert, key) = pem();
+        let listener = FfiListener::listen(cert, key, None, None, vec!["http1".to_owned()], None)
+            .expect("listen");
+        let tcp = listener.tcp_addr();
+        opened(&tcp);
+        opened(&listener.udp_addr());
+        opened(&listener.tls_addr());
+        opened(&listener.quic_addr());
+        let extra = listener.extra_addr("http1".to_owned()).expect("http1");
+        opened(&extra);
+        assert!(listener.extra_addr("absent".to_owned()).is_none());
+        listener.close();
+        assert_eq!(listener.tcp_addr(), tcp);
+        assert_eq!(
+            listener.extra_addr("http1".to_owned()).as_deref(),
+            Some(extra.as_str())
+        );
+    }
+
+    #[test]
+    fn mqtt_name_is_refused_before_listen_even_when_the_url_is_set() {
+        let url = "mqtt://127.0.0.1:9".to_owned();
+        let error = refused(Some(url.clone()), vec!["mqtt".to_owned()], None);
+        assert_eq!(
+            error,
+            "Mqtt is a broker URL on ListenPlan, not a bind address"
+        );
+        assert!(!error.contains("gateway"));
+        assert!(!error.contains(&url));
+    }
+
+    #[test]
+    fn tcp_name_uses_a_dedicated_port() {
+        let error = refused(None, vec!["tcp".to_owned()], None);
+        assert_eq!(error, "Tcp uses a dedicated port");
+        assert!(!error.contains("gateway"));
+    }
+
+    #[test]
+    fn unknown_name_fails_before_listen() {
+        let error = refused(None, vec!["not-a-transport".to_owned()], None);
+        assert_eq!(error, "unknown transport");
+        assert!(!error.contains("gateway"));
+    }
+
+    /// DCCP success on this host is a skip, not a Linux listener.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn dccp_skip_keeps_the_four_sockets_and_has_no_address() {
+        let (cert, key) = pem();
+        let listener = FfiListener::listen(cert, key, None, None, vec!["dccp".to_owned()], None)
+            .expect("dccp is skipped on this host");
+        opened(&listener.tcp_addr());
+        opened(&listener.udp_addr());
+        opened(&listener.tls_addr());
+        opened(&listener.quic_addr());
+        assert!(listener.extra_addr("dccp".to_owned()).is_none());
+        listener.close();
+    }
+
+    /// UDP-Lite is not the DCCP skip. Its refusal still fails the call.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn udplite_refusal_fails_the_call() {
+        let error = refused(None, vec!["udplite".to_owned()], None);
+        assert_eq!(error, json_rpc::UDP_LITE_UNAVAILABLE);
+        assert!(!error.contains("gateway"));
+    }
+
+    #[cfg(not(feature = "srt"))]
+    #[test]
+    fn srt_without_the_feature_is_the_unlinked_text() {
+        let passphrase = "phase-m-srt-secret";
+        let error = refused(None, vec!["srt".to_owned()], Some(passphrase.to_owned()));
+        assert_eq!(
+            error,
+            "libsrt is not linked; json-rpc-datagram was built without feature srt"
+        );
+        assert!(!error.contains(passphrase));
+        assert!(!error.contains("gateway"));
     }
 }
