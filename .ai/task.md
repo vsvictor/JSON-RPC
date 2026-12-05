@@ -2,9 +2,11 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрита фаза Q. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O і P прийняті. Фазу R не відкривати.
+Черга порожня. Фаза Q прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O і P прийняті. Фаза R не відкрита.
 
 ## Фаза Q. Живий брокер у окремому workflow
+
+Прийнято рев’ю [APPROVED], 10/10. Не переробляти. Блокерів, major, minor і патча немає.
 
 План: `.ai/plan_next.md`, фаза Q. `.github/workflows/ci.yml` не змінювати. Новий файл — `.github/workflows/brokers.yml`. Іншого workflow немає. Фазу R не відкривати. `json-rpc-iot/src`, `json-rpc-iot/tests/brokers.rs`, `mosquitto.conf`, `json-rpc/tests/dialects_on_brokers.rs`, `send_udp` і `tools/phase-13-*.txt` не змінювати. Виробничий MQTT і AMQP не змінювати.
 
