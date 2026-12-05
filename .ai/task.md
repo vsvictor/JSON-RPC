@@ -2,7 +2,62 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза V прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T і U прийняті. Фаза W не відкрита.
+Відкрита фаза W. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U і V прийняті. Фаза X не відкрита.
+
+## Фаза W. `SCTP_EXPLICIT_EOR` лише зі сталої `libc`
+
+План: `.ai/plan_next.md`, фаза W. Лише шлях SCTP у `json-rpc-tcp`: `src/sctp.rs` і `src/sctp_profile.rs`. Фазу X не відкривати. Нового крейта, нової залежності, нового файлу і правки `Cargo.toml` чи `Cargo.lock` немає. `libc` лишається 0.2.191. CoAP, ідемпотентність, QUIC, MQTT, AMQP, фасад, CLI, FFI, шлюз, workflow і `tools/phase-13-*.txt` не змінювати. `RFCS.md` не змінювати і «частково» не піднімати. `json-rpc-tcp/src/profile.rs` і `dtls_sctp.rs` не змінювати.
+
+Здача — слухач ставить `SCTP_EXPLICIT_EOR` один раз до `listen`, і лише ім’ям, яке експортує зібраний `libc`. Вердикт у `.ai/result.md` пише рев’юер після здачі. Живий peer SCTP цей свідок не замінює. Прогін на macOS, Windows чи `armeabi-v7a` проходженням SCTP не є.
+
+### Суть
+
+RFC 6458 лишає `MSG_EOR` ознакою кінця одного запису користувача. `send_plain` і `sendmsg_parts` як і раніше передають `libc::MSG_EOR | libc::MSG_NOSIGNAL`. Ці два виклики не переносити під інший `cfg` і не змінювати прапори.
+
+`SCTP_EXPLICIT_EOR` (RFC 6458 §8.1.28) — цілочисельний булевий прапорець сокета рівня `IPPROTO_SCTP`. Увімкнений прапорець вимагає `MSG_EOR`, щоб завершити запис. Вимкнений (типове ядро) вважає кожен `send` завершеним повідомленням. Цей код уже завжди ставить `MSG_EOR`, тож увімкнення прапорця збігається з наявним `send`.
+
+Закріплений `libc` 0.2.191 експортує `libc::SCTP_EXPLICIT_EOR` лише для `target_os = "freebsd"` (`unix/bsd/freebsdlike/freebsd/mod.rs`, значення в крейті `0x00000001b`). Модулі Linux, Apple та інших Unix цього піна цього імені не мають. Поточний `include/uapi/linux/sctp.h` теж не має макроса `SCTP_EXPLICIT_EOR`. Число 130 у тому заголовку — це `SCTP_ECN_SUPPORTED`, і в дереві воно вже записане як `const SCTP_ECN_SUPPORTED: i32 = 130`. Число 27 у тому заголовку — це `SCTP_LOCAL_AUTH_CHUNKS`. FreeBSD-значення `0x1b` у таблицю номерів Linux не переноситься.
+
+Тому на FreeBSD слухач ставить опцію ім’ям `libc::SCTP_EXPLICIT_EOR`. На Linux, macOS, Android і на не-Unix гілці номера немає: `send` лишається як є, літерал опції не з’являється. Межа «номер не вигаданий» на цих цілях закрита відсутністю числа.
+
+### Структура
+
+Один виклик, один раз, на слухаючому сокеті в `SctpListener::bind_with`, після `apply_sctp_profile(..., SctpSocketEnd::Listener, ...)` і до `socket.listen(128)`. Це покриває one-to-one і one-to-many: обидва стилі проходять `bind_with` до приймання. Повторного `setsockopt` на прийнятому fd немає. `tune_accepted_association` цю опцію не ставить. `SctpSocketEnd::Client` і `apply_options` її не ставлять: вихідне з’єднання клієнта ця фаза не чіпає.
+
+`set_int` у `sctp_profile.rs` лишається приватним. Дозволена одна `pub(crate)` функція поруч із ним, з парою `cfg`:
+
+- `target_os = "freebsd"`: `setsockopt` рівня `libc::IPPROTO_SCTP`, ім’я опції лише `libc::SCTP_EXPLICIT_EOR`, значення — ціле `1` (увімкнено; RFC 6458 §8.1.28, ненульове вмикає). Нуль не писати.
+- кожна інша ціль, на якій ця функція ще потрібна компілятору: порожнє тіло, без `setsockopt` і без числового імені опції.
+
+`bind_with` кличе цю функцію на кожній Unix-цілі. Не-Unix гілка як і раніше повертає `SCTP is not available` до сокета і цю функцію не кличе.
+
+Відмова `setsockopt` не валить `bind_with` і не знімає `MSG_EOR`. Помилку проковтнути так само, як `tune_accepted_association` проковтує відмову `SCTP_NODELAY` (`let _ = ...`). Нового тексту помилки немає. Нового поля в `SctpSocketReport` немає. Опцію і тіло не логувати.
+
+Речення в `sctp_profile.rs`, що в Linux `linux/sctp.h` немає номера `SCTP_EXPLICIT_EOR` і що `send` усе одно передає `MSG_EOR`, лишаються. Вони правдиві для Linux. Таблицю літералів `SCTP_NODELAY` … `SCTP_PLPMTUD_PROBE_INTERVAL` не розширювати і не перенумеровувати. `const SCTP_EXPLICIT_EOR` у цій таблиці не з’являється.
+
+### Свідок
+
+У lib-тестах `json-rpc-tcp`, ім’я `explicit_eor_uses_the_libc_constant`. Його бачить звичайний `cargo test -p json-rpc-tcp` на macOS. Сокет він не відкриває. FreeBSD для нього не потрібна.
+
+Він читає `sctp.rs` і `sctp_profile.rs` через `include_str!` і перевіряє:
+
+- обидва виклики містять `libc::MSG_EOR | libc::MSG_NOSIGNAL`;
+- `libc::SCTP_EXPLICIT_EOR` стоїть у тілі freebsd-функції;
+- парна функція для інших цілей не містить `setsockopt` і не містить `SCTP_EXPLICIT_EOR`;
+- `bind_with` кличе цю функцію перед `socket.listen`;
+- тіла `apply_options` і обох `tune_accepted_association` імені `SCTP_EXPLICIT_EOR` не містять;
+- у цих двох файлах немає оголошення сталої з іменем `SCTP_EXPLICIT_EOR` (ні `: i32 =`, ні `= 0x`). Заборонені написання свідок збирає через `format!`, щоб пошук не збігся із власним текстом тесту. Наявний рядок `SCTP_ECN_SUPPORTED: i32 = 130` пошук не чіпає: 130 у цьому дереві не є номером `SCTP_EXPLICIT_EOR`.
+
+`python3 tools/check-architecture.py` лишається на 20 крейтах.
+
+### Поза фазою
+
+- Вписати номер опції з заголовка Linux або з FreeBSD-модуля `libc` (`130`, `27`, `0x1b`, `0x00000001b`) як ім’я опції.
+- Поставити опцію вдруге після `accept` або на сокеті клієнта.
+- Прибрати `MSG_EOR` або `MSG_NOSIGNAL`.
+- Змінити не-Unix відмову `SCTP is not available`.
+- Оголосити пройденим SCTP на macOS, Windows або `armeabi-v7a`. Ця машина FreeBSD-сокет не відкриває.
+- Відкрити фазу X. Типовий діалект лишається `"2.0"`.
 
 ## Фаза V. Block і Observe на наявному CoAP
 
