@@ -2,9 +2,11 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрита фаза T. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R і S прийняті. Фазу U не відкривати.
+Черга порожня. Фаза T прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R і S прийняті. Фаза U не відкрита.
 
 ## Фаза T. `srt-live-transmit` на Linux
+
+Прийнято рев’ю [APPROVED], 10/10. Не переробляти. Блокерів, major, minor і патча немає.
 
 План: `.ai/plan_next.md`, фаза T. Новий файл — `.github/workflows/srt-live-transmit.yml`. `ci.yml`, `brokers.yml`, `fuzz.yml` і `windows.yml` не змінювати. Фазу U не відкривати. `json-rpc-datagram/tests/live_transmit.rs`, `send_udp` і виробничий SRT не змінювати. `tools/phase-13-linux.txt` і решта `tools/phase-13-*.txt` не змінювати. Шлях `/opt/homebrew` не використовувати. Mac цей job не замінює.
 
