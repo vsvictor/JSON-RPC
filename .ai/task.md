@@ -2,7 +2,56 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза H і завдання H.1 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G і G.1 прийняті. Фази I, J і K не відкриті.
+Відкрите завдання — I. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H і H.1 прийняті. Фази J і K не відкриті.
+
+## Фаза I. Доказ, який не фарбує пропуск
+
+План: `.ai/plane_check.md`, фаза I. Джерело меж: `.ai/analize_check.md`, розділ «Доказ і випуск». Фази A–H і H.1 не переписувати. Фази J і K не відкривати. Виробничий MQTT, AMQP і SRT не змінювати. `tools/phase-13-linux.txt` і `tools/phase-13-abi.txt` не переписувати. Windows і `armeabi-v7a` пройденими не оголошувати. Живий Mosquitto, RabbitMQ і `srt-live-transmit` зеленими не називати.
+
+### Суть
+
+Свідок фази F уже червоний без URL. Дірка лишилась у трьох місцях доказу.
+
+`json-rpc-iot/tests/brokers/compose.yaml` тягне `eclipse-mosquitto:2` і `rabbitmq:3`. Це плаваючі теги старшої лінії. Офіційний список Docker Hub на 2026-12-05 ставить `:2` на ту саму Alpine-лінію, що й явний `2.1.4-alpine`. Тег `rabbitmq:3` є аліасом патча `3.13.7`. У файлі мають стояти саме ці два явні теги. `2.0.23` є іншою лінією OpenSSL, її не ставити. `rabbitmq:4` і суфікс `-management` є іншим образом, їх не ставити. `latest`, голий `:2`, голий `:3`, `2.1` і `3.13` лишаються плаваючими.
+
+`send_udp` у `json-rpc-datagram/tests/live_transmit.rs` на помилці `bind` або `send_to` виходить мовчки. Гілка чужого пароля після цього чекає тайм-аут `accept` і вважає це успіхом, хоча датаграма не пішла.
+
+Каталогу `.github` немає. Звичайний прогін не показує, що свідок без URL червоний, і не має права фарбувати відсутній брокер, Windows або `armeabi-v7a` зеленим.
+
+### Структура
+
+Лише свідки фази F, їхній compose і один workflow. Нового крейта і ребра графа немає. `tools/check-architecture.py` лишається на 20 крейтах.
+
+`json-rpc-iot/tests/brokers.rs` як і раніше не кличе `compose up` і не друкує URL. `require_env` лишається: немає змінної, порожнє значення і пробіли — panic із ім’ям `JSON_RPC_TEST_MQTT_URL` або `JSON_RPC_TEST_AMQP_URL`. `#[ignore]` і `Ok(())` на цей пропуск не ставити. Старі `#[ignore]` у `mod live` файлів `mqtt.rs` і `amqp.rs` не чіпати: це не свідок фази F.
+
+Один файл `.github/workflows/ci.yml`. Іншого workflow немає. Один раннер `ubuntu-latest`, без матриці. Стабільний Rust, який збирає edition 2024. Кроків Docker, `srt-live-transmit`, Windows і Android немає.
+
+### Контракт
+
+Compose. Рядки образів рівно `eclipse-mosquitto:2.1.4-alpine` і `rabbitmq:3.13.7`. Порти `127.0.0.1:18831` і `127.0.0.1:56721`, користувачі фікстури і коментар «свідок не кличе compose up» лишаються. Свідок читає файл і перевіряє ці два рядки. Docker для цієї перевірки не запускається.
+
+`send_udp`. Помилка `bind`, помилка `send_to` і коротка передача валять тест. Повернена довжина дорівнює довжині датаграми. Це стосується і корисного пароля, і чужого. Шлях бінарника лишається `SRT_LIVE_TRANSMIT` або `PATH`. `/opt/homebrew` не шукається. Файл зібраний лише на Linux із фічею `srt`. macOS, Windows і Android цього тесту не містять.
+
+Workflow. Два змісти, без `continue-on-error` і без `|| true`.
+
+- `python3 tools/check-architecture.py` і `cargo test --locked` без фіч `mqtt`, `amqp` і `srt`. Цей крок зелений лише за нульового коду.
+- Окремий крок збирає `json-rpc-iot --test brokers` із фічами `mqtt` і `amqp`. Змінні `JSON_RPC_TEST_MQTT_URL` і `JSON_RPC_TEST_AMQP_URL` у кроці зняті. Крок зелений лише коли код виходу не нуль і вивід містить обидва імені. Помилка компіляції цих імен не містить і лишається червоною. Будь-який ненульовий код сам по собі успіхом не є.
+
+### Приймання
+
+- Без URL `cargo test --offline -p json-rpc-iot --features mqtt,amqp --test brokers` завершується не нулем, 0 проігноровано, вивід містить обидва імені змінних. Перевірка тегів у тому ж виводі зелена і Docker не стартує.
+- На macOS `cargo test --offline -p json-rpc-datagram --features srt --test live_transmit` дає 0 тестів. Прогін Linux із `srt-live-transmit` не називати зеленим.
+- `cargo test --offline -p json-rpc-iot --lib` без фіч `mqtt` і `amqp` лишається зеленим. Попередження `dead_code` не чистити.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах.
+- У `.github/workflows/ci.yml` немає `continue-on-error`, Docker, `srt-live-transmit`, Windows і `armeabi-v7a`.
+
+### Ризики, які не реалізовувати
+
+- Вважати будь-який ненульовий код успіхом свідка. Зламана збірка стане зеленою.
+- Поставити `#[ignore]` або повернути `Ok(())`, коли URL немає.
+- Перейти на Mosquitto 2.0 чи RabbitMQ 4. Це інший образ, не явний тег тієї самої лінії.
+- Запустити брокер або `srt-live-transmit` у workflow і назвати це зеленим доказом.
+- Дописати у `phase-13-*.txt`, що Windows або `armeabi-v7a` пройдені.
 
 ## Завдання H.1. Не викидати готовий пакет брокера
 
