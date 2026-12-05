@@ -4,7 +4,11 @@
 //! the same `POST /` body, written with [`json_rpc_transport::LineFraming`]:
 //! one JSON document and `\n` per frame. The body ends after the terminal
 //! frame. `GET /.well-known/json-rpc/ping` returns `pong` and does not call
-//! the dispatcher. [`serve_http1_with_health`] also answers `GET /healthz`,
+//! the dispatcher. `GET /.well-known/json-rpc/notify` is one standing
+//! `application/json` body: it calls [`JsonRpcProtocol::bind_notify`] and does
+//! not call the dispatcher. A second notify request on that connection, while
+//! the body is still open, is status 409 and does not replace the sender.
+//! [`serve_http1_with_health`] also answers `GET /healthz`,
 //! `GET /metrics`, and `GET /metrics.json` from an [`HttpHealthReport`].
 //! [`serve_http1`] does not.
 
@@ -12,7 +16,7 @@ use std::{
     convert::Infallible,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -39,6 +43,7 @@ use tokio::{
 use crate::http_json::{framed_document, request_is_stream};
 
 const PING_PATH: &str = "/.well-known/json-rpc/ping";
+const NOTIFY_PATH: &str = "/.well-known/json-rpc/notify";
 
 /// A running `http1` listener.
 pub struct RunningHttp1 {
@@ -87,6 +92,7 @@ struct App<P> {
     protocol: Arc<P>,
     context: TransportContext,
     health: Option<Arc<dyn HttpHealthReport>>,
+    notify: Arc<NotifyGate>,
 }
 
 impl<P> Clone for App<P> {
@@ -95,6 +101,75 @@ impl<P> Clone for App<P> {
             protocol: Arc::clone(&self.protocol),
             context: self.context.clone(),
             health: self.health.clone(),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+}
+
+/// One standing notify body per connection.
+struct NotifyGate {
+    open: Mutex<bool>,
+}
+
+/// Drops the claim when the standing body ends.
+struct NotifyLease {
+    gate: Arc<NotifyGate>,
+}
+
+impl NotifyGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+        })
+    }
+
+    fn claim(self: &Arc<Self>) -> Option<NotifyLease> {
+        let mut open = match self.open.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        if *open {
+            return None;
+        }
+        *open = true;
+        drop(open);
+        Some(NotifyLease {
+            gate: Arc::clone(self),
+        })
+    }
+}
+
+impl Drop for NotifyLease {
+    fn drop(&mut self) {
+        let mut open = match self.gate.open.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        *open = false;
+    }
+}
+
+/// Standing notify body. `rx` drops before the lease, so the sender closes
+/// before another GET on this connection can bind.
+struct NotifyBody {
+    rx: mpsc::Receiver<Vec<u8>>,
+    _lease: NotifyLease,
+}
+
+impl hyper::body::Body for NotifyBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut().rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(document)) => {
+                Poll::Ready(Some(Ok(Frame::data(framed_document(&document)))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
         }
     }
 }
@@ -235,6 +310,7 @@ async fn accept_http1<P>(
             protocol: Arc::clone(&protocol),
             context,
             health: health.clone(),
+            notify: NotifyGate::new(),
         };
         let task_stop = stop.clone();
         tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
@@ -288,6 +364,9 @@ where
     if method == Method::GET && path == PING_PATH {
         return response(StatusCode::OK, Some(Bytes::from_static(b"pong")), false);
     }
+    if method == Method::GET && path == NOTIFY_PATH {
+        return notify_response(app);
+    }
     if method == Method::GET
         && let Some(health) = app.health.as_deref()
     {
@@ -336,6 +415,19 @@ where
         Some(document) => response(StatusCode::OK, Some(document), true),
         None => status_only(StatusCode::NO_CONTENT),
     }
+}
+
+fn notify_response<P>(app: App<P>) -> Response
+where
+    P: JsonRpcProtocol + 'static,
+{
+    let Some(lease) = app.notify.claim() else {
+        return status_only(StatusCode::CONFLICT);
+    };
+    let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+    app.protocol.bind_notify(&app.context, tx);
+    let payload = Body::new(NotifyBody { rx, _lease: lease });
+    response_body(StatusCode::OK, payload, true)
 }
 
 fn stream_response<P>(app: App<P>, body: Bytes) -> Response
@@ -429,9 +521,13 @@ fn status_only(status: StatusCode) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
 
     use bytes::Bytes;
@@ -651,6 +747,369 @@ mod tests {
             Some(_) => None,
             None if eof => Some((status, buf[start..].to_vec())),
             None => None,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ProbeRefusal {
+        Unbound,
+        Full,
+    }
+
+    struct Probe {
+        calls: AtomicUsize,
+        state: Mutex<ProbeState>,
+    }
+
+    struct ProbeState {
+        senders: HashMap<String, mpsc::Sender<Vec<u8>>>,
+        binds: usize,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                state: Mutex::new(ProbeState {
+                    senders: HashMap::new(),
+                    binds: 0,
+                }),
+            }
+        }
+
+        fn try_notify(&self, id: &str, document: &[u8]) -> Result<(), ProbeRefusal> {
+            let sender = match self.state.lock() {
+                Ok(state) => state.senders.get(id).cloned(),
+                Err(poison) => poison.into_inner().senders.get(id).cloned(),
+            };
+            let Some(sender) = sender else {
+                return Err(ProbeRefusal::Unbound);
+            };
+            match sender.try_send(document.to_vec()) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => Err(ProbeRefusal::Full),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(ProbeRefusal::Unbound),
+            }
+        }
+
+        fn close_sender(&self, id: &str) {
+            match self.state.lock() {
+                Ok(mut state) => {
+                    state.senders.remove(id);
+                }
+                Err(poison) => {
+                    poison.into_inner().senders.remove(id);
+                }
+            }
+        }
+
+        fn binds(&self) -> usize {
+            match self.state.lock() {
+                Ok(state) => state.binds,
+                Err(poison) => poison.into_inner().binds,
+            }
+        }
+
+        fn ids(&self) -> Vec<String> {
+            match self.state.lock() {
+                Ok(state) => state.senders.keys().cloned().collect(),
+                Err(poison) => poison.into_inner().senders.keys().cloned().collect(),
+            }
+        }
+    }
+
+    impl JsonRpcProtocol for Probe {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Some(Bytes::from_static(b"{\"ok\":true}")) })
+        }
+
+        fn bind_notify(&self, context: &TransportContext, sender: mpsc::Sender<Vec<u8>>) {
+            match self.state.lock() {
+                Ok(mut state) => {
+                    state.binds = state.binds.saturating_add(1);
+                    state.senders.insert(context.connection_id.clone(), sender);
+                }
+                Err(poison) => {
+                    let mut state = poison.into_inner();
+                    state.binds = state.binds.saturating_add(1);
+                    state.senders.insert(context.connection_id.clone(), sender);
+                }
+            }
+        }
+
+        fn session_closed(&self, context: &TransportContext) {
+            self.close_sender(&context.connection_id);
+        }
+    }
+
+    impl SessionProtocol for Probe {
+        fn on_message<'a>(
+            &'a self,
+            _input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    struct Standing {
+        socket: TcpStream,
+        raw: Vec<u8>,
+        body: Vec<u8>,
+        ended: bool,
+    }
+
+    const NOTE: &[u8] = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
+    const NOTE_LINE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"note\",\"params\":{\"k\":1}}\n";
+
+    #[tokio::test]
+    async fn notify_get_delivers_a_json_line() {
+        let probe = Arc::new(Probe::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve_http1(listener, Arc::clone(&probe)).unwrap();
+        let mut standing = open_notify(server.local_addr()).await;
+        let id = bound_id(&probe).await;
+        probe.try_notify(&id, NOTE).unwrap();
+        let line = standing.read_line().await;
+        assert_eq!(line, NOTE_LINE);
+        let terminated = b"{\"b\":2}\n";
+        probe.try_notify(&id, terminated).unwrap();
+        let second = standing.read_line().await;
+        assert_eq!(second, terminated);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.binds(), 1);
+        drop(standing);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn closed_notify_get_is_unbound() {
+        let probe = Arc::new(Probe::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve_http1(listener, Arc::clone(&probe)).unwrap();
+        let standing = open_notify(server.local_addr()).await;
+        let id = bound_id(&probe).await;
+        drop(standing);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if probe.try_notify(&id, NOTE).is_err() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unbound");
+        assert_eq!(probe.try_notify(&id, NOTE), Err(ProbeRefusal::Unbound));
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unread_notify_queue_refuses_the_thirty_third() {
+        let probe = Arc::new(Probe::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve_http1(listener, Arc::clone(&probe)).unwrap();
+        let mut standing = open_notify(server.local_addr()).await;
+        let id = bound_id(&probe).await;
+        for n in 0..STREAM_BUFFER {
+            probe
+                .try_notify(&id, format!(r#"{{"n":{n}}}"#).as_bytes())
+                .unwrap_or_else(|_| panic!("document {n}"));
+        }
+        assert_eq!(
+            probe.try_notify(&id, br#"{"n":32}"#),
+            Err(ProbeRefusal::Full)
+        );
+        for n in 0..STREAM_BUFFER {
+            let line = standing.read_line().await;
+            assert_eq!(line, format!("{{\"n\":{n}}}\n").into_bytes());
+        }
+        probe.try_notify(&id, br#"{"n":32}"#).unwrap();
+        let line = standing.read_line().await;
+        assert_eq!(line, b"{\"n\":32}\n");
+        drop(standing);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn finished_notify_get_binds_again_without_409() {
+        let probe = Arc::new(Probe::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve_http1(listener, Arc::clone(&probe)).unwrap();
+        let mut standing = open_notify(server.local_addr()).await;
+        let id = bound_id(&probe).await;
+        probe.close_sender(&id);
+        standing.read_end().await;
+        assert_eq!(probe.try_notify(&id, NOTE), Err(ProbeRefusal::Unbound));
+        standing.write_notify_request().await;
+        let status = standing.read_headers().await;
+        assert_eq!(status, 200);
+        let again = bound_id(&probe).await;
+        assert_eq!(probe.binds(), 2);
+        probe.try_notify(&again, NOTE).unwrap();
+        let line = standing.read_line().await;
+        assert_eq!(line, NOTE_LINE);
+        drop(standing);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ping_and_post_do_not_bind_notify() {
+        let probe = Arc::new(Probe::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve_http1(listener, Arc::clone(&probe)).unwrap();
+        let addr = server.local_addr();
+        expect(addr, "GET", PING_PATH, 200, b"pong").await;
+        let (status, body) = fetch_body(
+            addr,
+            "POST",
+            "/",
+            r#"{"jsonrpc":"2.0","method":"echo","id":1}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, br#"{"ok":true}"#);
+        assert_eq!(probe.binds(), 0);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        server.shutdown().await;
+    }
+
+    async fn bound_id(probe: &Probe) -> String {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(id) = probe.ids().into_iter().next() {
+                    return id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("notify bound")
+    }
+
+    async fn open_notify(addr: std::net::SocketAddr) -> Standing {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {NOTIFY_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut standing = Standing {
+            socket,
+            raw: Vec::new(),
+            body: Vec::new(),
+            ended: false,
+        };
+        let status = standing.read_headers().await;
+        assert_eq!(status, 200);
+        standing
+    }
+
+    impl Standing {
+        async fn write_notify_request(&mut self) {
+            let request = format!(
+                "GET {NOTIFY_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            );
+            self.socket.write_all(request.as_bytes()).await.unwrap();
+        }
+
+        async fn read_headers(&mut self) -> u16 {
+            self.ended = false;
+            let header_end = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(end) = self.raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        return end;
+                    }
+                    self.read_socket().await;
+                }
+            })
+            .await
+            .expect("headers");
+            let headers = std::str::from_utf8(&self.raw[..header_end]).unwrap();
+            let mut lines = headers.split("\r\n");
+            let status = lines
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            if status == 200 {
+                assert!(
+                    headers
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
+                );
+            }
+            let rest = self.raw.split_off(header_end + 4);
+            self.raw = rest;
+            self.pull_chunks();
+            status
+        }
+
+        async fn read_line(&mut self) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(pos) = self.body.iter().position(|byte| *byte == b'\n') {
+                        return self.body.drain(..=pos).collect();
+                    }
+                    assert!(!self.ended, "standing body ended before a line");
+                    self.read_socket().await;
+                    self.pull_chunks();
+                }
+            })
+            .await
+            .expect("notify line")
+        }
+
+        async fn read_end(&mut self) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if self.ended {
+                        return;
+                    }
+                    self.read_socket().await;
+                    self.pull_chunks();
+                }
+            })
+            .await
+            .expect("notify end");
+        }
+
+        async fn read_socket(&mut self) {
+            let mut chunk = [0_u8; 4096];
+            let read = self.socket.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "socket closed");
+            self.raw.extend_from_slice(&chunk[..read]);
+        }
+
+        fn pull_chunks(&mut self) {
+            loop {
+                let Some(line_end) = self.raw.windows(2).position(|window| window == b"\r\n")
+                else {
+                    return;
+                };
+                let hex = std::str::from_utf8(&self.raw[..line_end]).unwrap_or("");
+                let hex = hex.split(';').next().unwrap_or("").trim();
+                let Ok(size) = usize::from_str_radix(hex, 16) else {
+                    return;
+                };
+                let start = line_end + 2;
+                if self.raw.len() < start + size + 2 {
+                    return;
+                }
+                self.body
+                    .extend_from_slice(&self.raw[start..start + size]);
+                self.raw.drain(..start + size + 2);
+                if size == 0 {
+                    self.ended = true;
+                    return;
+                }
+            }
         }
     }
 }

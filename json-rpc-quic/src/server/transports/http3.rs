@@ -3,11 +3,19 @@
 //! A unary document is one body and has no added newline. A stream call is
 //! written on that same request stream with [`json_rpc_transport::LineFraming`]:
 //! one JSON document and `\n` per frame. The stream ends with FIN after the
-//! terminal frame. Extended CONNECT stays off. Stopping the listener sends an
-//! HTTP/3 GOAWAY and then closes the connection with `H3_NO_ERROR` (`0x100`).
-//! One request does not use that code.
+//! terminal frame. `GET /.well-known/json-rpc/notify` is one standing
+//! `application/json` body on the request stream the client opened. It calls
+//! [`JsonRpcProtocol::bind_notify`] and does not call the dispatcher. A second
+//! notify request on that connection, while the body is still open, is status
+//! 409 and does not replace the sender. Extended CONNECT stays off. Stopping
+//! the listener sends an HTTP/3 GOAWAY and then closes the connection with
+//! `H3_NO_ERROR` (`0x100`). One request does not use that code.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use bytes::{Buf, Bytes};
 use http::{Method, Response, StatusCode, header};
@@ -17,11 +25,12 @@ use json_rpc_transport::{
     SessionProtocol, SessionSet, TransportContext, shutdown_listener, spawn_session,
 };
 use quinn::{Endpoint, VarInt};
-use tokio::task::JoinHandle;
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::http_json::{framed_document, request_is_stream};
 
 const PING_PATH: &str = "/.well-known/json-rpc/ping";
+const NOTIFY_PATH: &str = "/.well-known/json-rpc/notify";
 /// HTTP/3 `H3_NO_ERROR`. Listener shutdown only. A finished POST does not use it.
 const H3_NO_ERROR: u32 = 0x100;
 
@@ -74,7 +83,9 @@ impl Drop for RunningHttp3 {
 /// [`quinn::Endpoint::new`]. ALPN is [`crate::H3_ALPN`]. Extended CONNECT is
 /// not enabled. One QUIC connection is one JSON-RPC session. The next POST
 /// uses that connection. `GET /.well-known/json-rpc/ping` returns `pong` and
-/// does not call the dispatcher. Any other method gets status 405.
+/// does not call the dispatcher. `GET /.well-known/json-rpc/notify` keeps one
+/// response open and binds the notification queue. Any other method gets
+/// status 405.
 ///
 /// # Errors
 ///
@@ -166,6 +177,8 @@ async fn serve_connection<P>(
         context: context.clone(),
         _permit: permit,
     };
+    let notify_gate = NotifyGate::new();
+    let notify_stop = CancellationToken::new();
     let mut h3 = match h3::server::builder()
         .build::<_, Bytes>(h3_quinn::Connection::new(connection.clone()))
         .await
@@ -192,10 +205,13 @@ async fn serve_connection<P>(
         };
         let protocol = Arc::clone(&protocol);
         let context = context.clone();
+        let notify_gate = Arc::clone(&notify_gate);
+        let notify_stop = notify_stop.clone();
         tasks.push(tokio::spawn(async move {
-            handle_request(resolver, protocol, context).await;
+            handle_request(resolver, protocol, context, notify_gate, notify_stop).await;
         }));
     }
+    notify_stop.cancel();
     for task in tasks {
         let _ = task.await;
     }
@@ -207,6 +223,8 @@ async fn handle_request<P>(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     protocol: Arc<P>,
     context: TransportContext,
+    notify_gate: Arc<NotifyGate>,
+    notify_stop: CancellationToken,
 ) where
     P: JsonRpcProtocol + SessionProtocol,
 {
@@ -221,6 +239,17 @@ async fn handle_request<P>(
             StatusCode::OK,
             Some(Bytes::from_static(b"pong")),
             false,
+        )
+        .await;
+        return;
+    }
+    if method == Method::GET && path == NOTIFY_PATH {
+        serve_notify(
+            stream,
+            protocol.as_ref(),
+            &context,
+            &notify_gate,
+            &notify_stop,
         )
         .await;
         return;
@@ -257,6 +286,106 @@ async fn handle_request<P>(
         None => {
             let _ = send_bytes(&mut stream, StatusCode::NO_CONTENT, None, false).await;
         }
+    }
+}
+
+/// One standing notify body. The request body is discarded. Dropping `rx`
+/// closes the sender `bind_notify` stored, so the next `try_notify` is unbound
+/// until a later GET claims this connection again.
+async fn serve_notify<P>(
+    mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    protocol: &P,
+    context: &TransportContext,
+    gate: &Arc<NotifyGate>,
+    stop: &CancellationToken,
+) where
+    P: JsonRpcProtocol,
+{
+    let Some(lease) = gate.claim() else {
+        let _ = send_bytes(&mut stream, StatusCode::CONFLICT, None, false).await;
+        return;
+    };
+    let (mut send, mut recv) = stream.split();
+    let response = match Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(())
+    {
+        Ok(response) => response,
+        Err(_) => return,
+    };
+    if send.send_response(response).await.is_err() {
+        return;
+    }
+    let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+    protocol.bind_notify(context, tx);
+    let mut request_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            document = rx.recv() => {
+                let Some(document) = document else {
+                    break;
+                };
+                if send.send_data(framed_document(&document)).await.is_err() {
+                    break;
+                }
+            }
+            incoming = recv.recv_data(), if request_open => {
+                match incoming {
+                    Ok(Some(mut chunk)) => {
+                        let _ = chunk.copy_to_bytes(chunk.remaining());
+                    }
+                    Ok(None) => request_open = false,
+                    Err(_) => break,
+                }
+            }
+            _ = stop.cancelled() => break,
+        }
+    }
+    drop(rx);
+    drop(lease);
+    let _ = send.finish().await;
+}
+
+struct NotifyGate {
+    open: Mutex<bool>,
+}
+
+struct NotifyLease {
+    gate: Arc<NotifyGate>,
+}
+
+impl NotifyGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+        })
+    }
+
+    fn claim(self: &Arc<Self>) -> Option<NotifyLease> {
+        let mut open = match self.open.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        if *open {
+            return None;
+        }
+        *open = true;
+        drop(open);
+        Some(NotifyLease {
+            gate: Arc::clone(self),
+        })
+    }
+}
+
+impl Drop for NotifyLease {
+    fn drop(&mut self) {
+        let mut open = match self.gate.open.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        *open = false;
     }
 }
 
