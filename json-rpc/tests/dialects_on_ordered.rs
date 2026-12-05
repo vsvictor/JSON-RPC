@@ -449,7 +449,7 @@ fn tls_config() -> (tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>) {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(identity.key_pair.serialize_der().into());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS12, &rustls::version::TLS13];
+        &[&rustls::version::TLS13];
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .unwrap()
@@ -475,7 +475,7 @@ fn wss_config() -> (tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>) {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(identity.key_pair.serialize_der().into());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS12, &rustls::version::TLS13];
+        &[&rustls::version::TLS13];
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .unwrap()

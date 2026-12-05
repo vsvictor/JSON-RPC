@@ -107,7 +107,7 @@ pub fn tls_acceptor_from_pem_with_alpn(
     let key = private_key(key_pem)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS12, &rustls::version::TLS13];
+        &[&rustls::version::TLS13];
     let mut server = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .map_err(|error| TlsPemError::new(error.to_string()))?

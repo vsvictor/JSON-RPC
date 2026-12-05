@@ -1026,7 +1026,7 @@ fn tls_config(alpn: &[u8], ca_pem: &[u8]) -> Result<rustls::ClientConfig, String
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS12, &rustls::version::TLS13];
+        &[&rustls::version::TLS13];
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .map_err(|error| error.to_string())?

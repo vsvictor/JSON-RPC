@@ -16,6 +16,7 @@ use json_rpc::{
 use json_rpc_tcp::{
     ConnectionFraming, Decode, Multipath, TLS_ALPN, TcpClientTransport, TcpCongestion,
     TcpExtension, TcpProfile, TcpSocketReport, TlsClientTransport, serve, serve_tls,
+    tls_acceptor_from_pem_with_alpn,
 };
 use json_rpc_websockets::{EnvelopeCodec, WsTcpClientTransport, serve_ws_tcp};
 use serde_json::{Value, json};
@@ -59,7 +60,7 @@ fn tls_config() -> (tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>) {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(identity.key_pair.serialize_der().into());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS12, &rustls::version::TLS13];
+        &[&rustls::version::TLS13];
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .unwrap()
@@ -216,6 +217,51 @@ async fn tcp_tls_and_ws_tcp_carry_a_stream_on_one_connection() {
     })
     .await
     .expect("stream frames");
+}
+
+#[tokio::test]
+async fn tls12_only_client_stops_before_a_json_document() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = identity.cert.pem();
+        let key_pem = identity.key_pair.serialize_pem();
+        let acceptor = tls_acceptor_from_pem_with_alpn(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            TLS_ALPN,
+        )
+        .unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let server = RpcServer::new();
+        server
+            .register("echo", move |params| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async move { Ok(params) }
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let running = serve_tls(listener, Arc::new(server), acceptor).unwrap();
+        let cert: rustls::pki_types::CertificateDer<'static> = identity.cert.into();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![TLS_ALPN.to_vec()];
+        match TlsClientTransport::connect(address, "localhost", Arc::new(client)).await {
+            Ok(_transport) => panic!("tls 1.2 client opened a session"),
+            Err(error) => assert!(!error.to_string().contains("jsonrpc")),
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        running.shutdown().await;
+    })
+    .await
+    .expect("tls 1.2 refused");
 }
 
 fn profile_with_user_timeout() -> TcpProfile {
