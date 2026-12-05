@@ -2,9 +2,11 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрита фаза R. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P і Q прийняті. Фазу S не відкривати.
+Черга порожня. Фаза R прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P і Q прийняті. Фаза S не відкрита.
 
 ## Фаза R. Fuzz у окремому workflow
+
+Прийнято рев’ю [APPROVED], 10/10. Не переробляти. Блокерів, major, minor і патча немає.
 
 План: `.ai/plan_next.md`, фаза R. Новий файл — `.github/workflows/fuzz.yml`. `.github/workflows/ci.yml` і `.github/workflows/brokers.yml` не змінювати. Фазу S не відкривати. Ціль fuzz, `json-rpc-server/fuzz/Cargo.toml`, `json-rpc-server/fuzz/Cargo.lock` і каталог `fuzz_targets` не змінювати. Нової цілі немає. `tools/phase-13-fuzz.txt` і решта `tools/phase-13-*.txt` не змінювати. Пакунок fuzz лишається власним workspace і в кореневий workspace не входить.
 
