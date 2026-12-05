@@ -1,13 +1,14 @@
 //! Callback listener and notification codec.
 //!
 //! A callback is a JSON-RPC notification: method and params, no `id`.
-//! The version string comes from [`json_rpc_core::VERSION`].
+//! [`encode_notification`] writes [`json_rpc_core::VERSION`].
+//! [`encode_notification_with_dialect`] writes `"2.0"`, `"3.0"`, or `"4.0"`.
 //! [`CallbackListener`] reads [`PushSource`] bytes supplied by the caller.
 
 use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use json_rpc_core::{RpcRequest, VERSION};
+use json_rpc_core::{Dialect, RpcRequest, VERSION};
 use serde_json::Value;
 use tokio::{sync::Notify, task::JoinHandle};
 
@@ -148,6 +149,26 @@ pub struct CallbackMessage {
 /// );
 /// ```
 pub fn encode_notification(method: &str, params: Option<Value>) -> Result<String, CallbackError> {
+    encode_notification_with_dialect(VERSION, method, params)
+}
+
+/// Encode a notification with `dialect` `"2.0"`, `"3.0"`, or `"4.0"`.
+///
+/// The document has `jsonrpc`, `method`, and `params` when `params` is `Some`.
+/// `id` and `options` are omitted.
+///
+/// # Errors
+///
+/// [`CallbackError::InvalidMessage`] when `dialect` is unknown, `method` is
+/// empty, starts with `rpc.`, or `params` is neither an object nor an array.
+pub fn encode_notification_with_dialect(
+    dialect: &str,
+    method: &str,
+    params: Option<Value>,
+) -> Result<String, CallbackError> {
+    let Some(dialect) = Dialect::from_wire(dialect) else {
+        return Err(CallbackError::InvalidMessage("unknown dialect".to_owned()));
+    };
     if method.trim().is_empty() || method.starts_with("rpc.") {
         return Err(CallbackError::InvalidMessage(
             "invalid method name".to_owned(),
@@ -160,7 +181,8 @@ pub fn encode_notification(method: &str, params: Option<Value>) -> Result<String
             "params must be an object or an array".to_owned(),
         ));
     }
-    let message = RpcRequest::notification(method, params);
+    let mut message = RpcRequest::notification(method, params);
+    message.jsonrpc = dialect.as_str().to_owned();
     serde_json::to_string(&message)
         .map_err(|error| CallbackError::InvalidMessage(error.to_string()))
 }
@@ -229,6 +251,22 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(text, again);
+    }
+
+    #[test]
+    fn encodes_a_4_0_notification_without_id_or_options() {
+        let text =
+            encode_notification_with_dialect("4.0", "auth.token", Some(json!({"a": 1}))).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["jsonrpc"], "4.0");
+        assert_eq!(value["method"], "auth.token");
+        assert_eq!(value["params"], json!({"a": 1}));
+        assert!(value.get("id").is_none());
+        assert!(value.get("options").is_none());
+        assert!(encode_notification_with_dialect("4.0", "rpc.hidden", None).is_err());
+        assert!(encode_notification_with_dialect("4.0", "", None).is_err());
+        assert!(encode_notification_with_dialect("4.0", "m", Some(json!(5))).is_err());
+        assert!(encode_notification_with_dialect("9.9", "m", None).is_err());
     }
 
     #[test]

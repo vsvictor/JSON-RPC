@@ -1,8 +1,9 @@
 //! JSON-RPC dispatcher.
 //!
-//! The default dialect is `"2.0"`. [`RpcServer::enable_dialect_3`] also allows
-//! `"3.0"` for a new session and for a call that has no session.
-//! [`RpcServer::enable_dialect_4`] lets `rpc.negotiate` choose `"4.0"`.
+//! A new connection starts at `"2.0"`. [`RpcServer::new`] offers `"4.0"`
+//! through `rpc.negotiate`. [`RpcServer::stay_dialect_2`] clears that offer
+//! for a later session. [`RpcServer::enable_dialect_3`] also allows `"3.0"`.
+//! [`RpcServer::enable_dialect_4`] sets the `"4.0"` offer again.
 //! A session keeps the set it read in [`JsonRpcProtocol::session_opened`].
 //! A `"4.0"` message is rejected until that session's negotiate succeeds.
 
@@ -148,7 +149,7 @@ enum Registered {
 
 struct SessionState {
     allowed: DialectSet,
-    /// `enable_dialect_4` as it was when the session opened.
+    /// `dialect_4` as it was when the session opened.
     v4: bool,
     /// Result object from the first successful negotiate.
     negotiated: Option<Value>,
@@ -300,7 +301,7 @@ impl RpcServer {
                 docs: RwLock::new(docs),
                 metrics: Arc::new(CallMetrics::new()),
                 allowed: RwLock::new(DialectSet::v2_only()),
-                dialect_4: RwLock::new(false),
+                dialect_4: RwLock::new(true),
                 sessions: Mutex::new(HashMap::new()),
                 idempotency: Mutex::new(idempotency::Cache::new()),
                 stateless_inflight: Mutex::new(HashSet::new()),
@@ -407,10 +408,20 @@ impl RpcServer {
 
     /// Lets a later `rpc.negotiate` return dialect `"4.0"`.
     ///
-    /// An open session keeps the flag it read in `session_opened`. Messages
-    /// with `"jsonrpc":"4.0"` stay invalid until that session's negotiate succeeds.
+    /// [`Self::new`] already sets this flag. An open session keeps the flag it
+    /// read in `session_opened`. Messages with `"jsonrpc":"4.0"` stay invalid
+    /// until that session's negotiate succeeds.
     pub fn enable_dialect_4(&self) -> &Self {
         *write(&self.state.dialect_4) = true;
+        self
+    }
+
+    /// Clears the `"4.0"` offer for a later session.
+    ///
+    /// An open session keeps the flag it read in `session_opened`.
+    /// [`Self::enable_dialect_3`] stays set.
+    pub fn stay_dialect_2(&self) -> &Self {
+        *write(&self.state.dialect_4) = false;
         self
     }
 

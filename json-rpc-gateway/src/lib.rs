@@ -1,13 +1,14 @@
 //! Gateway frame adapter.
 //!
 //! [`ControlClient`] sends one JSON document per command on an injected
-//! [`RpcClientTransport`]. The notification dialect stays `"2.0"`.
+//! [`RpcClientTransport`]. A new client writes notification `"4.0"`.
+//! [`ControlClient::stay_dialect_2`] writes `"2.0"` after that call.
 //! [`ControlTcp`] opens that transport with Tokio to `GATEWAY_CONTROL_ADDR`.
 
 use std::{ffi::OsString, time::Duration};
 
 use bytes::Bytes;
-use json_rpc_callback::encode_notification;
+use json_rpc_callback::encode_notification_with_dialect;
 use json_rpc_transport::{ClientTransportFuture, RpcClientTransport, TransportError};
 use serde_json::{Value, json};
 use tokio::{
@@ -21,7 +22,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Control-plane failure.
 #[derive(Debug)]
 pub enum ControlError {
-    /// `encode_notification` rejected the method or params.
+    /// The notification codec rejected the dialect, method, or params.
     InvalidMessage(String),
     /// The transport failed, timed out, or returned a document this client cannot use.
     Control(String),
@@ -107,15 +108,25 @@ async fn read_response_line(stream: &mut TcpStream) -> Result<Option<Bytes>, Tra
 /// document passed to `send`. Framing stays with `T`.
 pub struct ControlClient<T> {
     transport: T,
+    dialect: &'static str,
 }
 
 impl<T> ControlClient<T>
 where
     T: RpcClientTransport,
 {
-    /// `transport` is used as given.
+    /// `transport` is used as given. Notifications use `"4.0"`.
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            dialect: json_rpc_core::VERSION_4,
+        }
+    }
+
+    /// Later notifications use `"2.0"`.
+    pub fn stay_dialect_2(&mut self) -> &mut Self {
+        self.dialect = json_rpc_core::VERSION;
+        self
     }
 
     /// Bind `connection_id` to `client_id`.
@@ -141,7 +152,7 @@ where
 
     /// Deliver one callback notification to `client_id`.
     ///
-    /// `payload` is the text from [`encode_notification`]. The document is
+    /// `payload` is the text from [`encode_notification_with_dialect`]. The document is
     /// `{"action":"push_unicast","client_id","payload"}`.
     ///
     /// # Errors
@@ -155,7 +166,7 @@ where
         method: &str,
         params: Option<Value>,
     ) -> Result<(), ControlError> {
-        let payload = encode_notification(method, params)
+        let payload = encode_notification_with_dialect(self.dialect, method, params)
             .map_err(|error| ControlError::InvalidMessage(error.to_string()))?;
         self.command(json!({
             "action": "push_unicast",
@@ -304,18 +315,41 @@ mod tests {
         assert_eq!(register["action"], "register_client");
         assert_eq!(register["connection_id"], "conn-1");
         assert_eq!(register["client_id"], "user-1");
+        assert!(register.get("jsonrpc").is_none());
         let push: Value = serde_json::from_slice(&sent[1]).unwrap();
         assert_eq!(push["action"], "push_unicast");
         assert_eq!(push["client_id"], "user-1");
         let payload = push["payload"].as_str().unwrap();
-        assert_eq!(
-            payload,
-            encode_notification("auth.passwordResetToken", Some(json!({"t": "x"}))).unwrap()
-        );
+        let encoded =
+            encode_notification("auth.passwordResetToken", Some(json!({"t": "x"}))).unwrap();
+        let encoded_value: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(encoded_value["jsonrpc"], "2.0");
+        assert_ne!(payload, encoded);
+        let document: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(document["jsonrpc"], "4.0");
+        assert_eq!(document["method"], "auth.passwordResetToken");
+        assert!(document.get("id").is_none());
+        assert!(document.get("options").is_none());
+    }
+
+    #[tokio::test]
+    async fn control_stay_dialect_2_sends_2_0() {
+        let memory = Arc::new(Memory::new(vec![ok_body()]));
+        let mut control = ControlClient::new(Arc::clone(&memory));
+        control.stay_dialect_2();
+        control
+            .notify_client("user-1", "auth.passwordResetToken", Some(json!({"t": "x"})))
+            .await
+            .unwrap();
+        let sent = memory.sent();
+        let push: Value = serde_json::from_slice(&sent[0]).unwrap();
+        let payload = push["payload"].as_str().unwrap();
         let document: Value = serde_json::from_str(payload).unwrap();
         assert_eq!(document["jsonrpc"], "2.0");
         assert_eq!(document["method"], "auth.passwordResetToken");
+        assert_eq!(document["params"], json!({"t": "x"}));
         assert!(document.get("id").is_none());
+        assert!(document.get("options").is_none());
     }
 
     #[tokio::test]

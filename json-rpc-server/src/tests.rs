@@ -335,6 +335,7 @@ async fn negotiate_follows_the_server_flags_and_repeat_is_stable() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
     let server = RpcServer::new();
+    server.stay_dialect_2();
     server
         .register("echo", move |params| {
             counter.fetch_add(1, Ordering::Relaxed);
@@ -359,6 +360,7 @@ async fn negotiate_follows_the_server_flags_and_repeat_is_stable() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     let v3_server = echo_server();
+    v3_server.stay_dialect_2();
     v3_server.enable_dialect_3();
     let v3_context = context("v3");
     v3_server.session_opened(&v3_context);
@@ -418,6 +420,45 @@ async fn negotiate_follows_the_server_flags_and_repeat_is_stable() {
 }
 
 #[tokio::test]
+async fn stock_server_offers_4_and_stay_dialect_2_stops_at_2() {
+    let server = RpcServer::new();
+    server
+        .register("echo", |params| async move { Ok(params) })
+        .unwrap();
+    let open = context("stock");
+    server.session_opened(&open);
+    let blocked = session_value(
+        &server,
+        &open,
+        br#"{"jsonrpc":"4.0","method":"echo","params":[1],"id":2}"#,
+    )
+    .await;
+    assert_eq!(blocked["error"]["code"], -32600);
+    let options = session_value(
+        &server,
+        &open,
+        br#"{"jsonrpc":"2.0","method":"echo","params":[1],"id":3,"options":{"idempotencyKey":"k"}}"#,
+    )
+    .await;
+    assert_eq!(options["error"]["code"], -32600);
+
+    let held = context("held");
+    server.session_opened(&held);
+    let negotiated = session_value(&server, &open, FULL_OFFER).await;
+    assert_eq!(negotiated["jsonrpc"], "2.0");
+    assert_eq!(negotiated["result"]["dialect"], "4.0");
+
+    server.stay_dialect_2();
+    let kept = session_value(&server, &held, FULL_OFFER).await;
+    assert_eq!(kept["jsonrpc"], "2.0");
+    assert_eq!(kept["result"]["dialect"], "4.0");
+    let later = context("later");
+    server.session_opened(&later);
+    let stopped = session_value(&server, &later, FULL_OFFER).await;
+    assert_eq!(stopped["result"]["dialect"], "2.0");
+}
+
+#[tokio::test]
 async fn unknown_feature_does_not_change_the_session() {
     let server = echo_server();
     server.enable_dialect_3();
@@ -459,6 +500,7 @@ async fn unknown_feature_does_not_change_the_session() {
 #[tokio::test]
 async fn open_session_keeps_its_negotiate_policy() {
     let server = echo_server();
+    server.stay_dialect_2();
     let early = context("early");
     server.session_opened(&early);
     server.enable_dialect_3();
@@ -1059,7 +1101,7 @@ async fn metrics_follow_success_and_error_and_ignore_unknown_and_broken_input() 
     assert_eq!(server.metrics(), before_broken);
 
     let negotiated = value_of(&server.handle_bytes(FULL_OFFER).await.unwrap());
-    assert_eq!(negotiated["result"]["dialect"], "2.0");
+    assert_eq!(negotiated["result"]["dialect"], "4.0");
     assert_eq!(
         server.metrics().rpc_calls_total,
         before_broken.rpc_calls_total + 1
