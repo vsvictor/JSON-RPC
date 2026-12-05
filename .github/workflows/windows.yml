@@ -1,0 +1,21 @@
+name: windows
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Architecture and locked tests
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 tools/check-architecture.py
+          else
+            py -3 tools/check-architecture.py
+          fi
+          cargo test --locked
