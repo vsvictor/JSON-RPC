@@ -2,7 +2,50 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Фаза K прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J і J.1 прийняті.
+Відкрите завдання — L. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1 і K прийняті. Фази M і N не відкриті.
+
+## Фаза L. URL брокера в CLI
+
+План: `.ai/plan_check_1.md`, фаза L. Джерело меж: `.ai/analize_check_1.md`, дірка 1. Фази A–K не переписувати. Фази M і N не відкривати. `listen`, `ListenPlan`, `serve_mqtt`, `serve_amqp`, клієнтські `connect_*` і `resolved_url` не змінювати. Нового крейта і ребра графа немає.
+
+### Суть
+
+`json-rpc-cli` у `start_listen` ставить `mqtt: None` і `amqp: None`. `serve` і `demo` брокера не піднімають. URL уже вміють `ListenPlan`, `json-rpc-backend` і `FfiListener`.
+
+### Структура
+
+Лише `json-rpc-cli`. Залежність серед крейтів workspace лишається `json-rpc` і `json-rpc-config`. `json-rpc-iot` і `json-rpc-runtime` не додавати. Фічі `mqtt`, `amqp` і `srt` типово вимкнені.
+
+### Контракт
+
+`serve` і `demo` читають `JSON_RPC_MQTT_URL` і `JSON_RPC_AMQP_URL`. Відсутній ключ, порожній рядок і рядок із самих пробілів дають `None`. Непорожній рядок після `trim` стає `broker_url` наявного `MqttConfig` або `AmqpConfig`. Решта полів береться з наявного `Default`. Тема лишається `json-rpc/requests`, черга лишається `json-rpc.requests`.
+
+Порожній ключ не підставляє `mqtt://127.0.0.1:1883` і не підставляє `amqp://guest:guest@127.0.0.1:5672/%2f`. `JSON_RPC_BIND` лишається адресою сокета. Ключі `BACKEND_*` CLI не читає. URL у вивід команди не потрапляє. Свідок передає рядки в будівник плану і не кличе `std::env::set_var`.
+
+Імена `mqtt`, `amqp`, `ws-mqtt` і `ws-amqp` у списку носіїв і далі відсікає `screen_listen_kind` реченням `{kind:?} is a broker URL on ListenPlan, not a bind address`, до сокета. Заданий URL це речення не скасовує і в `extras` ім’я не кладе. Слова `gateway` немає.
+
+Якщо `process.bind` має кілька адрес, URL потрапляє лише в перший `ListenPlan`. Наступні плани цієї команди тримають `mqtt: None` і `amqp: None`. Падіння пізнішого bind гасить уже піднятий handle, як зараз. `demo` виклик через брокер не додає.
+
+Вимкнена фіча і непорожній URL віддають текст наявного сервера, до сокета брокера:
+
+- `rumqttc is not linked; json-rpc-iot was built without feature mqtt`
+- `lapin is not linked; json-rpc-iot was built without feature amqp`
+
+### Приймання
+
+- Без обох ключів, на порожньому рядку і на пробілах план має `mqtt: None` і `amqp: None`.
+- Непорожній ключ ставить цей рядок у `broker_url` і не збігається з типовим URL `Default`.
+- Ім’я `mqtt` у списку носіїв дає речення про URL, без `gateway`, навіть коли URL заданий. У `extras` цього імені немає.
+- Без фічі `mqtt` непорожній URL дає текст `MQTT_NOT_LINKED`. Сокет брокера не відкривається. Docker не стартує.
+- Дві bind-адреси дають перший план із URL і другий із `None`.
+- `python3 tools/check-architecture.py` лишається на 20 крейтах.
+
+### Ризики, які не реалізовувати
+
+- Порожній ключ замінити на `Default`. Слухач відкриє `1883` або гість/гість.
+- Класти брокерне ім’я в `extras` або підняти `serve_mqtt` на кожен IP.
+- Увімкнути `mqtt` типовою фічею або змінити тіло `listen`.
+- Назвати живий Mosquitto зеленим.
 
 ## Фаза K. FFI слухає тим самим планом
 
