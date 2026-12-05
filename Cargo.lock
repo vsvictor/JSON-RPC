@@ -2431,6 +2431,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "serde_json",
  "tokio",
 ]
