@@ -12,8 +12,12 @@
 //! an active token reuse it, one Observe value across every Block2 frame.
 //! Value 1 removes that token. After the last registration is gone, the next
 //! document is not sent. A peer that never registered still gets a new token
-//! and no Observe option. One body is one JSON document. A confirmable packet
-//! follows RFC 7252 §4.8: the first timeout is drawn from 2 s to 3 s and then
+//! and no Observe option. The client keeps one 24-bit reorder buffer per
+//! token. A notice at most `2^23 - 1` ahead waits for the missing number.
+//! A notice older than that window is dropped. A loss past the window releases
+//! the stored notices and does not wait forever. One body is one JSON document.
+//! A confirmable packet follows RFC 7252 §4.8: the first timeout is drawn from
+//! 2 s to 3 s and then
 //! doubles, and
 //! the fourth retransmission is the last. The listener answers a repeated
 //! message id from an exchange-lifetime cache (247 s on those constants) and
@@ -61,6 +65,8 @@ const OBSERVE_REGISTER: u32 = 0;
 const OBSERVE_CANCEL: u32 = 1;
 /// RFC 7641 sequence numbers are 24 bits.
 const OBSERVE_MASK: u32 = 0x00FF_FFFF;
+/// Forward window of RFC 1982 with `SERIAL_BITS = 24`: `2^23 - 1`.
+const OBSERVE_WINDOW: u32 = 0x007F_FFFF;
 
 struct Inner {
     socket: Arc<UdpSocket>,
@@ -620,16 +626,108 @@ async fn deliver_non(state: &Mutex<DemuxState>, wsu2: bool, packet: Packet) {
     if !json_lacks_id(&document) {
         return;
     }
-    let call = {
-        let guard = lock(state);
-        match guard.observer.lock() {
+    let (ready, call) = {
+        let mut guard = lock(state);
+        let ready = match packet.observe {
+            Some(observe) => {
+                reorder_observe(&mut guard.observe_inbox, &packet.token, observe, document)
+            }
+            None => vec![document],
+        };
+        let call = match guard.observer.lock() {
             Ok(slot) => slot.clone(),
             Err(poison) => poison.into_inner().clone(),
-        }
+        };
+        (ready, call)
     };
     if let Some(call) = call {
-        call.observe(document).await;
+        for document in ready {
+            call.observe(document).await;
+        }
     }
+}
+
+/// One token. `last` is the newest number already given to the observer.
+/// `pending` holds numbers strictly ahead of `last` by `2..=OBSERVE_WINDOW`.
+#[derive(Default)]
+struct ObserveReorder {
+    last: Option<u32>,
+    pending: HashMap<u32, Bytes>,
+}
+
+fn ahead(last: u32, next: u32) -> u32 {
+    next.wrapping_sub(last) & OBSERVE_MASK
+}
+
+fn reorder_observe(
+    inbox: &mut HashMap<Vec<u8>, ObserveReorder>,
+    token: &[u8],
+    observe: u32,
+    document: Bytes,
+) -> Vec<Bytes> {
+    let number = observe & OBSERVE_MASK;
+    let slot = inbox.entry(token.to_vec()).or_default();
+    let Some(last) = slot.last else {
+        slot.last = Some(number);
+        return vec![document];
+    };
+    let distance = ahead(last, number);
+    if distance == 0 {
+        return Vec::new();
+    }
+    if distance == 1 {
+        let mut ready = vec![document];
+        slot.last = Some(number);
+        ready.extend(release_contiguous(slot));
+        return ready;
+    }
+    if distance <= OBSERVE_WINDOW {
+        slot.pending.entry(number).or_insert(document);
+        return Vec::new();
+    }
+    if slot.pending.is_empty() {
+        return Vec::new();
+    }
+    let newest = slot
+        .pending
+        .keys()
+        .copied()
+        .max_by_key(|value| ahead(last, *value))
+        .expect("pending observe");
+    if ahead(newest, number) == 0 || ahead(newest, number) > OBSERVE_WINDOW {
+        return Vec::new();
+    }
+    let mut ready = release_stored(slot, last);
+    ready.push(document);
+    slot.last = Some(number);
+    slot.pending.clear();
+    ready
+}
+
+fn release_contiguous(slot: &mut ObserveReorder) -> Vec<Bytes> {
+    let mut ready = Vec::new();
+    loop {
+        let last = slot.last.expect("observe last");
+        let next = last.wrapping_add(1) & OBSERVE_MASK;
+        let Some(document) = slot.pending.remove(&next) else {
+            break;
+        };
+        ready.push(document);
+        slot.last = Some(next);
+    }
+    ready
+}
+
+fn release_stored(slot: &mut ObserveReorder, last: u32) -> Vec<Bytes> {
+    let mut numbers: Vec<u32> = slot.pending.keys().copied().collect();
+    numbers.sort_by_key(|value| ahead(last, *value));
+    let mut ready = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        if let Some(document) = slot.pending.remove(&number) {
+            ready.push(document);
+        }
+    }
+    ready
 }
 
 /// Block2 of a NON notification. A new token at [`INBOX_CAP`] is ignored.
@@ -789,6 +887,7 @@ struct DemuxState {
     streams: HashMap<Vec<u8>, StreamOut>,
     gathers: HashMap<Vec<u8>, Gather>,
     non_blocks: HashMap<Vec<u8>, BlockAssembly>,
+    observe_inbox: HashMap<Vec<u8>, ObserveReorder>,
     observer: std::sync::Mutex<Option<SessionObserver>>,
 }
 
@@ -2982,6 +3081,214 @@ mod tests {
         assert_eq!(seen[0].as_ref(), document.as_slice());
         assert_eq!(seen[1].as_ref(), document.as_slice());
         server.shutdown().await;
+    }
+
+    fn notice(method: &str) -> Vec<u8> {
+        format!(r#"{{"jsonrpc":"2.0","method":"{method}"}}"#).into_bytes()
+    }
+
+    fn non_observe(token: &[u8], message_id: u16, observe: u32, body: &[u8]) -> Packet {
+        let options = WireOptions {
+            observe: Some(observe),
+            ..WireOptions::default()
+        };
+        let bytes = encode_with(TYPE_NON, CODE_CONTENT, message_id, token, &options, body).unwrap();
+        decode(&bytes).unwrap()
+    }
+
+    async fn open_watch() -> (
+        std::sync::Mutex<super::DemuxState>,
+        std::sync::mpsc::Receiver<Bytes>,
+        UdpSocket,
+    ) {
+        let state = std::sync::Mutex::new(super::DemuxState::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let guard = super::lock(&state);
+            let mut slot = guard
+                .observer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = Some(json_rpc_transport::SessionObserver::new(move |bytes| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(bytes);
+                }
+            }));
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        (state, rx, socket)
+    }
+
+    fn drain(rx: &std::sync::mpsc::Receiver<Bytes>) -> Vec<Bytes> {
+        let mut seen = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            seen.push(bytes);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn observe_gap_waits_until_the_missing_number() {
+        let (state, rx, socket) = open_watch().await;
+        let token = [0x61_u8, 0x01];
+        let first = notice("n0");
+        let early = notice("n2");
+        let early_repeat = notice("n2-replaced");
+        let missing = notice("n1");
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 1, 0, &first),
+        )
+        .await;
+        assert_eq!(drain(&rx), vec![Bytes::from(first)]);
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 2, 2, &early),
+        )
+        .await;
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 3, 2, &early_repeat),
+        )
+        .await;
+        assert!(drain(&rx).is_empty());
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 4, 1, &missing),
+        )
+        .await;
+        assert_eq!(
+            drain(&rx),
+            vec![Bytes::from(missing), Bytes::from(early)]
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_number_behind_the_window_is_discarded() {
+        let (state, rx, socket) = open_watch().await;
+        let token = [0x62_u8, 0x02];
+        let first = notice("kept");
+        let behind = notice("behind");
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 1, 0, &first),
+        )
+        .await;
+        assert_eq!(drain(&rx), vec![Bytes::from(first)]);
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 2, 0x00FF_FFFF, &behind),
+        )
+        .await;
+        assert!(drain(&rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn observe_loss_past_the_window_releases_the_queue() {
+        let (state, rx, socket) = open_watch().await;
+        let token = [0x63_u8, 0x03];
+        let first = notice("n0");
+        let stored = notice("n2");
+        let jumped = notice("jump");
+        let skipped = notice("n1");
+        super::route(&socket, &state, false, non_observe(&token, 1, 0, &first)).await;
+        assert_eq!(drain(&rx), vec![Bytes::from(first)]);
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 2, 2, &stored),
+        )
+        .await;
+        assert!(drain(&rx).is_empty());
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 3, 0x0080_0000, &jumped),
+        )
+        .await;
+        assert_eq!(
+            drain(&rx),
+            vec![Bytes::from(stored), Bytes::from(jumped)]
+        );
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token, 4, 1, &skipped),
+        )
+        .await;
+        assert!(drain(&rx).is_empty());
+        let guard = super::lock(&state);
+        let slot = guard.observe_inbox.get(token.as_slice()).expect("token");
+        assert_eq!(slot.last, Some(0x0080_0000));
+        assert!(slot.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn observe_early_number_on_another_token_stays_put() {
+        let (state, rx, socket) = open_watch().await;
+        let token_a = [0x64_u8, 0x0a];
+        let token_b = [0x65_u8, 0x0b];
+        let first = notice("a0");
+        let stored = notice("a2");
+        let other = notice("b2");
+        let missing = notice("a1");
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token_a, 1, 0, &first),
+        )
+        .await;
+        assert_eq!(drain(&rx), vec![Bytes::from(first)]);
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token_a, 2, 2, &stored),
+        )
+        .await;
+        assert!(drain(&rx).is_empty());
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token_b, 3, 2, &other),
+        )
+        .await;
+        assert_eq!(drain(&rx), vec![Bytes::from(other)]);
+        {
+            let guard = super::lock(&state);
+            let slot = guard.observe_inbox.get(token_a.as_slice()).expect("token a");
+            assert_eq!(slot.last, Some(0));
+            assert!(slot.pending.contains_key(&2));
+        }
+        super::route(
+            &socket,
+            &state,
+            false,
+            non_observe(&token_a, 4, 1, &missing),
+        )
+        .await;
+        assert_eq!(
+            drain(&rx),
+            vec![Bytes::from(missing), Bytes::from(stored)]
+        );
     }
 
     #[tokio::test]
