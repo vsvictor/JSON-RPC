@@ -2,7 +2,52 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Кроки 1, 2 і 3 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Кроки 4–7 не відкриті.
+Черга: крок 4. Кроки 1, 2 і 3 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Кроки 5–7 не відкриті.
+
+## Крок 4. FreeBSD ставить SCTP_EXPLICIT_EOR і на прийнятий fd
+
+План: `.ai/full_analize.md`, крок 4. Фазу X не відкривати. Кроки 5–7 не відкривати. Кроки 1, 2 і 3 не переробляти.
+
+Здача — one-to-one fd, який повернув системний `accept`, отримує те саме ім’я `libc::SCTP_EXPLICIT_EOR` і значення `1`. Вердикт у `.ai/result.md` пише рев’юер після здачі.
+
+### Суть
+
+Фаза W ставить опцію один раз на сокеті слухача, у `SctpListener::bind_with`, до `socket.listen(128)`. `SctpListener::accept` після `set_nonblocking` кличе `tune_accepted_association` і одразу віддає fd у `owned_stream`. На прийнятому one-to-one fd опція не повторюється. RFC 6458 §8.1.28 — це опція сокета. Успадкування з слухача на fd після `accept` цей крок не припускає.
+
+Хелпер уже є. На FreeBSD `enable_explicit_eor` кличе `set_int(fd, libc::SCTP_EXPLICIT_EOR, 1)` і результат відкидає. На іншому Unix тіло порожнє. Поза Unix хелпера немає, і `accept` повертає `SCTP is not available` до сокета.
+
+### Контракт
+
+Виклик `enable_explicit_eor` стоїть у тілі unix-`SctpListener::accept`, на fd, який повернув `accept`, після `set_nonblocking` і до `owned_stream`. Це той самий хелпер. Другого хелпера і другого номера немає. Значення лишається `1`. Відмова `setsockopt` не стає помилкою `accept`: потік усе одно повертається. Хелпер не починає повертати цю відмову назовні.
+
+Виклик до `listen` у `bind_with` лишається. Коментар там лишається про один виклик на слухачі до `accept`.
+
+`tune_accepted_association` цей крок не отримує ім’я опції. Його кличуть `peel_owned` і `peel_owned_socket`. Peel-off лишається як після фази W. `accept_association` системний `accept` не кличе і нового виклику не отримує. `accept_session` для one-to-one уже йде в `accept`, тож окремого виклику там немає.
+
+`connect` і `connect_with` опцію не ставлять. `SctpSocketEnd::Client` і `apply_options` ім’я не отримують. `send_plain` і `sendmsg_parts` і далі передають `libc::MSG_EOR | libc::MSG_NOSIGNAL`.
+
+Поза FreeBSD тіло `enable_explicit_eor` лишається порожнім. У ньому немає `setsockopt` і немає імені опції. Номер для Linux, macOS і Android не з’являється. `130` лишається `SCTP_ECN_SUPPORTED`. `27`, `0x1b` і `0x00000001b` як ім’я опції не пишуться. Локальної сталої `SCTP_EXPLICIT_EOR` немає. Поза Unix `bind_with` і `accept` як і раніше повертають `SCTP is not available` і хелпер не кличуть.
+
+У `RFCS.md` у рядку RFC 6458 замінити лише речення «Після `accept` і на сокеті клієнта опція не ставиться.» на «Після `accept` one-to-one прийнятий fd отримує те саме ім’я ще раз зі значенням `1`. Відмова `setsockopt` accept не валить. На сокеті клієнта опція не ставиться.» Слово вердикту лишається **частково**. Речення про один виклик на слухачі до `listen` лишається. Речення, що в `linux/sctp.h` номера немає і що `130` є `SCTP_ECN_SUPPORTED`, лишаються. Прогін на macOS, Windows чи `armeabi-v7a` проходженням SCTP не називається. Рядок 3 лишається `Дата читання — 2026-12-02`. Таблиця «Зведення розходжень» лишається. Речення «Лише Linux і Android» лишаються. Інші рядки RFC лишаються. Документацію модуля `sctp_profile.rs` не переписувати.
+
+`sctp_profile.rs` змінюється лише якщо без цього виклик у `accept` не збирається. Тіло хелпера і його `cfg` лишаються.
+
+### Приймання
+
+Свідок — наявний `explicit_eor_uses_the_libc_constant` у `json-rpc-tcp/src/sctp.rs`. Він читає джерело через `include_str!` і сокет не відкриває. На macOS він зелений без FreeBSD.
+
+- Рука FreeBSD містить `libc::SCTP_EXPLICIT_EOR` і значення `1`. Інша Unix-рука не містить `setsockopt` і не містить імені опції.
+- `bind_with`, у тілі якого є `socket.listen`, кличе `enable_explicit_eor` до `listen`. `bind_with` поза Unix хелпер не кличе.
+- Той `accept`, у тілі якого є `tune_accepted_association`, містить `enable_explicit_eor`. Обидва тіла `tune_accepted_association` імені опції не містять.
+- Жоден `connect_with` і тіло `apply_options` імені опції не містять. `accept` поза Unix хелпер не кличе.
+- `send_plain` і `sendmsg_parts` містять `libc::MSG_EOR | libc::MSG_NOSIGNAL`.
+- У джерелі `sctp.rs` і `sctp_profile.rs` немає `const SCTP_EXPLICIT_EOR` і немає присвоєння цього імені через `0x`.
+
+`python3 tools/check-architecture.py` лишається на 20 крейтах. Нового ребра немає. `git diff` кроку не містить `coap_udp.rs`, `coap.rs`, `idempotency.rs`, `http1.rs`, `http3.rs`, `Cargo.toml`, `Cargo.lock`, workflow і `tools/phase-13-*.txt`.
+
+### Поза кроком
+
+Кроки 5–7 не відкриті. Фаза X не відкрита. Peel-off опцію не отримує. Клієнтський сокет опцію не отримує. Вердикт RFC 6458 лишається «частково». Прогін на macOS проходженням SCTP не називається. Таблиця зведення `RFCS.md` не дописується. Дата читання не зсувається. Сертифікат клієнта QUIC не вмикається. Таблиці потоків FFI і runtime не звіряються. Кроки 1, 2 і 3 не переробляються.
 
 ## Крок 3. ACK потоку CoAP несе Observe реєстрації
 
