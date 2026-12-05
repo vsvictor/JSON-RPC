@@ -1,0 +1,25 @@
+name: srt-live-transmit
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  live-transmit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install srt-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y srt-tools
+      - name: Locate srt-live-transmit
+        run: |
+          bin=$(command -v srt-live-transmit)
+          if [ -z "$bin" ] || [ ! -f "$bin" ]; then
+            exit 1
+          fi
+          echo "SRT_LIVE_TRANSMIT=$bin" >> "$GITHUB_ENV"
+      - name: Live transmit test
+        run: cargo test --locked -p json-rpc-datagram --features srt --test live_transmit
