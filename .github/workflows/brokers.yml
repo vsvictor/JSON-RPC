@@ -1,0 +1,47 @@
+name: brokers
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  brokers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compose image lines are the pinned tags
+        run: |
+          compose=json-rpc-iot/tests/brokers/compose.yaml
+          test -f "$compose"
+          got=$(grep -E '^[[:space:]]*image:' "$compose" | sed 's/^[[:space:]]*//')
+          want=$(printf '%s\n' "image: eclipse-mosquitto:2.1.4-alpine" "image: rabbitmq:3.13.7")
+          test "$got" = "$want"
+      - name: Start brokers
+        run: docker compose -f json-rpc-iot/tests/brokers/compose.yaml up -d
+      - name: Wait until both broker ports accept TCP
+        run: |
+          start=$SECONDS
+          while true; do
+            if [ $((SECONDS - start)) -ge 60 ]; then
+              echo "127.0.0.1:18831 or 127.0.0.1:56721 did not accept TCP within 60s" >&2
+              exit 1
+            fi
+            mqtt=0
+            amqp=0
+            if timeout 1 bash -c ': >/dev/tcp/127.0.0.1/18831'; then
+              mqtt=1
+            fi
+            if timeout 1 bash -c ': >/dev/tcp/127.0.0.1/56721'; then
+              amqp=1
+            fi
+            if [ "$mqtt" -eq 1 ] && [ "$amqp" -eq 1 ] && [ $((SECONDS - start)) -lt 60 ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+      - name: Broker tests
+        env:
+          JSON_RPC_TEST_MQTT_URL: "mqtt://json-rpc-mqtt:json-rpc-mqtt-fixture@127.0.0.1:18831"
+          JSON_RPC_TEST_AMQP_URL: "amqp://json-rpc-amqp:json-rpc-amqp-fixture@127.0.0.1:56721/%2f"
+        run: cargo test --locked -p json-rpc-iot --features mqtt,amqp --test brokers

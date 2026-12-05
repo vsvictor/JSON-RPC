@@ -1,5 +1,7 @@
-# The witness does not call `compose up`. Ports are published on 127.0.0.1
-# only, off the well-known host ports. Fixture accounts are not guest/guest.
+# The Rust witness does not call `compose up`.
+# `.github/workflows/brokers.yml` starts the containers.
+# Ports are published on 127.0.0.1 only, off the well-known host ports.
+# Fixture accounts are not guest/guest.
 #
 # JSON_RPC_TEST_MQTT_URL=mqtt://json-rpc-mqtt:json-rpc-mqtt-fixture@127.0.0.1:18831
 # JSON_RPC_TEST_AMQP_URL=amqp://json-rpc-amqp:json-rpc-amqp-fixture@127.0.0.1:56721/%2f
