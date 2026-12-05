@@ -242,6 +242,8 @@ mod platform {
                 match guard.try_io(|inner| inner.get_ref().accept()) {
                     Ok(Ok((socket, _peer))) => {
                         socket.set_nonblocking(true)?;
+                        // RFC 6458 §8.1.28 on this one-to-one fd. A refusal still returns the stream.
+                        enable_explicit_eor(socket.as_raw_fd());
                         tune_accepted_association(
                             &socket,
                             one.report.no_delay(),
@@ -2268,6 +2270,7 @@ mod tests {
             })
             .expect("freebsd arm");
         assert!(freebsd.body.contains(&libc_option));
+        assert!(freebsd.body.contains(", 1)"));
         let other = arms
             .iter()
             .find(|item| item.prelude.contains("not(target_os = \"freebsd\")"))
@@ -2293,8 +2296,24 @@ mod tests {
             .expect("non-unix bind");
         assert!(!closed.body.contains("enable_explicit_eor"));
 
+        let accepts = items_named(&listener, "accept");
+        assert_eq!(accepts.len(), 2);
+        let accepted = accepts
+            .iter()
+            .find(|item| item.body.contains("tune_accepted_association"))
+            .expect("accepted fd");
+        assert!(accepted.body.contains("enable_explicit_eor"));
+        let closed_accept = accepts
+            .iter()
+            .find(|item| !item.body.contains("tune_accepted_association"))
+            .expect("non-unix accept");
+        assert!(!closed_accept.body.contains("enable_explicit_eor"));
+
         let apply = sole_body(&profile, "apply_options");
         assert!(!apply.contains(&option));
+        for item in items_named(&listener, "connect_with") {
+            assert!(!item.body.contains(&option));
+        }
         let tuned = items_named(&profile, "tune_accepted_association");
         assert_eq!(tuned.len(), 2);
         for item in &tuned {

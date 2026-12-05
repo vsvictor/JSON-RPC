@@ -237,7 +237,7 @@ ALPN `json-rpc-tls`. RFC 7301 дозволяє приватне ім’я. У р
 | RFC | Вердикт |
 |---|---|
 | RFC 9260 | відповідає межі ядра |
-| RFC 6458 | частково: ставить опції, які є в заголовку Linux. У `linux/sctp.h` номера `SCTP_EXPLICIT_EOR` немає, `130` у цьому дереві є `SCTP_ECN_SUPPORTED`, `send` передає `MSG_EOR`. `libc` 0.2.191 експортує `SCTP_EXPLICIT_EOR` лише для FreeBSD. Слухач ставить це ім’я один раз до `listen` зі значенням `1`. Відмова `setsockopt` bind не валить. Після `accept` і на сокеті клієнта опція не ставиться. Прогін на macOS, Windows чи `armeabi-v7a` проходженням SCTP не називається |
+| RFC 6458 | частково: ставить опції, які є в заголовку Linux. У `linux/sctp.h` номера `SCTP_EXPLICIT_EOR` немає, `130` у цьому дереві є `SCTP_ECN_SUPPORTED`, `send` передає `MSG_EOR`. `libc` 0.2.191 експортує `SCTP_EXPLICIT_EOR` лише для FreeBSD. Слухач ставить це ім’я один раз до `listen` зі значенням `1`. Відмова `setsockopt` bind не валить. Після `accept` one-to-one прийнятий fd отримує те саме ім’я ще раз зі значенням `1`. Відмова `setsockopt` accept не валить. На сокеті клієнта опція не ставиться. Прогін на macOS, Windows чи `armeabi-v7a` проходженням SCTP не називається |
 | RFC 3309 | відповідає тим, що Adler-32 крейт не пише. Суму рахує ядро |
 | RFC 3758, RFC 7496, RFC 5061, RFC 6525, RFC 4895, RFC 8260, RFC 4820, RFC 8899 | профіль уміє назвати. Чанк пише ядро |
 | RFC 7053 | не профіль: SACK-IMMEDIATELY не ставиться |
