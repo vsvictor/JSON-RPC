@@ -2,9 +2,11 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрита фаза W. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U і V прийняті. Фаза X не відкрита.
+Черга порожня. Фаза W прийнята. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U і V прийняті. Фаза X не відкрита.
 
 ## Фаза W. `SCTP_EXPLICIT_EOR` лише зі сталої `libc`
+
+Прийнято рев’ю [APPROVED], 10/10. Не переробляти. Блокерів, major, minor і патча немає.
 
 План: `.ai/plan_next.md`, фаза W. Лише шлях SCTP у `json-rpc-tcp`: `src/sctp.rs` і `src/sctp_profile.rs`. Фазу X не відкривати. Нового крейта, нової залежності, нового файлу і правки `Cargo.toml` чи `Cargo.lock` немає. `libc` лишається 0.2.191. CoAP, ідемпотентність, QUIC, MQTT, AMQP, фасад, CLI, FFI, шлюз, workflow і `tools/phase-13-*.txt` не змінювати. `RFCS.md` не змінювати і «частково» не піднімати. `json-rpc-tcp/src/profile.rs` і `dtls_sctp.rs` не змінювати.
 
