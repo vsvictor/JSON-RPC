@@ -600,6 +600,8 @@ mod platform {
         // owner. `Socket` closes it.
         let socket = unsafe { Socket::from_raw_fd(sd) };
         socket.set_nonblocking(true)?;
+        // RFC 6458 §8.1.28 on the peeled fd. A refusal still returns the stream.
+        enable_explicit_eor(socket.as_raw_fd());
         tune_accepted_association(&socket, many.no_delay, many.interleaving);
         owned_stream(socket, report, false, many.pr_policy, many.pr_value)
     }
@@ -612,6 +614,8 @@ mod platform {
         // owner. `Socket` closes it.
         let socket = unsafe { Socket::from_raw_fd(sd) };
         socket.set_nonblocking(true)?;
+        // RFC 6458 §8.1.28 on the peeled fd. A refusal still returns the stream.
+        enable_explicit_eor(socket.as_raw_fd());
         tune_accepted_association(&socket, report.no_delay(), report.interleaving());
         owned_stream(socket, report, false, owned.pr_policy, owned.pr_value)
     }
@@ -853,6 +857,8 @@ mod platform {
             socket.set_nonblocking(true)?;
             let report =
                 apply_sctp_profile(&socket, profile, SctpSocketEnd::Client, addresses, key)?;
+            // RFC 6458 §8.1.28 before the handshake. A refusal still returns the association.
+            enable_explicit_eor(socket.as_raw_fd());
             if !report.handshake_started() {
                 match socket.connect(&first.into()) {
                     Ok(()) => {}
@@ -2271,6 +2277,9 @@ mod tests {
             .expect("freebsd arm");
         assert!(freebsd.body.contains(&libc_option));
         assert!(freebsd.body.contains(", 1)"));
+        for literal in ["130", "27", "0x1b", "0x00000001b"] {
+            assert!(!freebsd.body.contains(literal), "{literal}");
+        }
         let other = arms
             .iter()
             .find(|item| item.prelude.contains("not(target_os = \"freebsd\")"))
@@ -2311,8 +2320,33 @@ mod tests {
 
         let apply = sole_body(&profile, "apply_options");
         assert!(!apply.contains(&option));
-        for item in items_named(&listener, "connect_with") {
+        let connects = items_named(&listener, "connect_with");
+        assert_eq!(connects.len(), 2);
+        let connecting = connects
+            .iter()
+            .find(|item| item.body.contains("socket.connect"))
+            .expect("unix connect");
+        let call = connecting
+            .body
+            .find("enable_explicit_eor")
+            .expect("connect calls the option");
+        let connect = connecting.body.find("socket.connect").expect("connect");
+        assert!(call < connect);
+        let closed_connect = connects
+            .iter()
+            .find(|item| !item.body.contains("socket.connect"))
+            .expect("non-unix connect");
+        assert!(!closed_connect.body.contains("enable_explicit_eor"));
+        for item in &connects {
             assert!(!item.body.contains(&option));
+        }
+        for name in ["peel_owned", "peel_owned_socket"] {
+            let body = sole_body(&listener, name);
+            let ready = body.find("set_nonblocking").expect(name);
+            let call = body.find("enable_explicit_eor").expect(name);
+            let tune = body.find("tune_accepted_association").expect(name);
+            assert!(ready < call && call < tune, "{name}");
+            assert!(!body.contains(&option), "{name}");
         }
         let tuned = items_named(&profile, "tune_accepted_association");
         assert_eq!(tuned.len(), 2);
