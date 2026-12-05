@@ -1923,8 +1923,9 @@ mod tests {
     use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
     use super::{
-        CoapClientTransport, DRAW_SCALE, WebSocketCoapClientTransport, exchange_lifetime,
-        retransmit_delay, serve_coap, serve_ws_coap,
+        ACK_TIMEOUT, CoapClientTransport, DRAW_SCALE, MAX_LATENCY, MAX_RETRANSMIT,
+        WebSocketCoapClientTransport, exchange_lifetime, retransmit_delay, serve_coap,
+        serve_ws_coap,
     };
     use crate::coap::{
         CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON, TYPE_NON,
@@ -2640,6 +2641,39 @@ mod tests {
         let response = pending.await.unwrap().unwrap().unwrap();
         assert_eq!(response.as_ref(), br#"{"method":"rpc"}"#);
         server.shutdown().await;
+    }
+
+    #[test]
+    fn production_constants_match_section_4_8() {
+        assert_eq!(ACK_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(MAX_RETRANSMIT, 4);
+        assert_eq!(MAX_LATENCY, Duration::from_secs(100));
+        assert_eq!(
+            retransmit_delay(ACK_TIMEOUT, 0, 0),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retransmit_delay(ACK_TIMEOUT, DRAW_SCALE, 0),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            retransmit_delay(ACK_TIMEOUT, 0, 1),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            retransmit_delay(ACK_TIMEOUT, 0, 2),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(
+            retransmit_delay(ACK_TIMEOUT, 0, 3),
+            Some(Duration::from_secs(16))
+        );
+        assert_eq!(
+            retransmit_delay(ACK_TIMEOUT, 0, 4),
+            Some(Duration::from_secs(32))
+        );
+        assert_eq!(retransmit_delay(ACK_TIMEOUT, 0, 5), None);
+        assert_eq!(exchange_lifetime(), Duration::from_secs(247));
     }
 
     #[test]
