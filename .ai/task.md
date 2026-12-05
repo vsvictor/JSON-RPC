@@ -2,9 +2,55 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкрите завдання — I. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H і H.1 прийняті. Фази J і K не відкриті.
+Відкрите завдання — I.1. Фаза I повернута. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H і H.1 прийняті. Фази J і K не відкриті.
+
+## Завдання I.1. Речення паніки у кроці без URL
+
+Позачергове. Дірка ламає контракт фази I: крок workflow стає зеленим на зламаній збірці. Збірку продукту це не ламає. Решту фази I не переписувати. Фази J і K не відкривати.
+
+Рев’ю фази I: [NEEDS REFACTORING], 7/10. Блокерів і minor немає. Патч один.
+
+### Суть
+
+`.github/workflows/ci.yml`, рядки 27–28. `grep` шукає голі імена `JSON_RPC_TEST_MQTT_URL` і `JSON_RPC_TEST_AMQP_URL`. Помилка типів на обох викликах `require_env` має ненульовий код і містить обидва імені в цитаті вихідного рядка. Крок тоді завершується нулем. Речення паніки `JSON_RPC_TEST_MQTT_URL is not set` у такій цитаті немає. Банер Cargo `could not compile` є лише на зламаній збірці. Прогін без URL друкує обидва речення і цього банера не містить.
+
+### Патч
+
+Замінити крок `Broker witness is red without a URL` на цей. Перший крок, `unset`, `compose.yaml`, `send_udp` і `require_env` не чіпати.
+
+```yaml
+      - name: Broker witness is red without a URL
+        run: |
+          unset JSON_RPC_TEST_MQTT_URL
+          unset JSON_RPC_TEST_AMQP_URL
+          set +e
+          cargo test --locked -p json-rpc-iot --features mqtt,amqp --test brokers >"$RUNNER_TEMP/brokers.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/brokers.txt"
+          test "$code" -ne 0
+          grep -F -q 'JSON_RPC_TEST_MQTT_URL is not set' "$RUNNER_TEMP/brokers.txt"
+          grep -F -q 'JSON_RPC_TEST_AMQP_URL is not set' "$RUNNER_TEMP/brokers.txt"
+          if grep -F -q 'could not compile' "$RUNNER_TEMP/brokers.txt"; then
+            exit 1
+          fi
+```
+
+`continue-on-error` і `|| true` не додавати.
+
+### Приймання
+
+Прогін без URL лишається червоним: код 101, 1 пройшов, 8 упали, 0 проігноровано, обидва речення `is not set` є, банера `could not compile` немає. Docker не стартує. Файл workflow після патча містить обидва речення і відмову на `could not compile`, і не містить голого `grep` лише за іменем змінної.
+
+### Ризики, які не реалізовувати
+
+- Лишити голі імена. Цитата `require_env` знову зробить зламану збірку зеленою.
+- Прибрати перевірку `could not compile`. Банер зламаної збірки знову зможе пройти повз речення.
+- Переписати теги, `send_udp` або перший крок `cargo test --locked`.
 
 ## Фаза I. Доказ, який не фарбує пропуск
+
+Повернуто рев’ю [NEEDS REFACTORING], 7/10. Відкрите доопрацювання — I.1. Решту цієї фази не переписувати, доки I.1 не прийняте.
 
 План: `.ai/plane_check.md`, фаза I. Джерело меж: `.ai/analize_check.md`, розділ «Доказ і випуск». Фази A–H і H.1 не переписувати. Фази J і K не відкривати. Виробничий MQTT, AMQP і SRT не змінювати. `tools/phase-13-linux.txt` і `tools/phase-13-abi.txt` не переписувати. Windows і `armeabi-v7a` пройденими не оголошувати. Живий Mosquitto, RabbitMQ і `srt-live-transmit` зеленими не називати.
 
