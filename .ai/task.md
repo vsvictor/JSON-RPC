@@ -2,7 +2,51 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Кроки 10, 11, 12, 13 і 14 не відкриті.
+Черга: крок 10. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Кроки 11, 12, 13 і 14 не відкриті.
+
+## Крок 10. Імена носіїв у config і FFI
+
+План: `.ai/plan_after_7.md`, крок 10. Фазу X не відкривати. Кроки 11–14 не відкривати. Кроки 1–9 не переробляти.
+
+Здача — рядкові таблиці покривають ті самі тридцять імен, що й `docs/TRANSPORTS.md`, кожне один раз і на свій варіант. `FfiTransportKind` і `TransportKind` лишаються двома типами. Вердикт у `.ai/result.md` пише рев’юер після здачі.
+
+### Суть
+
+`ProcessConfig::transport_name` і `ProcessConfig::transport_by_name` у `json-rpc-config` — одна таблиця в два боки. `kind_by_name` у `json-rpc-ffi/src/listen.rs` — окрема таблиця рядка на `json_rpc::TransportKind`. Свідок кроку 7 звіряє `MessageFlow` і лишається. Його макрос не є цими таблицями: підміна двох імен з одним потоком там досі зелена. Цей крок замикає виробничі рядки.
+
+`json-rpc-ffi` залежить лише від `json-rpc`. `json-rpc-config` залежить лише від `json-rpc`. Свідок config не кличе FFI. Свідок FFI не кличе config. Нового ребра немає.
+
+### Контракт
+
+Порядок варіантів і гілки `message_flow` лишаються. `docs/TRANSPORTS.md` лишається. `catalog_matches_transports_md` лишається і далі читає стовпець `MessageFlow`. Новий свідок читає лише клітинку імені. Стовпець потоку він не читає і `capabilities` не кличе.
+
+Імена в порядку таблиці, кожне один раз:
+
+`quic` → `Quic`, `tcp` → `Tcp`, `tls` → `Tls`, `ws-tcp` → `WebSocketTcp`, `ws-http1` → `WebSocketHttp1`, `ws-tls` → `WebSocketTls`, `ws-quic` → `WebSocketQuic`, `ws-http3` → `WebSocketHttp3`, `srt` → `Srt`, `ws-srt` → `WebSocketSrt`, `sctp` → `Sctp`, `ws-sctp` → `WebSocketSctp`, `mqtt` → `Mqtt`, `amqp` → `Amqp`, `ws-mqtt` → `WebSocketMqtt`, `ws-amqp` → `WebSocketAmqp`, `http1` → `Http1`, `http3` → `Http3`, `coap` → `Coap`, `ws-coap` → `WebSocketCoap`, `udp` → `Udp`, `rtp` → `Rtp`, `rudp` → `Rudp`, `udplite` → `UdpLite`, `dccp` → `Dccp`, `ws-udp` → `WebSocketUdp`, `ws-rtp` → `WebSocketRtp`, `ws-rudp` → `WebSocketRudp`, `ws-udplite` → `WebSocketUdpLite`, `ws-dccp` → `WebSocketDccp`.
+
+`transport_by_name` цього імені повертає цей варіант. `transport_name` цього варіанта повертає це ім’я. `kind_by_name` цього імені повертає той самий `json_rpc::TransportKind`. Порожній рядок і невідоме ім’я дають `None`. Підміна двох імен валить тест навіть тоді, коли обидва варіанти мають один `MessageFlow`. Звірка лише множини рядків прийманням не є.
+
+Поточні `match` уже тримають ці пари. Крок їх не переставляє. `kind_by_name` лишається приватною. Свідок FFI стоїть у модулі, який її бачить. Нового методу uniffi немає. `pub(crate)` дозволений лише коли інакше тест функцію не бачить.
+
+Нового крейта і нового ребра немає. `Cargo.toml` не змінюється.
+
+### Приймання
+
+Свідки локальні. Сокет не відкривається.
+
+- У `json-rpc-config` тридцять імен із таблиці проходять `transport_by_name` і назад через `transport_name`. Кожен варіант один раз.
+- У `json-rpc-ffi` ті самі тридцять імен проходять `kind_by_name` у ті самі варіанти. Кожен варіант один раз.
+- Порожній рядок і одне ім’я поза таблицею дають `None` в обох розборах.
+
+Лишається зеленим: `catalog_matches_transports_md`.
+
+`python3 tools/check-architecture.py` лишається на 20 крейтах. У графі немає ребра `json-rpc-ffi` → `json-rpc-config` і немає ребра `json-rpc-config` → `json-rpc-ffi`.
+
+`git diff` кроку не містить `idempotency.rs`, `RFCS.md`, `coap_udp.rs`, `coap.rs`, `sctp.rs`, `sctp_profile.rs`, `identity.rs`, `client_trust.rs`, `json-rpc-runtime`, `docs/TRANSPORTS.md`, workflow і `tools/phase-13-*.txt`.
+
+### Поза кроком
+
+Кроки 11–14 не відкриті. Фаза X не відкрита. Типи не зливаються. Гілки `message_flow` не змінюються. `native-roots`, `zero_rtt`, PEM коренів, замок файла, буфер Observe, збірка Block і `SCTP_EXPLICIT_EOR` на клієнті не з’являються.
 
 ## Крок 9. PEM коренів клієнта на шляху listen
 
