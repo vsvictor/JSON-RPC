@@ -2,7 +2,49 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 і 13 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Крок 14 не відкритий.
+Черга: крок 14. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 і 13 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита.
+
+## Крок 14. SCTP_EXPLICIT_EOR на клієнті і peel-off
+
+План: `.ai/plan_after_7.md`, крок 14. Фазу X не відкривати. Кроки 1–13 не переробляти.
+
+Здача — наявний `enable_explicit_eor` з’являється на сокеті клієнта і на fd після peel-off. Хелпер не переписується. Вердикт RFC 6458 лишається «частково». Вердикт у `.ai/result.md` пише рев’юер після здачі.
+
+### Суть
+
+`enable_explicit_eor` лишається двома гілками в `json-rpc-tcp/src/sctp_profile.rs`. На FreeBSD це `libc::SCTP_EXPLICIT_EOR` і значення `1`, відмова `setsockopt` ковтається. Поза FreeBSD тіло порожнє. `libc` лишається 0.2.191. Виклик до `listen` у `bind_with` і виклик після `set_nonblocking` у one-to-one `accept` лишаються.
+
+### Контракт
+
+`sctp_profile.rs` не змінюється. `enable_explicit_eor`, `set_int`, `tune_accepted_association` і `apply_options` не переписуються. Числа `130`, `27`, `0x1b` і `0x00000001b` не з’являються. `send_plain` і `sendmsg_parts` лишають `libc::MSG_EOR | libc::MSG_NOSIGNAL`.
+
+У `SctpStream::connect_with` файлу `json-rpc-tcp/src/sctp.rs` один виклик `enable_explicit_eor(socket.as_raw_fd())` стоїть після `set_nonblocking` і до `socket.connect`, ще до гілки one-to-many. Виклик без `?`: відмова `setsockopt` connect не валить. `connect_many` цей виклик не дублює. Не-unix `connect_with` виклику не отримує.
+
+`peel_owned` і `peel_owned_socket` ставлять той самий виклик на новий fd після `set_nonblocking` і до `tune_accepted_association`. Батьківський сокет виклик не отримує. Відмова `setsockopt` peel-off не валить. Не-unix `peel_off` виклику не отримує.
+
+У `RFCS.md` змінюється лише клауза `На сокеті клієнта опція не ставиться.` у двох клітинках RFC 6458: зведений рядок і рядок тіла. На її місці стоїть: Сокет клієнта до `connect` і fd після peel-off отримують те саме ім’я зі значенням `1`. Відмова `setsockopt` connect і peel-off не валить. Решта речення лишається: Linux без номера, `130` є `SCTP_ECN_SUPPORTED`, `send` передає `MSG_EOR`, `libc` 0.2.191 лише для FreeBSD, слухач до `listen`, відмова bind не валить, one-to-one `accept`, відмова accept не валить, прогін на macOS, Windows чи `armeabi-v7a` проходженням SCTP не називається. Обидві клітинки лишають «частково» і не отримують «відповідає». Дата `Дата читання — 2026-12-02` лишається. Інші рядки RFC не змінюються.
+
+Нового крейта і нового ребра немає. `Cargo.toml` не змінюється.
+
+### Приймання
+
+Свідок `explicit_eor_uses_the_libc_constant` лишається читанням джерела. Сокет не відкривається. Прогін на macOS проходженням SCTP не називається.
+
+Наявні перевірки лишаються: дві гілки хелпера, FreeBSD кличе `libc::SCTP_EXPLICIT_EOR` зі значенням `1`, інша гілка без `setsockopt` і без імені опції, `bind_with` кличе хелпер до `socket.listen`, не-unix `bind_with` і `accept` виклику не мають, one-to-one `accept` виклик має, `apply_options` і `tune_accepted_association` імені опції не містять, `send_plain` і `sendmsg_parts` містять `libc::MSG_EOR | libc::MSG_NOSIGNAL`, у джерелі немає `const SCTP_EXPLICIT_EOR` і немає `SCTP_EXPLICIT_EOR = 0x`.
+
+Свідок додає:
+
+- Unix `connect_with` містить `enable_explicit_eor` раніше за `socket.connect`. Інший `connect_with` виклику не містить. Жоден `connect_with` не містить сирого `SCTP_EXPLICIT_EOR`.
+- `peel_owned` і `peel_owned_socket` містять `enable_explicit_eor` після `set_nonblocking` і до `tune_accepted_association`. Обидва тіла без сирого `SCTP_EXPLICIT_EOR`.
+- Тіло гілки FreeBSD без літералів `130`, `27`, `0x1b` і `0x00000001b`.
+
+Архітектура лишається 20 крейтів.
+
+`git diff` кроку містить лише `json-rpc-tcp/src/sctp.rs` і `RFCS.md`. У ньому немає `sctp_profile.rs`, `idempotency.rs`, `coap.rs`, `coap_udp.rs`, `identity.rs`, `client_trust.rs`, `docs/TRANSPORTS.md`, workflow і `tools/phase-13-*.txt`.
+
+### Поза кроком
+
+Фаза X не відкрита. Вердикт не піднімається до «відповідає». Хелпер не переноситься в `tune_accepted_association` чи `apply_options`. Виклики до `listen` і після `accept` не зсуваються. `native-roots` і `zero_rtt` не вмикаються.
 
 ## Крок 13. Межа вже зібраного повтору
 
