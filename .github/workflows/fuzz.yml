@@ -1,0 +1,32 @@
+name: fuzz
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz 0.13.2
+        run: cargo install cargo-fuzz --version 0.13.2
+      - name: Fuzz decode_message
+        working-directory: json-rpc-server/fuzz
+        run: cargo +nightly fuzz run decode_message -- -max_total_time=60
+      - name: Fuzz structured_batch
+        working-directory: json-rpc-server/fuzz
+        run: cargo +nightly fuzz run structured_batch -- -max_total_time=60
+      - name: Fuzz tcp_framing
+        working-directory: json-rpc-server/fuzz
+        run: cargo +nightly fuzz run tcp_framing -- -max_total_time=60
+      - name: Fuzz http1_framing
+        working-directory: json-rpc-server/fuzz
+        run: cargo +nightly fuzz run http1_framing -- -max_total_time=60
+      - name: Fuzz websocket_messages
+        working-directory: json-rpc-server/fuzz
+        run: cargo +nightly fuzz run websocket_messages -- -max_total_time=60
+      - name: Fuzz quic_control
+        working-directory: json-rpc-server/fuzz
+        run: cargo +nightly fuzz run quic_control -- -max_total_time=60
