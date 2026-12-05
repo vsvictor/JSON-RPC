@@ -35,6 +35,7 @@ mod settings;
 mod stream;
 mod typed;
 
+pub use idempotency::IdempotencyFileError;
 pub use json_rpc_core::*;
 pub use json_rpc_macros::{FromSettings, rpc_api};
 pub use json_rpc_transport::{
@@ -312,6 +313,26 @@ impl RpcServer {
                 closed_hook: Mutex::new(None),
             }),
         }
+    }
+
+    /// Server with [`ServerLimits::default`] and `Stored` entries read from `path`.
+    ///
+    /// A missing or empty file in an existing directory is an empty cache and
+    /// is not created yet. The parent directory is not created. The environment
+    /// is not read.
+    ///
+    /// # Errors
+    ///
+    /// [`IdempotencyFileError::Corrupt`] when `version` is not 1, the document
+    /// does not decode, or an entry does not decode. [`IdempotencyFileError::Unavailable`]
+    /// when the path cannot be read. Either error leaves the target bytes unchanged.
+    pub fn with_idempotency_file(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, IdempotencyFileError> {
+        let cache = idempotency::Cache::load(path.as_ref())?;
+        let server = Self::new();
+        *lock(&server.state.idempotency) = cache;
+        Ok(server)
     }
 
     /// Empty builder. [`ServerDispatcherBuilder::build`] applies the limits.

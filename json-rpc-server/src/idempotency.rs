@@ -8,23 +8,55 @@
 //! `InFlight` is the single attempt. Waiters block on a oneshot outside the
 //! cache lock. Only that attempt number may become `Stored`. `finish` and
 //! `abandon` still run when the leader session is already gone.
+//!
+//! [`RpcServer::new`](crate::RpcServer::new) keeps the map in memory. A file
+//! is opened only by [`RpcServer::with_idempotency_file`](crate::RpcServer::with_idempotency_file).
+//! The file stores `Stored` entries as Unix milliseconds. `InFlight` and
+//! `connection_id` are not written.
 
 use std::{
     collections::HashMap,
-    time::{Duration, Instant},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::oneshot;
 
+use serde::{Deserialize, Serialize};
+
 use crate::IdempotencyKey;
 
-/// Entries kept for one session. Twice the 30 s typical request timeout.
+/// Twice the 30 s typical request timeout.
 const TTL: Duration = Duration::from_secs(60);
 const CAPACITY: usize = 1024;
+
+/// Why [`crate::RpcServer::with_idempotency_file`] did not return a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdempotencyFileError {
+    /// The document is not version 1, or an entry cannot be decoded.
+    Corrupt,
+    /// The path cannot be read. The target is left unchanged.
+    Unavailable,
+}
+
+impl std::fmt::Display for IdempotencyFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupt => formatter.write_str("idempotency file is corrupt"),
+            Self::Unavailable => formatter.write_str("idempotency file is not available"),
+        }
+    }
+}
+
+impl std::error::Error for IdempotencyFileError {}
 
 pub(crate) struct Cache {
     map: HashMap<IdempotencyKey, Slot>,
     next_attempt: u64,
+    file: Option<PathBuf>,
 }
 
 enum Slot {
@@ -68,7 +100,41 @@ impl Cache {
         Self {
             map: HashMap::new(),
             next_attempt: 1,
+            file: None,
         }
+    }
+
+    /// Loads `path` before any call. A missing or empty file stays uncreated.
+    pub(crate) fn load(path: &Path) -> Result<Self, IdempotencyFileError> {
+        let entries = read_entries(path)?;
+        let mut cache = Self::new();
+        cache.file = Some(path.to_path_buf());
+        let now_instant = Instant::now();
+        let now_wall = SystemTime::now();
+        for entry in entries {
+            let key = IdempotencyKey::try_from(entry.key.as_str())
+                .map_err(|_| IdempotencyFileError::Corrupt)?;
+            let stored_at = UNIX_EPOCH
+                .checked_add(Duration::from_millis(entry.stored_ms))
+                .ok_or(IdempotencyFileError::Corrupt)?;
+            let age = now_wall
+                .duration_since(stored_at)
+                .map_err(|_| IdempotencyFileError::Corrupt)?;
+            if age >= TTL {
+                continue;
+            }
+            let stored = now_instant.checked_sub(age).unwrap_or(now_instant);
+            cache.map.insert(
+                key,
+                Slot::Stored {
+                    method: entry.method,
+                    params: entry.params,
+                    stored,
+                    bytes: entry.body.into_bytes(),
+                },
+            );
+        }
+        Ok(cache)
     }
 
     pub(crate) fn begin(
@@ -99,7 +165,7 @@ impl Cache {
         params: Option<String>,
         now: Instant,
     ) -> Begin {
-        self.purge(now);
+        let purged = self.purge(now);
         let found = self.map.get(&key).map(|slot| match slot {
             Slot::InFlight {
                 method: stored_method,
@@ -126,21 +192,49 @@ impl Cache {
             }
         });
         match found {
-            Some(Found::SameStored(bytes)) => return Begin::Replay(bytes),
-            Some(Found::Other) => return Begin::Conflict,
+            Some(Found::SameStored(bytes)) => {
+                self.store_changed(purged);
+                Begin::Replay(bytes)
+            }
+            Some(Found::Other) => {
+                self.store_changed(purged);
+                Begin::Conflict
+            }
             Some(Found::SameFlight) => {
-                if let Some(Slot::InFlight { waiters, .. }) = self.map.get_mut(&key) {
+                let parked = if let Some(Slot::InFlight { waiters, .. }) = self.map.get_mut(&key) {
                     let (tx, rx) = oneshot::channel();
                     waiters.push(tx);
-                    return Begin::Wait(rx);
+                    Some(rx)
+                } else {
+                    None
+                };
+                if let Some(rx) = parked {
+                    self.store_changed(purged);
+                    Begin::Wait(rx)
+                } else {
+                    // The InFlight entry is gone. The key is free: `Lead`, or `Full`.
+                    self.lead(key, method, params, purged)
                 }
-                // The InFlight entry is gone. The key is free: `Lead`, or `Full`.
             }
-            None => {}
+            None => self.lead(key, method, params, purged),
         }
-        if !self.make_room() {
-            return Begin::Full;
-        }
+    }
+
+    fn lead(
+        &mut self,
+        key: IdempotencyKey,
+        method: String,
+        params: Option<String>,
+        purged: bool,
+    ) -> Begin {
+        let evicted = match self.make_room() {
+            Room::Full => {
+                self.store_changed(purged);
+                return Begin::Full;
+            }
+            Room::Evicted => true,
+            Room::Open => false,
+        };
         let attempt = self.next_attempt;
         self.next_attempt = self.next_attempt.wrapping_add(1);
         self.map.insert(
@@ -152,6 +246,8 @@ impl Cache {
                 waiters: Vec::new(),
             },
         );
+        // A new `InFlight` is not stored. A purge or an eviction already changed `Stored`.
+        self.store_changed(purged || evicted);
         Begin::Lead(attempt)
     }
 
@@ -205,6 +301,7 @@ impl Cache {
                 bytes,
             },
         );
+        self.persist();
         waiters
     }
 
@@ -238,17 +335,20 @@ impl Cache {
         )
     }
 
-    fn purge(&mut self, now: Instant) {
+    /// `true` when a `Stored` entry was removed. `InFlight` stays.
+    fn purge(&mut self, now: Instant) -> bool {
+        let before = self.map.len();
         self.map.retain(|_, slot| match slot {
             Slot::InFlight { .. } => true,
             Slot::Stored { stored, .. } => now.saturating_duration_since(*stored) < TTL,
         });
+        self.map.len() != before
     }
 
     /// Makes one free slot by dropping the oldest `Stored` entry.
-    fn make_room(&mut self) -> bool {
+    fn make_room(&mut self) -> Room {
         if self.map.len() < CAPACITY {
-            return true;
+            return Room::Open;
         }
         let oldest = self
             .map
@@ -262,10 +362,66 @@ impl Cache {
         match oldest {
             Some(oldest) => {
                 self.map.remove(&oldest);
-                true
+                Room::Evicted
             }
-            None => false,
+            None => Room::Full,
         }
+    }
+
+    fn store_changed(&self, changed: bool) {
+        if changed {
+            self.persist();
+        }
+    }
+
+    /// Writes `Stored` entries that are still inside the TTL. Disk errors stay here.
+    fn persist(&self) {
+        let Some(path) = &self.file else {
+            return;
+        };
+        let document = FileDocument {
+            version: 1,
+            entries: self.stored_entries(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&document) else {
+            return;
+        };
+        replace_file(path, &bytes);
+    }
+
+    fn stored_entries(&self) -> Vec<FileEntry> {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut entries = Vec::new();
+        for (key, slot) in &self.map {
+            let Slot::Stored {
+                method,
+                params,
+                stored,
+                bytes,
+            } = slot
+            else {
+                continue;
+            };
+            let age = now.saturating_duration_since(*stored);
+            if age >= TTL {
+                continue;
+            }
+            let Ok(body) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let Some(stored_ms) = wall_millis(wall, age) else {
+                continue;
+            };
+            entries.push(FileEntry {
+                key: key.as_str().to_owned(),
+                method: method.clone(),
+                params: params.clone(),
+                stored_ms,
+                body: body.to_owned(),
+            });
+        }
+        entries
     }
 }
 
@@ -279,6 +435,91 @@ enum Found {
     SameFlight,
     SameStored(Vec<u8>),
     Other,
+}
+
+enum Room {
+    Open,
+    Evicted,
+    Full,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileDocument {
+    version: u64,
+    entries: Vec<FileEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileEntry {
+    key: String,
+    method: String,
+    params: Option<String>,
+    stored_ms: u64,
+    body: String,
+}
+
+static TEMP_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+fn read_entries(path: &Path) -> Result<Vec<FileEntry>, IdempotencyFileError> {
+    if !parent_dir(path).is_dir() {
+        return Err(IdempotencyFileError::Unavailable);
+    }
+    match fs::read(path) {
+        Ok(bytes) if bytes.is_empty() => Ok(Vec::new()),
+        Ok(bytes) => decode_document(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(IdempotencyFileError::Unavailable),
+    }
+}
+
+fn decode_document(bytes: &[u8]) -> Result<Vec<FileEntry>, IdempotencyFileError> {
+    let document: FileDocument =
+        serde_json::from_slice(bytes).map_err(|_| IdempotencyFileError::Corrupt)?;
+    if document.version != 1 || document.entries.len() > CAPACITY {
+        return Err(IdempotencyFileError::Corrupt);
+    }
+    Ok(document.entries)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn wall_millis(wall: SystemTime, age: Duration) -> Option<u64> {
+    let stored_at = wall.checked_sub(age)?;
+    let millis = stored_at.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    u64::try_from(millis).ok()
+}
+
+/// Replaces `path` only after the temp file is fully written. A failed write
+/// leaves the previous target in place.
+fn replace_file(path: &Path, bytes: &[u8]) {
+    let token = TEMP_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let temp = parent_dir(path).join(format!(".idempotency-{}.{token}.tmp", std::process::id()));
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    if file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .is_err()
+    {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return;
+    }
+    drop(file);
+    if fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+    }
 }
 
 #[cfg(test)]

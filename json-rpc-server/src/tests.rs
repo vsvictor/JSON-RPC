@@ -1,9 +1,11 @@
 use std::{
+    fs,
+    path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use schemars::JsonSchema;
@@ -679,12 +681,16 @@ async fn bad_notification_params_stay_silent_and_a_call_still_fails() {
 }
 
 async fn session_response(server: &RpcServer, context: &TransportContext, body: &[u8]) -> Value {
+    value_of(&session_bytes(server, context, body).await)
+}
+
+async fn session_bytes(server: &RpcServer, context: &TransportContext, body: &[u8]) -> Vec<u8> {
     let (egress, _frames) = Egress::channel(4);
-    let bytes = SessionProtocol::on_message(server, body, &egress, context)
+    SessionProtocol::on_message(server, body, &egress, context)
         .await
         .expect("session")
-        .expect("response");
-    value_of(&bytes)
+        .expect("response")
+        .to_vec()
 }
 
 #[tokio::test]
@@ -1971,8 +1977,7 @@ const SAME_ID_2: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1}
 const SAME_ID_4: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":4,"options":{"idempotencyKey":"retry-1"}}"#;
 const OTHER_BODY: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":2},"id":3,"options":{"idempotencyKey":"retry-1"}}"#;
 
-fn counting_charge(calls: Arc<AtomicUsize>) -> RpcServer {
-    let server = RpcServer::new();
+fn bind_charge(server: &RpcServer, calls: Arc<AtomicUsize>) {
     server.enable_dialect_3();
     server
         .register("charge", move |_params| {
@@ -1983,6 +1988,11 @@ fn counting_charge(calls: Arc<AtomicUsize>) -> RpcServer {
             }
         })
         .unwrap();
+}
+
+fn counting_charge(calls: Arc<AtomicUsize>) -> RpcServer {
+    let server = RpcServer::new();
+    bind_charge(&server, calls);
     server
 }
 
@@ -2184,4 +2194,149 @@ async fn dropped_leader_wakes_lost_and_the_next_call_runs() {
     assert_eq!(again["result"], "leader");
     assert_eq!(again["id"], 4);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "json-rpc-idempotency-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        let scratch = Self(dir);
+        fs::create_dir_all(&scratch.0).expect("scratch dir");
+        scratch
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn default_server_does_not_share_a_file() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first = RpcServer::new();
+    let second = RpcServer::new();
+    bind_charge(&first, Arc::clone(&calls));
+    bind_charge(&second, Arc::clone(&calls));
+    let first_ctx = context("conn-a");
+    let second_ctx = context("conn-b");
+    first.session_opened(&first_ctx);
+    second.session_opened(&second_ctx);
+    let left = session_response(&first, &first_ctx, SAME_ID_1).await;
+    let right = session_response(&second, &second_ctx, SAME_ID_1).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(left["result"]["n"], 1);
+    assert_eq!(right["result"]["n"], 2);
+}
+
+#[tokio::test]
+async fn second_server_replays_from_the_file() {
+    let scratch = Scratch::new();
+    let path = scratch.join("cache.json");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first = RpcServer::with_idempotency_file(&path).expect("first server");
+    assert!(!path.exists());
+    bind_charge(&first, Arc::clone(&calls));
+    let ctx = context("file-conn-marker");
+    first.session_opened(&ctx);
+    let stored = session_bytes(&first, &ctx, SAME_ID_1).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(path.is_file());
+    drop(first);
+
+    let text = fs::read_to_string(&path).expect("idempotency file");
+    assert!(!text.contains("connection_id"));
+    assert!(!text.contains("file-conn-marker"));
+
+    let replay_calls = Arc::new(AtomicUsize::new(0));
+    let second = RpcServer::with_idempotency_file(&path).expect("second server");
+    bind_charge(&second, Arc::clone(&replay_calls));
+    let next = context("conn-next");
+    second.session_opened(&next);
+    let replay = session_bytes(&second, &next, SAME_ID_2).await;
+    assert_eq!(replay, stored);
+    assert_eq!(value_of(&replay)["id"], 1);
+    assert_eq!(replay_calls.load(Ordering::SeqCst), 0);
+    let conflict = session_response(&second, &next, OTHER_BODY).await;
+    assert_eq!(conflict["error"]["code"], -32602);
+    assert_eq!(conflict["error"]["data"]["reason"], "idempotency_conflict");
+    assert_eq!(replay_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn corrupt_idempotency_file_is_rejected() {
+    let scratch = Scratch::new();
+    let path = scratch.join("cache.json");
+    let bytes = b"{not-json secret-body retry-1";
+    fs::write(&path, bytes).expect("write");
+    let Err(error) = RpcServer::with_idempotency_file(&path) else {
+        panic!("corrupt file returned a server");
+    };
+    let text = error.to_string();
+    assert_eq!(text, "idempotency file is corrupt");
+    assert!(!text.contains("secret-body"));
+    assert!(!text.contains("retry-1"));
+    assert_eq!(fs::read(&path).expect("still there"), bytes);
+}
+
+#[tokio::test]
+async fn expired_file_entry_runs_again() {
+    let scratch = Scratch::new();
+    let path = scratch.join("cache.json");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    let now_ms = u64::try_from(now_ms).expect("millis");
+    let fresh_body = r#"{"jsonrpc":"3.0","id":8,"result":{"kept":true}}"#;
+    let expired_body = r#"{"jsonrpc":"3.0","id":7,"result":{"n":9}}"#;
+    let document = json!({
+        "version": 1,
+        "entries": [
+            {
+                "key": "retry-old",
+                "method": "charge",
+                "params": r#"{"a":1}"#,
+                "stored_ms": now_ms.saturating_sub(60_000),
+                "body": expired_body,
+            },
+            {
+                "key": "retry-fresh",
+                "method": "charge",
+                "params": r#"{"a":1}"#,
+                "stored_ms": now_ms.saturating_sub(1_000),
+                "body": fresh_body,
+            }
+        ]
+    });
+    fs::write(&path, serde_json::to_vec(&document).expect("document")).expect("write");
+    let server = RpcServer::with_idempotency_file(&path).expect("server");
+    let calls = Arc::new(AtomicUsize::new(0));
+    bind_charge(&server, Arc::clone(&calls));
+    let ctx = context("conn-age");
+    server.session_opened(&ctx);
+    let fresh = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2,"options":{"idempotencyKey":"retry-fresh"}}"#;
+    let old = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":1,"options":{"idempotencyKey":"retry-old"}}"#;
+    let replay = session_bytes(&server, &ctx, fresh).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(replay, fresh_body.as_bytes());
+    let ran = session_bytes(&server, &ctx, old).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(value_of(&ran)["id"], 1);
+    assert_ne!(ran, expired_body.as_bytes());
 }
