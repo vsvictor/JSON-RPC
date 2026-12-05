@@ -2,7 +2,61 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 і 12 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Кроки 13 і 14 не відкриті.
+Черга: крок 13. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 і 12 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W і Y прийняті. Фаза X не відкрита. Крок 14 не відкритий.
+
+## Крок 13. Межа вже зібраного повтору
+
+План: `.ai/plan_after_7.md`, крок 13. Фазу X не відкривати. Крок 14 не відкривати. Кроки 1–12 не переробляти.
+
+Здача — свідок фіксує вже зібраний повтор CON за RFC 7252 §4.8. Логіка повтору і кеш не переписуються. Вердикт RFC 7252 лишається «частково». Вердикт у `.ai/result.md` пише рев’юер після здачі.
+
+### Суть
+
+`ACK_TIMEOUT` лишається 2 с. `MAX_RETRANSMIT` лишається 4. `MAX_LATENCY` лишається 100 с. `retransmit_delay` лишається: draw `0` дає `ACK_TIMEOUT`, draw `DRAW_SCALE` дає `ACK_TIMEOUT * 3/2`, кожен уже надісланий повтор подвоює паузу, `retransmits_sent` 5 повертає `None`. `exchange_lifetime` лишається 247 с. Серверний `Cache` лишається за `message_id`. Повтор того самого CON віддає збережені байти і не кличе диспетчер удруге.
+
+### Контракт
+
+`retransmit_delay`, `exchange_lifetime`, `production_draw`, `Cache`, `exchange_packet`, `run` і `drive_stream` не переписуються. `ACK_TIMEOUT`, `MAX_RETRANSMIT`, `MAX_LATENCY`, `DRAW_SCALE`, `CACHE_CAP` і `MAX_PACKET` лишаються. Ключ кешу лишається `message_id`. Адреса peer у ключ не входить.
+
+Новий свідок `production_constants_match_section_4_8` у `mod tests` файлу `json-rpc-iot/src/coap_udp.rs` кличе наявні функції і не спить:
+
+- `ACK_TIMEOUT` дорівнює 2 с.
+- `MAX_RETRANSMIT` дорівнює 4.
+- `MAX_LATENCY` дорівнює 100 с.
+- `retransmit_delay(ACK_TIMEOUT, 0, 0)` дорівнює 2 с.
+- `retransmit_delay(ACK_TIMEOUT, DRAW_SCALE, 0)` дорівнює 3 с.
+- `retransmit_delay(ACK_TIMEOUT, 0, 1)` дорівнює 4 с.
+- `retransmit_delay(ACK_TIMEOUT, 0, 2)` дорівнює 8 с.
+- `retransmit_delay(ACK_TIMEOUT, 0, 3)` дорівнює 16 с.
+- `retransmit_delay(ACK_TIMEOUT, 0, 4)` дорівнює 32 с.
+- `retransmit_delay(ACK_TIMEOUT, 0, 5)` є `None`.
+- `exchange_lifetime()` дорівнює 247 с.
+
+Підставлений інтервал замість `ACK_TIMEOUT` цим свідком не є. Свідок сокет не відкриває.
+
+`repeated_message_id_reuses_the_body` лишається: той самий CON на `127.0.0.1:0` повертає ті самі байти, а лічильник обробника лишається 1. `schedule_doubles_and_stops_after_the_fourth_retransmit` лишається.
+
+`RFCS.md` не змінюється. Обидві клітинки RFC 7252 лишають «частково» і наявне речення про §4.8. «Відповідає» не з’являється. Дата `Дата читання — 2026-12-02` лишається. Рядки RFC 7959 і RFC 7641 не змінюються.
+
+Нових методів CoAP, multicast і `.well-known/core` немає. DTLS на `serve_coap` не з’являється. `coap.rs` і `coap_dtls.rs` не змінюються. `ws-coap` лишається `WSU2`. Буфер Observe і збірка Block не переробляються.
+
+Нового крейта і нового ребра немає. `Cargo.toml` не змінюється.
+
+### Приймання
+
+Свідки в `json-rpc-iot`. Публічний сокет не відкривається. Живий пристрій зеленим не називається. Свідок констант не спить 2 с і не спить 247 с. Loopback `127.0.0.1:0` лишається лише в уже наявному `repeated_message_id_reuses_the_body`.
+
+- `production_constants_match_section_4_8`
+- `schedule_doubles_and_stops_after_the_fourth_retransmit`
+- `repeated_message_id_reuses_the_body`
+
+Архітектура лишається 20 крейтів.
+
+`git diff` кроку не містить рядків поза `mod tests` у `coap_udp.rs`, і не містить `RFCS.md`, `coap.rs`, `coap_dtls.rs`, `idempotency.rs`, `sctp.rs`, `sctp_profile.rs`, `identity.rs`, `client_trust.rs`, `docs/TRANSPORTS.md`, workflow і `tools/phase-13-*.txt`.
+
+### Поза кроком
+
+Крок 14 не відкритий. Фаза X не відкрита. Вердикт не піднімається до «відповідає». Ключ кешу не стає парою з адресою peer. Годинник тесту в `Cache` не з’являється. `SCTP_EXPLICIT_EOR` на клієнті не з’являється. `native-roots` і `zero_rtt` не вмикаються.
 
 ## Крок 12. Окрема збірка Block на token
 
