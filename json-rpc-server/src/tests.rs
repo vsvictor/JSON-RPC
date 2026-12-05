@@ -2344,6 +2344,20 @@ impl Drop for Scratch {
 }
 
 #[tokio::test]
+async fn new_does_not_create_an_idempotency_file() {
+    let scratch = Scratch::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::new();
+    bind_charge(&server, Arc::clone(&calls));
+    let ctx = context("conn-mem");
+    server.session_opened(&ctx);
+    let response = session_bytes(&server, &ctx, SAME_ID_1).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(value_of(&response)["result"]["n"], 1);
+    assert!(fs::read_dir(&scratch.0).unwrap().next().is_none());
+}
+
+#[tokio::test]
 async fn default_server_does_not_share_a_file() {
     let calls = Arc::new(AtomicUsize::new(0));
     let first = RpcServer::new();
@@ -2409,6 +2423,58 @@ async fn corrupt_idempotency_file_is_rejected() {
     assert!(!text.contains("secret-body"));
     assert!(!text.contains("retry-1"));
     assert_eq!(fs::read(&path).expect("still there"), bytes);
+}
+
+#[test]
+fn handler_runs_while_the_file_lock_is_held() {
+    let scratch = Scratch::new();
+    let path = scratch.join("cache.json");
+    let seed = br#"{"version":1,"entries":[]}"#;
+    fs::write(&path, seed).expect("seed");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::with_idempotency_file(&path).expect("server");
+    bind_charge(&server, Arc::clone(&calls));
+    let ctx = context("conn-lock");
+    server.session_opened(&ctx);
+    let hold = super::idempotency::hold_idempotency_lock(&path).expect("lock");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_server = server.clone();
+    let worker_ctx = ctx.clone();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let bytes = runtime.block_on(session_bytes(&worker_server, &worker_ctx, SAME_ID_1));
+        tx.send(bytes).expect("send");
+    });
+    let start = std::time::Instant::now();
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "handler did not run"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let watch = std::time::Instant::now();
+    while watch.elapsed() < Duration::from_millis(200) {
+        assert_eq!(fs::read(&path).expect("target"), seed);
+        assert!(
+            rx.try_recv().is_err(),
+            "write finished while the lock was held"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(hold);
+    let bytes = rx.recv_timeout(Duration::from_secs(2)).expect("stored");
+    worker.join().expect("worker");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let written = fs::read(&path).expect("written");
+    assert_ne!(written, seed);
+    let text = String::from_utf8(written).expect("utf8");
+    assert!(!text.contains("conn-lock"));
+    assert!(!text.contains("connection_id"));
+    assert_eq!(value_of(&bytes)["result"]["n"], 1);
 }
 
 #[tokio::test]

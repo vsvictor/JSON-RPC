@@ -13,6 +13,11 @@
 //! is opened only by [`RpcServer::with_idempotency_file`](crate::RpcServer::with_idempotency_file).
 //! The file stores `Stored` entries as Unix milliseconds. `InFlight` and
 //! `connection_id` are not written.
+//!
+//! A read and a replace take an advisory operating-system lock on a sidecar in
+//! the same directory. `rename` does not replace that sidecar, so the lock
+//! outlives the target inode. The handler does not run while the lock is held.
+//! The cache mutex is taken first; the sidecar lock is taken after it.
 
 use std::{
     collections::HashMap,
@@ -38,7 +43,8 @@ const CAPACITY: usize = 1024;
 pub enum IdempotencyFileError {
     /// The document is not version 1, or an entry cannot be decoded.
     Corrupt,
-    /// The path cannot be read. The target is left unchanged.
+    /// The path cannot be read, or the sidecar lock was refused.
+    /// The target is left unchanged.
     Unavailable,
 }
 
@@ -105,7 +111,11 @@ impl Cache {
     }
 
     /// Loads `path` before any call. A missing or empty file stays uncreated.
+    ///
+    /// The sidecar lock is held only while the target is read, and it is
+    /// released before this returns. A lock refusal leaves the target untouched.
     pub(crate) fn load(path: &Path) -> Result<Self, IdempotencyFileError> {
+        let _lock = FileLock::acquire(path)?;
         let entries = read_entries(path)?;
         let mut cache = Self::new();
         cache.file = Some(path.to_path_buf());
@@ -375,6 +385,9 @@ impl Cache {
     }
 
     /// Writes `Stored` entries that are still inside the TTL. Disk errors stay here.
+    ///
+    /// The caller already holds the cache mutex. The sidecar lock is taken
+    /// inside [`replace_file`] and dropped before this returns.
     fn persist(&self) {
         let Some(path) = &self.file else {
             return;
@@ -494,9 +507,57 @@ fn wall_millis(wall: SystemTime, age: Duration) -> Option<u64> {
     u64::try_from(millis).ok()
 }
 
+/// Advisory lock on a sidecar `rename` does not replace.
+///
+/// Callers that also hold the cache mutex take that mutex first.
+struct FileLock {
+    file: fs::File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> Result<Self, IdempotencyFileError> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(lock_path(path))
+            .map_err(|_| IdempotencyFileError::Unavailable)?;
+        file.lock()
+            .map_err(|_| IdempotencyFileError::Unavailable)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or(std::ffi::OsStr::new("idempotency")));
+    name.push(".lock");
+    parent_dir(path).join(name)
+}
+
+#[cfg(test)]
+pub(crate) fn hold_idempotency_lock(
+    path: &Path,
+) -> Result<impl Drop + Send, IdempotencyFileError> {
+    FileLock::acquire(path)
+}
+
 /// Replaces `path` only after the temp file is fully written. A failed write
-/// leaves the previous target in place.
+/// removes that temp file and leaves the previous target in place.
+///
+/// The sidecar lock is taken before the temp file is created and held through
+/// `rename` or the failed write. A lock refusal does not create, replace, or
+/// delete the target.
 fn replace_file(path: &Path, bytes: &[u8]) {
+    let Ok(_lock) = FileLock::acquire(path) else {
+        return;
+    };
     let token = TEMP_TOKEN.fetch_add(1, Ordering::Relaxed);
     let temp = parent_dir(path).join(format!(".idempotency-{}.{token}.tmp", std::process::id()));
     let mut file = match fs::OpenOptions::new()
@@ -524,6 +585,8 @@ fn replace_file(path: &Path, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::atomic::AtomicBool, thread};
+
     use super::*;
 
     fn key(text: &str) -> IdempotencyKey {
@@ -665,5 +728,141 @@ mod tests {
         ) else {
             panic!("in flight was purged");
         };
+    }
+
+    #[test]
+    fn memory_cache_does_not_create_a_file() {
+        let dir = ScratchDir::new();
+        let mut cache = Cache::new();
+        assert!(cache.file.is_none());
+        let stored = key("retry-1");
+        let Begin::Lead(attempt) =
+            cache.begin(stored.clone(), "charge".into(), Some("{}".into()))
+        else {
+            panic!("lead");
+        };
+        cache.finish(&stored, attempt, b"body".to_vec());
+        assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn load_releases_the_lock_before_it_returns() {
+        let dir = ScratchDir::new();
+        let path = dir.join("cache.json");
+        let seed = br#"{"version":1,"entries":[]}"#;
+        fs::write(&path, seed).unwrap();
+        let cache = Cache::load(&path).expect("load");
+        assert!(cache.file.is_some());
+        let sidecar = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path(&path))
+            .expect("sidecar");
+        sidecar.try_lock().expect("load released the sidecar");
+        assert_eq!(fs::read(&path).unwrap(), seed);
+    }
+
+    #[test]
+    fn a_refused_lock_does_not_change_the_target() {
+        let dir = ScratchDir::new();
+        let path = dir.join("cache.json");
+        let original = b"{not-json";
+        fs::write(&path, original).unwrap();
+        fs::create_dir(lock_path(&path)).unwrap();
+        let Err(error) = Cache::load(&path) else {
+            panic!("refused");
+        };
+        assert_eq!(error, IdempotencyFileError::Unavailable);
+        assert_eq!(error.to_string(), "idempotency file is not available");
+        assert!(!error.to_string().contains("retry-1"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        replace_file(&path, b"new");
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let missing = dir.join("missing.json");
+        fs::create_dir(lock_path(&missing)).unwrap();
+        assert!(matches!(
+            Cache::load(&missing),
+            Err(IdempotencyFileError::Unavailable)
+        ));
+        assert!(!missing.exists());
+        replace_file(&missing, b"new");
+        assert!(!missing.exists());
+        assert!(temp_names(&dir).is_empty());
+    }
+
+    #[test]
+    fn replace_waits_until_the_sidecar_lock_is_released() {
+        let dir = ScratchDir::new();
+        let path = dir.join("cache.json");
+        fs::write(&path, b"old").unwrap();
+        let held = FileLock::acquire(&path).expect("hold");
+        let writing = path.clone();
+        let entered = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                entered.store(true, Ordering::SeqCst);
+                replace_file(&writing, b"new");
+            });
+            let start = Instant::now();
+            while !entered.load(Ordering::SeqCst) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "writer did not start"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let watch = Instant::now();
+            while watch.elapsed() < Duration::from_millis(200) {
+                assert_eq!(fs::read(&path).unwrap(), b"old");
+                assert!(!worker.is_finished());
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(temp_names(&dir).is_empty());
+            drop(held);
+            worker.join().unwrap();
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(lock_path(&path).is_file());
+    }
+
+    fn temp_names(dir: &ScratchDir) -> Vec<std::ffi::OsString> {
+        fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_string_lossy()
+                    .ends_with(".tmp")
+                    .then_some(name)
+            })
+            .collect()
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            let n = TEMP_TOKEN.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "json-rpc-idem-lock-{}-{nanos}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("scratch");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }

@@ -319,13 +319,15 @@ impl RpcServer {
     ///
     /// A missing or empty file in an existing directory is an empty cache and
     /// is not created yet. The parent directory is not created. The environment
-    /// is not read.
+    /// is not read. The read holds an advisory lock on a sidecar in the same
+    /// directory and releases that lock before this returns.
     ///
     /// # Errors
     ///
     /// [`IdempotencyFileError::Corrupt`] when `version` is not 1, the document
     /// does not decode, or an entry does not decode. [`IdempotencyFileError::Unavailable`]
-    /// when the path cannot be read. Either error leaves the target bytes unchanged.
+    /// when the path cannot be read or the sidecar lock is refused. Either error
+    /// leaves the target bytes unchanged.
     pub fn with_idempotency_file(
         path: impl AsRef<std::path::Path>,
     ) -> Result<Self, IdempotencyFileError> {
