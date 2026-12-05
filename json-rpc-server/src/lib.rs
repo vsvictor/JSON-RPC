@@ -1286,9 +1286,16 @@ impl JsonRpcProtocol for RpcServer {
         context: &'a TransportContext,
     ) -> ProtocolFuture<'a> {
         let scope = self.scope_for(context);
-        // A fresh namespace for this call. `on_session` is what passes
-        // `connection_id`, so two unary HTTP posts do not share the cache.
-        Box::pin(async move { self.dispatch(input, scope, None).await.map(Bytes::from) })
+        // Unary POST shares the session cache only for `http1` and `http3`.
+        // `connection_id` only checks that this session exists. It is not part
+        // of the key. `coap`, `ws-coap`, `test`, and every other transport stay
+        // outside the cache.
+        let cache_id = if context.transport == "http1" || context.transport == "http3" {
+            Some(context.connection_id.clone())
+        } else {
+            None
+        };
+        Box::pin(async move { self.dispatch(input, scope, cache_id).await.map(Bytes::from) })
     }
 
     fn try_admit(&self) -> Option<json_rpc_transport::AssociationPermit> {

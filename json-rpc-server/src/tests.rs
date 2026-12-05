@@ -1976,6 +1976,7 @@ const SAME_ID_1: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1}
 const SAME_ID_2: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2,"options":{"idempotencyKey":"retry-1"}}"#;
 const SAME_ID_4: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":4,"options":{"idempotencyKey":"retry-1"}}"#;
 const OTHER_BODY: &[u8] = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":2},"id":3,"options":{"idempotencyKey":"retry-1"}}"#;
+const V2_WITH_OPTIONS: &[u8] = br#"{"jsonrpc":"2.0","method":"charge","params":{"a":1},"id":9,"options":{"idempotencyKey":"retry-1"}}"#;
 
 fn bind_charge(server: &RpcServer, calls: Arc<AtomicUsize>) {
     server.enable_dialect_3();
@@ -1994,6 +1995,21 @@ fn counting_charge(calls: Arc<AtomicUsize>) -> RpcServer {
     let server = RpcServer::new();
     bind_charge(&server, calls);
     server
+}
+
+fn http_context(transport: &str, id: &str) -> TransportContext {
+    TransportContext {
+        transport: transport.to_owned(),
+        connection_id: id.to_owned(),
+    }
+}
+
+async fn unary_body(server: &RpcServer, context: &TransportContext, body: &[u8]) -> Vec<u8> {
+    server
+        .handle_message_with_context(body, context)
+        .await
+        .expect("unary response")
+        .to_vec()
 }
 
 fn gating_charge(calls: Arc<AtomicUsize>, gate: tokio::sync::watch::Receiver<bool>) -> RpcServer {
@@ -2091,6 +2107,107 @@ async fn handle_bytes_does_not_share_the_cache() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(first["result"]["n"], 1);
     assert_eq!(second["result"]["n"], 2);
+}
+
+#[tokio::test]
+async fn unary_http_repeat_returns_the_stored_bytes() {
+    for transport in ["http1", "http3"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = counting_charge(Arc::clone(&calls));
+        let ctx = http_context(transport, "conn-a");
+        server.session_opened(&ctx);
+        let first = unary_body(&server, &ctx, SAME_ID_1).await;
+        let second = unary_body(&server, &ctx, SAME_ID_2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{transport}");
+        assert_eq!(second, first, "{transport}");
+        assert_eq!(value_of(&first)["id"], 1, "{transport}");
+    }
+}
+
+#[tokio::test]
+async fn unary_http_two_connections_share_one_execution() {
+    for transport in ["http1", "http3"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = counting_charge(Arc::clone(&calls));
+        let first_ctx = http_context(transport, "conn-a");
+        let second_ctx = http_context(transport, "conn-b");
+        server.session_opened(&first_ctx);
+        server.session_opened(&second_ctx);
+        let first = unary_body(&server, &first_ctx, SAME_ID_1).await;
+        let second = unary_body(&server, &second_ctx, SAME_ID_2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{transport}");
+        assert_eq!(second, first, "{transport}");
+        assert_eq!(value_of(&first)["id"], 1, "{transport}");
+    }
+}
+
+#[tokio::test]
+async fn unary_http_other_params_is_conflict() {
+    for transport in ["http1", "http3"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = counting_charge(Arc::clone(&calls));
+        let ctx = http_context(transport, "conn-a");
+        server.session_opened(&ctx);
+        let _first = unary_body(&server, &ctx, SAME_ID_1).await;
+        let conflict = value_of(&unary_body(&server, &ctx, OTHER_BODY).await);
+        assert_eq!(conflict["error"]["code"], -32602, "{transport}");
+        assert_eq!(
+            conflict["error"]["data"]["reason"],
+            "idempotency_conflict",
+            "{transport}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{transport}");
+    }
+}
+
+#[tokio::test]
+async fn unary_http_without_session_runs_the_handler_twice() {
+    for transport in ["http1", "http3"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = counting_charge(Arc::clone(&calls));
+        let ctx = http_context(transport, "conn-a");
+        let first = value_of(&unary_body(&server, &ctx, SAME_ID_1).await);
+        let second = value_of(&unary_body(&server, &ctx, SAME_ID_2).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{transport}");
+        assert_eq!(first["result"]["n"], 1, "{transport}");
+        assert_eq!(second["result"]["n"], 2, "{transport}");
+        server.session_opened(&ctx);
+        let opened = value_of(&unary_body(&server, &ctx, SAME_ID_4).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "{transport}");
+        assert_eq!(opened["result"]["n"], 3, "{transport}");
+        assert_eq!(opened["id"], 4, "{transport}");
+    }
+}
+
+#[tokio::test]
+async fn unary_coap_open_session_does_not_use_the_cache() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = counting_charge(Arc::clone(&calls));
+    let ctx = http_context("coap", "conn-a");
+    server.session_opened(&ctx);
+    let first = value_of(&unary_body(&server, &ctx, SAME_ID_1).await);
+    let second = value_of(&unary_body(&server, &ctx, SAME_ID_2).await);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(first["result"]["n"], 1);
+    assert_eq!(second["result"]["n"], 2);
+}
+
+#[tokio::test]
+async fn unary_http_v2_options_is_not_stored() {
+    for transport in ["http1", "http3"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = counting_charge(Arc::clone(&calls));
+        let ctx = http_context(transport, "conn-a");
+        server.session_opened(&ctx);
+        let rejected = value_of(&unary_body(&server, &ctx, V2_WITH_OPTIONS).await);
+        assert_eq!(rejected["error"]["code"], -32600, "{transport}");
+        assert!(rejected.get("result").is_none(), "{transport}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{transport}");
+        let fresh = value_of(&unary_body(&server, &ctx, SAME_ID_1).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{transport}");
+        assert_eq!(fresh["result"]["n"], 1, "{transport}");
+        assert_eq!(fresh["id"], 1, "{transport}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
