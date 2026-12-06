@@ -32,6 +32,7 @@ mod idempotency;
 mod observe;
 mod plugin;
 mod rate;
+mod sdp;
 mod settings;
 mod stream;
 mod typed;
@@ -425,11 +426,12 @@ impl RpcServer {
         self
     }
 
-    /// Sorted callable names, including `rpc.list_methods` and `rpc.negotiate`.
+    /// Sorted callable names, including `rpc.list_methods`, `rpc.negotiate`, and `rpc.sdp`.
     pub fn method_names(&self) -> Vec<String> {
         let mut names: Vec<_> = read(&self.state.methods).keys().cloned().collect();
         names.push("rpc.list_methods".to_owned());
         names.push("rpc.negotiate".to_owned());
+        names.push("rpc.sdp".to_owned());
         names.sort();
         names
     }
@@ -583,7 +585,7 @@ impl RpcServer {
     ///
     /// The new name is checked before the target: `rpc.` is reserved even when
     /// `target` is missing, then a duplicate name, then an unknown target.
-    /// Built-in `rpc.list_methods` and `rpc.negotiate` are not targets.
+    /// Built-in `rpc.list_methods`, `rpc.negotiate`, and `rpc.sdp` are not targets.
     /// A schema already stored for `target` is copied. A later
     /// [`Self::document_method`] on `target` does not replace that copy.
     ///
@@ -861,7 +863,8 @@ impl RpcServer {
         let params = match params_value(request.params.as_ref()) {
             Ok(params) => params,
             Err(_)
-                if trace.method == "rpc.list_methods" && raw_json_null(request.params.as_ref()) =>
+                if (trace.method == "rpc.list_methods" || trace.method == "rpc.sdp")
+                    && raw_json_null(request.params.as_ref()) =>
             {
                 Value::Null
             }
@@ -1038,6 +1041,7 @@ impl RpcServer {
     fn contains_method(&self, method: &str) -> bool {
         method == "rpc.list_methods"
             || method == "rpc.negotiate"
+            || method == "rpc.sdp"
             || read(&self.state.methods).contains_key(method)
     }
 
@@ -1055,6 +1059,14 @@ impl RpcServer {
         if method == "rpc.list_methods" {
             let _active = self.track_call();
             let outcome = self.list_methods(params);
+            if outcome.is_err() {
+                self.state.metrics.record_error();
+            }
+            return outcome;
+        }
+        if method == "rpc.sdp" {
+            let _active = self.track_call();
+            let outcome = sdp::call(params);
             if outcome.is_err() {
                 self.state.metrics.record_error();
             }
