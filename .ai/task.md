@@ -2,7 +2,76 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 14 плану `.ai/plane_other.md` прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12 і 13 плану прийняті. Кроки 15 і 16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 15 плану не відкритий.
+Черга має відкритий крок 15 плану `.ai/plane_other.md`. Крок 14 плану прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану прийняті. Крок 16 плану не відкритий. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 16 плану не відкритий.
+
+## Крок 15 плану `.ai/plane_other.md`. Публікація форків
+
+План: `.ai/plane_other.md`, крок 15. Нумерація цього кроку не є кроком 15 черги. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану не переробляти. Крок 16 плану не відкривати.
+
+### Суть
+
+Workspace лишається `publish = false`. Версія workspace лишається `0.1.0`. Path-патч лишається. `cargo publish` цей крок не викликає. Токен реєстру цей крок не читає і не пише.
+
+Обидві умови плану для заміни path-патча цим кроком не виконані. Ім’я `quinn-proto` на crates.io зайняте версією `0.11.19` репозиторію `https://github.com/quinn-rs/quinn`. Ім’я `tstrans-srt-sys` зайняте; найновіша версія на зрізі `2026-12-06` є `0.10.0`, а публікація цього імені прив’язана до `aklofas/ts-transformer`. Реєстрова версія `quinn-proto` є upstream, не латкою цього дерева. Заміна path-патча на неї зніме прийняті латки кроків 2, 9, 10 і 11. `NOTICE` кроку 16 у дереві немає, тож `tstrans-srt-sys` із тією декларацією цей крок не публікує.
+
+Єдиний новий файл — `docs/crates-publication.md`. Перше речення файлу англійською: `This text has not been submitted to crates.io.` Слова «зареєстровано» у файлі немає. Слів `has been published` немає.
+
+### Імена
+
+Файл називає зріз реєстру, який кодер читає ще раз публічним GET, без токена:
+
+- `https://crates.io/api/v1/crates/quinn-proto`
+- `https://crates.io/api/v1/crates/tstrans-srt-sys`
+- `https://crates.io/api/v1/crates/json-rpc-quinn-proto`
+
+На зрізі `2026-12-06` перший крейт має `max_version` `0.11.19` і ліцензію `MIT OR Apache-2.0`. Другий має `newest_version` `0.10.0`, `trustpub_only` true і репозиторій `aklofas/ts-transformer`. Третій відповідає, що крейт не існує. Файл цитує ці три відповіді. Якщо відповідь на день запису інша, файл пише свіжу відповідь і не вигадує друге ім’я.
+
+Вільне ім’я для майбутньої латки Quinn — `json-rpc-quinn-proto`, і лише поки третя відповідь каже, що крейта немає. Якщо на день запису крейт уже є, файл це каже і іншого імені не обирає. Локальне ім’я пакета лишається `quinn-proto`, локальна версія лишається `0.11.19`.
+
+Локальне ім’я `tstrans-srt-sys` і локальна версія `0.8.0` лишаються. Іншого імені для цього пакета файл не дає. Декларація кроку 16 ще не існує.
+
+### Що лишається в дереві
+
+Корінь `Cargo.toml` лишає:
+
+```
+exclude = ["vendor/quinn-proto", "vendor/tstrans-srt-sys"]
+```
+
+```
+version = "0.1.0"
+publish = false
+```
+
+```
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
+tstrans-srt-sys = { path = "vendor/tstrans-srt-sys" }
+```
+
+`json-rpc-server/fuzz/Cargo.toml` лишає `quinn-proto = { path = "../../vendor/quinn-proto" }`. `json-rpc-datagram` лишає `package = "tstrans-srt-sys"` і вимогу `0.8`.
+
+`vendor/` не змінюється. Поле `license` у `vendor/tstrans-srt-sys/Cargo.toml` лишається `MIT OR Apache-2.0`. Файли `vendor/tstrans-srt-sys/vendor/srt` лишаються MPL-2.0. Файли Quinn лишаються під ліцензією Quinn. `NOTICE` не з’являється. `Cargo.lock` не змінюється.
+
+`publish = true` на workspace ставить лише пізніший рядок власника, після того як обидва форки є на crates.io під іменами, якими володіє цей власник. Цей крок того рядка не додає.
+
+### Що не чіпати
+
+Rust-файли, `Cargo.toml`, `Cargo.lock`, `RFCS.md`, workflow, `tools/`. `docs/iana-application.md` лишається, його перше речення лишається `This text has not been submitted to IANA.` Фіча `full` лишається. `default` порожній. Крейтів лишається 20.
+
+Рядки дроту, ALPN, `/.well-known/json-rpc`. Слово «відповідає» цей крок не пише. Дата читання `2026-12-02` лишається.
+
+`tools/phase-13-abi.txt`, `tools/phase-13-linux.txt`, `tools/phase-13-fuzz.txt`, `tools/plane-other-13-armv7.txt`.
+
+### Свідки, які має назвати результат
+
+- `python3 tools/check-architecture.py` друкує 20 крейтів.
+- `git diff` проти черги цього кроку містить лише `docs/crates-publication.md`.
+- Перше речення файлу дорівнює `This text has not been submitted to crates.io.`
+- Файл цитує три відповіді API і не містить `has been published`.
+- Корінь `Cargo.toml` і далі має обидва path-патчі, `publish = false` і `version = "0.1.0"`.
+
+Локальний macOS зеленим CI не є. Текст файлу публікацією на crates.io не є. Прогін `windows.yml`, `brokers.yml`, `fuzz.yml` і `srt-live-transmit.yml` здачею цього кроку не є.
 
 ## Крок 14 плану `.ai/plane_other.md`. Фіча `full`
 
