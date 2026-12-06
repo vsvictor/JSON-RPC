@@ -1,5 +1,6 @@
 //! MQTT 3.1.1 client. QoS 1, not retained. `ws-mqtt` puts one `WSU2` frame in `payload`.
-//! [`encode_connect_frame`] writes the CONNECT the caller named. It does not open a socket.
+//! [`encode_connect_frame`] writes the CONNECT the caller named, including an
+//! MQTT 5 will on [`MqttConnectVersion::V5Will`]. It does not open a socket.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -430,8 +431,11 @@ pub(crate) fn validate(config: &MqttConfig) -> Result<(), TransportError> {
 }
 
 /// CONNECT protocol level. There is no [`Default`]: the caller names the level.
+///
+/// Will bytes live on [`Self::V5Will`]. [`Self::V311`], [`Self::V5`], and
+/// [`Self::V5CleanStart0`] do not carry a will.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MqttConnectVersion {
+pub enum MqttConnectVersion<'a> {
     /// OASIS MQTT 3.1.1. The frame has no property section.
     V311,
     /// OASIS MQTT 5.0. The frame carries Session Expiry Interval `0x11`.
@@ -446,27 +450,52 @@ pub enum MqttConnectVersion {
         /// Four-byte Session Expiry Interval, property `0x11`.
         session_expiry_secs: u32,
     },
+    /// OASIS MQTT 5.0 with Clean Start and Will Flag set.
+    ///
+    /// Connect properties stay Session Expiry Interval `0x11`. Will Delay
+    /// Interval `0x18` is a will property after the client id. Username,
+    /// password, and bit 0 stay clear.
+    V5Will {
+        /// Four-byte Session Expiry Interval, property `0x11`.
+        session_expiry_secs: u32,
+        /// Will QoS, bits 4–3. Only `0`, `1`, and `2` are written.
+        qos: u8,
+        /// Will Retain, bit 5.
+        retain: bool,
+        /// `None` writes a will property length of `0`. `Some` writes `0x18`
+        /// and four bytes, including `Some(0)`.
+        delay_secs: Option<u32>,
+        /// Will topic. Empty and a zero byte are rejected.
+        topic: &'a str,
+        /// Will payload. Empty is written as length `0`.
+        body: &'a [u8],
+    },
 }
 
 /// Write one CONNECT frame.
 ///
 /// Level 3.1.1 is `0x04` and has no properties. Level 5 is `0x05` and carries
-/// exactly Session Expiry Interval. Will, username, and password stay clear.
-/// Bit 0 of the connect flags stays clear. [`MqttConnectVersion::V5`] sets
-/// Clean Start (bit 1). [`MqttConnectVersion::V5CleanStart0`] leaves that bit
-/// clear. Remaining length is an MQTT variable byte integer of at most four
-/// bytes; a length of `0..=127` is still one byte. The function does not open
-/// a socket and does not write a `WSU2` envelope.
+/// exactly Session Expiry Interval in the connect properties. Username,
+/// password, and bit 0 stay clear. [`MqttConnectVersion::V5`] sets Clean Start
+/// (bit 1). [`MqttConnectVersion::V5CleanStart0`] leaves that bit clear.
+/// [`MqttConnectVersion::V5Will`] sets Clean Start and Will Flag, then writes
+/// the will property length, the topic, and the body after the client id.
+/// Remaining length is an MQTT variable byte integer of at most four bytes; a
+/// length of `0..=127` is still one byte. The function does not open a socket
+/// and does not write a `WSU2` envelope.
 ///
 /// # Errors
 ///
 /// [`TransportError`] `MQTT client id is empty` when `client_id` is empty,
 /// `MQTT client id is rejected` when it contains a zero byte, and
-/// `MQTT connect frame is too long` when the client id length does not fit
-/// in a `u16` or the remaining length does not fit in four bytes. The error
-/// text does not include the client id.
+/// `MQTT connect frame is too long` when the client id, will topic, or will
+/// body length does not fit in a `u16` or the remaining length does not fit
+/// in four bytes. `MQTT will topic is empty` and `MQTT will topic is rejected`
+/// name an empty topic and a topic that contains a zero byte.
+/// `MQTT will qos is rejected` names a QoS other than `0`, `1`, or `2`. The error text does
+/// not include the client id, the will topic, or the will body.
 pub fn encode_connect_frame(
-    version: MqttConnectVersion,
+    version: MqttConnectVersion<'_>,
     client_id: &str,
     keep_alive_secs: u16,
 ) -> Result<Vec<u8>, TransportError> {
@@ -479,12 +508,31 @@ pub fn encode_connect_frame(
     let Ok(id_len) = u16::try_from(client_id.len()) else {
         return Err(TransportError::new("MQTT connect frame is too long"));
     };
-    let (level, flags, expiry) = match version {
-        MqttConnectVersion::V311 => (0x04, 0x02, None),
-        MqttConnectVersion::V5 { session_expiry_secs } => (0x05, 0x02, Some(session_expiry_secs)),
-        MqttConnectVersion::V5CleanStart0 { session_expiry_secs } => {
-            (0x05, 0x00, Some(session_expiry_secs))
+    let (level, flags, expiry, will) = match version {
+        MqttConnectVersion::V311 => (0x04, 0x02, None, None),
+        MqttConnectVersion::V5 { session_expiry_secs } => {
+            (0x05, 0x02, Some(session_expiry_secs), None)
         }
+        MqttConnectVersion::V5CleanStart0 { session_expiry_secs } => {
+            (0x05, 0x00, Some(session_expiry_secs), None)
+        }
+        MqttConnectVersion::V5Will {
+            session_expiry_secs,
+            qos,
+            retain,
+            delay_secs,
+            topic,
+            body,
+        } => (
+            0x05,
+            will_connect_flags(qos, retain)?,
+            Some(session_expiry_secs),
+            Some(WillTail {
+                delay_secs,
+                topic,
+                body,
+            }),
+        ),
     };
     let mut variable = Vec::with_capacity(18 + client_id.len());
     variable.extend_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T']);
@@ -498,11 +546,61 @@ pub fn encode_connect_frame(
     }
     variable.extend_from_slice(&id_len.to_be_bytes());
     variable.extend_from_slice(client_id.as_bytes());
+    if let Some(will) = will {
+        push_will(&mut variable, &will)?;
+    }
     let mut frame = Vec::with_capacity(5 + variable.len());
     frame.push(0x10);
     push_remaining_length(&mut frame, variable.len())?;
     frame.extend(variable);
     Ok(frame)
+}
+
+/// Will QoS in bits 4–3 and Will Retain in bit 5. Clean Start and Will Flag stay set.
+fn will_connect_flags(qos: u8, retain: bool) -> Result<u8, TransportError> {
+    let qos_bits = match qos {
+        0 => 0x00,
+        1 => 0x08,
+        2 => 0x10,
+        _ => return Err(TransportError::new("MQTT will qos is rejected")),
+    };
+    let retain_bit = u8::from(retain) << 5;
+    Ok(0x06 | qos_bits | retain_bit)
+}
+
+struct WillTail<'a> {
+    delay_secs: Option<u32>,
+    topic: &'a str,
+    body: &'a [u8],
+}
+
+/// Will properties, topic, and body. The connect property `0x11` is already written.
+fn push_will(variable: &mut Vec<u8>, will: &WillTail<'_>) -> Result<(), TransportError> {
+    if will.topic.is_empty() {
+        return Err(TransportError::new("MQTT will topic is empty"));
+    }
+    if will.topic.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT will topic is rejected"));
+    }
+    let Ok(topic_len) = u16::try_from(will.topic.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    let Ok(body_len) = u16::try_from(will.body.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    match will.delay_secs {
+        None => variable.push(0x00),
+        Some(delay_secs) => {
+            variable.push(0x05);
+            variable.push(0x18);
+            variable.extend_from_slice(&delay_secs.to_be_bytes());
+        }
+    }
+    variable.extend_from_slice(&topic_len.to_be_bytes());
+    variable.extend_from_slice(will.topic.as_bytes());
+    variable.extend_from_slice(&body_len.to_be_bytes());
+    variable.extend_from_slice(will.body);
+    Ok(())
 }
 
 /// MQTT remaining length, at most four bytes. Values `0..=127` stay one byte.
@@ -1144,6 +1242,113 @@ mod tests {
         .unwrap_err();
         assert_eq!(long.to_string(), "MQTT connect frame is too long");
         assert!(!long.to_string().contains(&long_id));
+    }
+
+    fn will_frame(
+        qos: u8,
+        retain: bool,
+        delay_secs: Option<u32>,
+        topic: &str,
+        body: &[u8],
+        client_id: &str,
+    ) -> Result<Vec<u8>, json_rpc_transport::TransportError> {
+        encode_connect_frame(
+            MqttConnectVersion::V5Will {
+                session_expiry_secs: 60,
+                qos,
+                retain,
+                delay_secs,
+                topic,
+                body,
+            },
+            client_id,
+            15,
+        )
+    }
+
+    #[test]
+    fn mqtt5_will_frame_matches_the_vectors() {
+        let plain = will_frame(0, false, None, "rpc/will", b"bye", "rpc-a").unwrap();
+        assert_eq!(
+            plain,
+            [
+                0x10, 0x27, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x06, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61, 0x00, 0x00, 0x08,
+                0x72, 0x70, 0x63, 0x2f, 0x77, 0x69, 0x6c, 0x6c, 0x00, 0x03, 0x62, 0x79, 0x65,
+            ]
+        );
+        let delayed = will_frame(0, false, Some(60), "rpc/will", b"bye", "rpc-a").unwrap();
+        assert_eq!(
+            delayed,
+            [
+                0x10, 0x2c, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x06, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61, 0x05, 0x18, 0x00,
+                0x00, 0x00, 0x3c, 0x00, 0x08, 0x72, 0x70, 0x63, 0x2f, 0x77, 0x69, 0x6c, 0x6c, 0x00,
+                0x03, 0x62, 0x79, 0x65,
+            ]
+        );
+        let delay_zero = will_frame(0, false, Some(0), "rpc/will", b"bye", "rpc-a").unwrap();
+        assert_eq!(
+            delay_zero,
+            [
+                0x10, 0x2c, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x06, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61, 0x05, 0x18, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x08, 0x72, 0x70, 0x63, 0x2f, 0x77, 0x69, 0x6c, 0x6c, 0x00,
+                0x03, 0x62, 0x79, 0x65,
+            ]
+        );
+        let empty_body = will_frame(0, false, None, "rpc/will", b"", "rpc-a").unwrap();
+        assert_eq!(
+            empty_body,
+            [
+                0x10, 0x24, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x06, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61, 0x00, 0x00, 0x08,
+                0x72, 0x70, 0x63, 0x2f, 0x77, 0x69, 0x6c, 0x6c, 0x00, 0x00,
+            ]
+        );
+        for (qos, retain, flag) in [
+            (0, false, 0x06u8),
+            (1, false, 0x0e),
+            (2, false, 0x16),
+            (0, true, 0x26),
+            (1, true, 0x2e),
+            (2, true, 0x36),
+        ] {
+            let frame = will_frame(qos, retain, None, "rpc/will", b"bye", "rpc-a").unwrap();
+            assert_eq!(frame[9], flag);
+            assert_eq!(frame[9] & 0x01, 0);
+        }
+    }
+
+    #[test]
+    fn mqtt5_will_topic_qos_and_overlong_payload_are_rejected() {
+        let qos = will_frame(3, false, None, "rpc/will", b"bye", "rpc-a").unwrap_err();
+        assert_eq!(qos.to_string(), "MQTT will qos is rejected");
+
+        let empty = will_frame(0, false, None, "", b"bye", "rpc-a").unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT will topic is empty");
+
+        let topic = "zz\0yy";
+        let nul = will_frame(0, false, None, topic, b"bye", "rpc-a").unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT will topic is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("zz"));
+        assert!(!nul.to_string().contains("yy"));
+
+        let long_topic = "t".repeat(usize::from(u16::MAX) + 1);
+        let topic_err = will_frame(0, false, None, &long_topic, b"bye", "rpc-a").unwrap_err();
+        assert_eq!(topic_err.to_string(), "MQTT connect frame is too long");
+        assert!(!topic_err.to_string().contains(&long_topic));
+
+        let long_body = vec![b'b'; usize::from(u16::MAX) + 1];
+        let body_err = will_frame(0, false, None, "rpc/will", &long_body, "rpc-a").unwrap_err();
+        assert_eq!(body_err.to_string(), "MQTT connect frame is too long");
+        assert!(!body_err.to_string().contains("bbb"));
+
+        let long_id = "a".repeat(usize::from(u16::MAX) + 1);
+        let id_err = will_frame(0, false, None, "rpc/will", b"bye", &long_id).unwrap_err();
+        assert_eq!(id_err.to_string(), "MQTT connect frame is too long");
+        assert!(!id_err.to_string().contains(&long_id));
     }
 
     #[tokio::test]

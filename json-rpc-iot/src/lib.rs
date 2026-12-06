@@ -1,7 +1,8 @@
 //! IoT transport family.
 //!
 //! MQTT 3.1.1 and AMQP 0-9-1 clients. The linked MQTT client stays 3.1.1.
-//! The caller path encodes CONNECT level 5 with Session Expiry Interval `0x11`
+//! The caller path encodes CONNECT level 5 with Session Expiry Interval `0x11`,
+//! a will (Will Flag, QoS, retain, topic, body, and optional Delay Interval `0x18`),
 //! and reads a CONNACK reason code. The linked AMQP client stays 0-9-1.
 //! Feature `amqp1` encodes the protocol header and the open, begin, attach,
 //! flow, transfer, disposition, detach, end, and close frames. The WebSocket
