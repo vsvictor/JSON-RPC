@@ -151,8 +151,8 @@ fn version_negotiate_server() {
 fn version_negotiate_client() {
     let _guard = subscribe();
     let server_addr = "[::2]:7890".parse().unwrap();
-    // Configure client to use empty CIDs so we can easily hardcode a server version negotiation
-    // packet
+    // Empty local CIDs. The negotiation packet is built from the first flight so its
+    // connection IDs are the ones this client actually chose.
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
         || Box::new(RandomConnectionIdGenerator::new(0));
     let mut client = Endpoint::new(
@@ -168,18 +168,16 @@ fn version_negotiate_client() {
         .connect(Instant::now(), client_config(), server_addr, "localhost")
         .unwrap();
     let now = Instant::now();
+    let first = poll_flight(&mut client_ch, now);
+    let (dcid, scid) = long_header_cids(&first);
+    let packet = version_negotiation_packet(&scid, &dcid, &[0x0a1a_2a3a]);
     let mut buf = Vec::with_capacity(client.config().get_max_udp_payload_size() as usize);
     let opt_event = client.handle(
         now,
         server_addr,
         None,
         None,
-        // Version negotiation packet for reserved version, with empty DCID
-        hex!(
-            "80 00000000 00 04 00000000
-             0a1a2a3a"
-        )[..]
-            .into(),
+        BytesMut::from(packet.as_slice()),
         &mut buf,
     );
     if let Some(DatagramEvent::ConnectionEvent(_, event)) = opt_event {
@@ -191,6 +189,585 @@ fn version_negotiate_client() {
             reason: ConnectionError::VersionMismatch,
         })
     );
+}
+
+fn long_header_cids(datagram: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let dcid_len = datagram[5] as usize;
+    let dcid = datagram[6..6 + dcid_len].to_vec();
+    let scid_len = datagram[6 + dcid_len] as usize;
+    let scid_at = 7 + dcid_len;
+    let scid = datagram[scid_at..scid_at + scid_len].to_vec();
+    (dcid, scid)
+}
+
+fn version_negotiation_packet(dst: &[u8], src: &[u8], versions: &[u32]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(0x80);
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.push(dst.len() as u8);
+    buf.extend_from_slice(dst);
+    buf.push(src.len() as u8);
+    buf.extend_from_slice(src);
+    for version in versions {
+        buf.extend_from_slice(&version.to_be_bytes());
+    }
+    buf
+}
+
+fn version_negotiation_versions(datagram: &[u8]) -> Vec<u32> {
+    let dcid_len = datagram[5] as usize;
+    let scid_len_at = 6 + dcid_len;
+    let scid_len = datagram[scid_len_at] as usize;
+    let versions_at = scid_len_at + 1 + scid_len;
+    datagram[versions_at..]
+        .chunks(4)
+        .filter_map(|chunk| <[u8; 4]>::try_from(chunk).ok().map(u32::from_be_bytes))
+        .collect()
+}
+
+fn poll_flight(conn: &mut Connection, start: Instant) -> Vec<u8> {
+    let mut at = start;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        if let Some(transmit) = conn.poll_transmit(at, 1, &mut buf) {
+            return buf[..transmit.size].to_vec();
+        }
+        at += Duration::from_secs(1);
+    }
+    panic!("connection produced no datagram");
+}
+
+fn retransmit(conn: &mut Connection, start: Instant) -> Vec<u8> {
+    let mut at = start;
+    for _ in 0..8 {
+        conn.handle_timeout(at);
+        let mut buf = Vec::new();
+        if let Some(transmit) = conn.poll_transmit(at, 1, &mut buf) {
+            return buf[..transmit.size].to_vec();
+        }
+        at += Duration::from_secs(1);
+    }
+    panic!("connection produced no retransmission");
+}
+
+fn deliver(
+    endpoint: &mut Endpoint,
+    conn: &mut Connection,
+    from: SocketAddr,
+    packet: &[u8],
+) -> Option<DatagramEvent> {
+    let mut buf = Vec::new();
+    let event = endpoint.handle(
+        Instant::now(),
+        from,
+        None,
+        None,
+        BytesMut::from(packet),
+        &mut buf,
+    );
+    if let Some(DatagramEvent::ConnectionEvent(_, connection_event)) = event {
+        conn.handle_event(connection_event);
+        None
+    } else {
+        event
+    }
+}
+
+fn assert_still_open(conn: &mut Connection) {
+    while let Some(event) = conn.poll() {
+        assert!(
+            !matches!(event, Event::ConnectionLost { .. }),
+            "unexpected close: {event:?}"
+        );
+    }
+}
+
+const FLIGHT_SERVER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+const FLIGHT_CLIENT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+
+fn incompatible_client(acceptable: Vec<u32>) -> (Endpoint, Connection, Vec<u8>) {
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.acceptable_versions(acceptable);
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, true, None);
+    let mut client = client_config();
+    client.version(QUIC_VERSION_2);
+    let (_, mut conn) = endpoint
+        .connect(Instant::now(), client, FLIGHT_SERVER, "localhost")
+        .expect("connect");
+    let flight = poll_flight(&mut conn, Instant::now());
+    assert_eq!(&flight[1..5], &QUIC_VERSION_2.to_be_bytes());
+    (endpoint, conn, flight)
+}
+
+fn v1_server() -> Endpoint {
+    let mut config = EndpointConfig::default();
+    config.supported_versions(vec![QUIC_VERSION_1]);
+    Endpoint::new(
+        Arc::new(config),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    )
+}
+
+fn server_version_negotiation(server: &mut Endpoint, flight: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let event = server.handle(
+        Instant::now(),
+        FLIGHT_CLIENT,
+        None,
+        None,
+        BytesMut::from(flight),
+        &mut buf,
+    );
+    let Some(DatagramEvent::Response(transmit)) = event else {
+        panic!("expected a version negotiation response");
+    };
+    let datagram = buf[..transmit.size].to_vec();
+    assert_eq!(&datagram[1..5], &0u32.to_be_bytes());
+    datagram
+}
+
+#[test]
+fn incompatible_negotiation_starts_a_second_first_flight() {
+    let _guard = subscribe();
+    let (mut client, mut conn, first) =
+        incompatible_client(vec![QUIC_VERSION_2, QUIC_VERSION_1]);
+    let (first_dcid, _) = long_header_cids(&first);
+    let mut server = v1_server();
+    let vn = server_version_negotiation(&mut server, &first);
+    assert!(version_negotiation_versions(&vn).contains(&QUIC_VERSION_1));
+    assert!(deliver(&mut client, &mut conn, FLIGHT_SERVER, &vn).is_none());
+    assert_still_open(&mut conn);
+    let second = poll_flight(&mut conn, Instant::now() + Duration::from_secs(1));
+    assert_eq!(&second[1..5], &QUIC_VERSION_1.to_be_bytes());
+    let (second_dcid, _) = long_header_cids(&second);
+    assert_ne!(second_dcid, first_dcid);
+    assert_eq!(conn.versions_for_test(), (QUIC_VERSION_2, QUIC_VERSION_1));
+}
+
+#[test]
+fn version_negotiation_with_original_version_is_ignored() {
+    let _guard = subscribe();
+    let (mut client, mut conn, first) =
+        incompatible_client(vec![QUIC_VERSION_2, QUIC_VERSION_1]);
+    let (dcid, scid) = long_header_cids(&first);
+    let vn = version_negotiation_packet(&scid, &dcid, &[QUIC_VERSION_2, QUIC_VERSION_1]);
+    let mut buf = Vec::new();
+    let event = client.handle(
+        Instant::now(),
+        FLIGHT_SERVER,
+        None,
+        None,
+        BytesMut::from(vn.as_slice()),
+        &mut buf,
+    );
+    let Some(DatagramEvent::ConnectionEvent(_, connection_event)) = event else {
+        panic!("version negotiation with the original version must reach the connection");
+    };
+    conn.handle_event(connection_event);
+    assert_still_open(&mut conn);
+    assert_eq!(conn.versions_for_test(), (QUIC_VERSION_2, QUIC_VERSION_2));
+    let again = retransmit(&mut conn, Instant::now() + Duration::from_secs(1));
+    assert_eq!(&again[1..5], &QUIC_VERSION_2.to_be_bytes());
+    assert_eq!(long_header_cids(&again).0, dcid);
+}
+
+#[test]
+fn version_negotiation_with_wrong_cids_is_ignored() {
+    let _guard = subscribe();
+    let (mut client, mut conn, first) =
+        incompatible_client(vec![QUIC_VERSION_2, QUIC_VERSION_1]);
+    let (dcid, scid) = long_header_cids(&first);
+    let mut wrong_src = dcid.clone();
+    wrong_src[0] ^= 0xff;
+    let vn = version_negotiation_packet(&scid, &wrong_src, &[QUIC_VERSION_1]);
+    let mut buf = Vec::new();
+    let event = client.handle(
+        Instant::now(),
+        FLIGHT_SERVER,
+        None,
+        None,
+        BytesMut::from(vn.as_slice()),
+        &mut buf,
+    );
+    let Some(DatagramEvent::ConnectionEvent(_, connection_event)) = event else {
+        panic!("packet with the local CID must reach the connection");
+    };
+    conn.handle_event(connection_event);
+    assert_still_open(&mut conn);
+    assert_eq!(conn.versions_for_test(), (QUIC_VERSION_2, QUIC_VERSION_2));
+    let again = retransmit(&mut conn, Instant::now() + Duration::from_secs(1));
+    assert_eq!(long_header_cids(&again).0, dcid);
+    assert_eq!(&again[1..5], &QUIC_VERSION_2.to_be_bytes());
+}
+
+#[test]
+fn second_version_negotiation_is_ignored() {
+    let _guard = subscribe();
+    let preferred = 0x0000_000a;
+    let (mut client, mut conn, first) =
+        incompatible_client(vec![QUIC_VERSION_2, preferred, QUIC_VERSION_1]);
+    let (_, scid) = long_header_cids(&first);
+    let mut server = v1_server();
+    let vn = server_version_negotiation(&mut server, &first);
+    assert!(deliver(&mut client, &mut conn, FLIGHT_SERVER, &vn).is_none());
+    assert_still_open(&mut conn);
+    let second = poll_flight(&mut conn, Instant::now() + Duration::from_secs(1));
+    assert_eq!(&second[1..5], &QUIC_VERSION_1.to_be_bytes());
+    let (second_dcid, _) = long_header_cids(&second);
+    let again = version_negotiation_packet(&scid, &second_dcid, &[preferred]);
+    let mut buf = Vec::new();
+    let event = client.handle(
+        Instant::now(),
+        FLIGHT_SERVER,
+        None,
+        None,
+        BytesMut::from(again.as_slice()),
+        &mut buf,
+    );
+    let Some(DatagramEvent::ConnectionEvent(_, connection_event)) = event else {
+        panic!("second version negotiation must reach the connection");
+    };
+    conn.handle_event(connection_event);
+    assert_still_open(&mut conn);
+    assert_eq!(conn.versions_for_test(), (QUIC_VERSION_2, QUIC_VERSION_1));
+    let third = retransmit(&mut conn, Instant::now() + Duration::from_secs(2));
+    assert_eq!(&third[1..5], &QUIC_VERSION_1.to_be_bytes());
+    assert_eq!(long_header_cids(&third).0, second_dcid);
+}
+
+#[test]
+fn no_mutual_version_aborts() {
+    let _guard = subscribe();
+    let (mut client, mut conn, first) =
+        incompatible_client(vec![QUIC_VERSION_2, QUIC_VERSION_1]);
+    let (dcid, scid) = long_header_cids(&first);
+    let vn = version_negotiation_packet(
+        &scid,
+        &dcid,
+        &[0x0000_000b, 0x709a_50c4, 0x0a1a_2a3a],
+    );
+    assert!(deliver(&mut client, &mut conn, FLIGHT_SERVER, &vn).is_none());
+    assert_matches!(
+        conn.poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::VersionMismatch,
+        })
+    );
+    assert_eq!(conn.versions_for_test(), (QUIC_VERSION_2, QUIC_VERSION_2));
+}
+
+#[test]
+fn server_ignores_version_negotiation_packet() {
+    let _guard = subscribe();
+    let mut server = Endpoint::new(
+        Default::default(),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    let packet = version_negotiation_packet(&[0, 0, 0, 0], &[1, 1, 1, 1], &[QUIC_VERSION_1]);
+    let mut buf = Vec::new();
+    let event = server.handle(
+        Instant::now(),
+        FLIGHT_CLIENT,
+        None,
+        None,
+        BytesMut::from(packet.as_slice()),
+        &mut buf,
+    );
+    assert!(event.is_none());
+    assert!(buf.is_empty());
+    assert_eq!(server.known_connections(), 0);
+}
+
+#[test]
+fn downgrade_check_matches_the_rfc9368_example() {
+    use crate::transport_parameters::VersionInformation;
+
+    let _guard = subscribe();
+    let preference = [14u32, 12, 10];
+    assert_eq!(
+        crate::connection::select_mutual_version(&preference, &[10, 13, 14]),
+        Some(14)
+    );
+    assert!(!crate::connection::downgrade_rejected(
+        &preference,
+        &[13, 14],
+        14
+    ));
+    assert_eq!(
+        crate::connection::select_mutual_version(&preference, &[10, 13]),
+        Some(10)
+    );
+    assert!(crate::connection::downgrade_rejected(
+        &preference,
+        &[10, 13, 14],
+        10
+    ));
+    assert!(crate::connection::downgrade_rejected(&preference, &[], 14));
+
+    let mut endpoint = Endpoint::new(Default::default(), None, false, None);
+    let (_, mut conn) = endpoint
+        .connect(
+            Instant::now(),
+            client_config(),
+            FLIGHT_SERVER,
+            "localhost",
+        )
+        .expect("connect");
+    conn.note_incompatible_flight_for_test();
+
+    let mut pass = TransportParameters::default();
+    pass.version_information = Some(VersionInformation::for_witness(14, &[13, 14]));
+    conn.negotiate_version_witness(None, false, &preference, 10, 14, &pass)
+        .expect("fully deployed 13 and 14 keeps the choice 14");
+
+    let mut forged = TransportParameters::default();
+    forged.version_information = Some(VersionInformation::for_witness(10, &[10, 13, 14]));
+    let rejected = conn
+        .negotiate_version_witness(None, false, &preference, 10, 10, &forged)
+        .expect_err("the full list would choose 14");
+    assert_eq!(
+        rejected.code,
+        TransportErrorCode::VERSION_NEGOTIATION_ERROR
+    );
+
+    let missing = TransportParameters::default();
+    let empty = conn
+        .negotiate_version_witness(None, false, &preference, 10, 14, &missing)
+        .expect_err("a reacted client treats a missing parameter as an empty deployment");
+    assert_eq!(empty.code, TransportErrorCode::VERSION_NEGOTIATION_ERROR);
+}
+
+fn padded_unknown_initial(version: u32) -> Vec<u8> {
+    let mut packet = vec![0x80];
+    packet.extend_from_slice(&version.to_be_bytes());
+    packet.extend_from_slice(&[0x04, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0]);
+    packet.resize(MIN_INITIAL_SIZE as usize, 0);
+    packet
+}
+
+fn assert_flight_parsed(server: &mut Endpoint, packet: &[u8]) {
+    let mut buf = Vec::new();
+    let event = server.handle(
+        Instant::now(),
+        FLIGHT_CLIENT,
+        None,
+        None,
+        BytesMut::from(packet),
+        &mut buf,
+    );
+    match event {
+        Some(DatagramEvent::NewConnection(incoming)) => server.ignore(incoming),
+        Some(DatagramEvent::Response(_)) => {}
+        None => {}
+        Some(DatagramEvent::ConnectionEvent(_, _)) => {}
+    }
+    assert_eq!(server.known_connections(), 0);
+    if buf.len() >= 5 {
+        assert_ne!(
+            &buf[1..5],
+            &0u32.to_be_bytes(),
+            "a parsed first flight must not draw version negotiation"
+        );
+    }
+}
+
+fn assert_negotiation_membership(server: &mut Endpoint, has: &[u32], lacks: &[u32]) {
+    let unknown = padded_unknown_initial(0x0000_000b);
+    let mut buf = Vec::new();
+    let event = server.handle(
+        Instant::now(),
+        FLIGHT_CLIENT,
+        None,
+        None,
+        BytesMut::from(unknown.as_slice()),
+        &mut buf,
+    );
+    let Some(DatagramEvent::Response(transmit)) = event else {
+        panic!("unknown version must draw version negotiation");
+    };
+    let datagram = &buf[..transmit.size];
+    assert_eq!(&datagram[1..5], &0u32.to_be_bytes());
+    let versions = version_negotiation_versions(datagram);
+    for version in has {
+        assert!(versions.contains(version), "{versions:08x?}");
+    }
+    for version in lacks {
+        assert!(!versions.contains(version), "{versions:08x?}");
+    }
+}
+
+#[test]
+fn fleet_add_and_remove_version_2_in_three_steps() {
+    use crate::transport_parameters::VersionInformation;
+
+    let _guard = subscribe();
+    let fresh = EndpointConfig::default();
+    assert_eq!(fresh.supported_versions, fresh.acceptable_versions);
+    assert_eq!(fresh.supported_versions, fresh.offered_versions);
+    assert_eq!(fresh.supported_versions, fresh.fully_deployed_versions);
+    assert_eq!(fresh.supported_versions, DEFAULT_SUPPORTED_VERSIONS);
+    assert!(!fresh.acceptable_versions.contains(&QUIC_VERSION_2));
+    assert!(!fresh.offered_versions.contains(&0x709a_50c4));
+    assert!(!fresh.fully_deployed_versions.contains(&0x709a_50c4));
+    assert!(!fresh.acceptable_versions.contains(&0x709a_50c4));
+
+    let mut joined = EndpointConfig::default();
+    joined.supported_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    assert_eq!(joined.acceptable_versions, joined.offered_versions);
+    assert_eq!(joined.offered_versions, joined.fully_deployed_versions);
+
+    let v2_flight = {
+        let (_, _, flight) = incompatible_client(vec![QUIC_VERSION_2, QUIC_VERSION_1]);
+        flight
+    };
+
+    let mut add1 = EndpointConfig::default();
+    add1.acceptable_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    add1.offered_versions(vec![QUIC_VERSION_1]);
+    add1.fully_deployed_versions(vec![QUIC_VERSION_1]);
+    let mut server = Endpoint::new(
+        Arc::new(add1),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    assert_flight_parsed(&mut server, &v2_flight);
+    assert_negotiation_membership(&mut server, &[QUIC_VERSION_1], &[QUIC_VERSION_2]);
+
+    let mut add2 = EndpointConfig::default();
+    add2.acceptable_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    add2.offered_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    add2.fully_deployed_versions(vec![QUIC_VERSION_1]);
+    assert!(
+        VersionInformation::from_deployed(QUIC_VERSION_2, &add2.fully_deployed_versions).is_none()
+    );
+    let deployed = VersionInformation::from_deployed(QUIC_VERSION_1, &add2.fully_deployed_versions)
+        .expect("v1 is fully deployed");
+    assert!(!deployed.available_versions().contains(&QUIC_VERSION_2));
+    let mut server = Endpoint::new(
+        Arc::new(add2),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    assert_negotiation_membership(&mut server, &[QUIC_VERSION_1, QUIC_VERSION_2], &[]);
+
+    let mut add3 = EndpointConfig::default();
+    add3.acceptable_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    add3.offered_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    add3.fully_deployed_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    let deployed = VersionInformation::from_deployed(QUIC_VERSION_2, &add3.fully_deployed_versions)
+        .expect("version 2 is fully deployed");
+    assert!(deployed.available_versions().contains(&QUIC_VERSION_2));
+    let mut server = Endpoint::new(
+        Arc::new(add3),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    assert_negotiation_membership(&mut server, &[QUIC_VERSION_2], &[]);
+
+    let mut remove_deployed = EndpointConfig::default();
+    remove_deployed.acceptable_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    remove_deployed.offered_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    remove_deployed.fully_deployed_versions(vec![QUIC_VERSION_1]);
+    assert!(
+        VersionInformation::from_deployed(
+            QUIC_VERSION_2,
+            &remove_deployed.fully_deployed_versions
+        )
+        .is_none()
+    );
+    let mut server = Endpoint::new(
+        Arc::new(remove_deployed),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    assert_negotiation_membership(&mut server, &[QUIC_VERSION_2], &[]);
+
+    let mut remove_offered = EndpointConfig::default();
+    remove_offered.acceptable_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    remove_offered.offered_versions(vec![QUIC_VERSION_1]);
+    remove_offered.fully_deployed_versions(vec![QUIC_VERSION_1]);
+    let mut server = Endpoint::new(
+        Arc::new(remove_offered),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    assert_flight_parsed(&mut server, &v2_flight);
+    assert_negotiation_membership(&mut server, &[QUIC_VERSION_1], &[QUIC_VERSION_2]);
+}
+
+fn server_available_after_accept(config: EndpointConfig) -> Vec<u32> {
+    let mut transport = TransportConfig::default();
+    transport.send_version_information(true);
+    let mut server_cfg = server_config();
+    server_cfg.transport = Arc::new(transport);
+    let mut server = Endpoint::new(
+        Arc::new(config),
+        Some(Arc::new(server_cfg)),
+        true,
+        None,
+    );
+    let mut client_endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+    let (_, mut client) = client_endpoint
+        .connect(Instant::now(), client_config(), FLIGHT_SERVER, "localhost")
+        .expect("v1 client");
+    let flight = poll_flight(&mut client, Instant::now());
+    assert_eq!(&flight[1..5], &QUIC_VERSION_1.to_be_bytes());
+    let mut buf = Vec::new();
+    let event = server.handle(
+        Instant::now(),
+        FLIGHT_CLIENT,
+        None,
+        None,
+        BytesMut::from(flight.as_slice()),
+        &mut buf,
+    );
+    let Some(DatagramEvent::NewConnection(incoming)) = event else {
+        panic!("version 1 first flight must be parsed");
+    };
+    let (_, conn) = server
+        .accept(incoming, Instant::now(), &mut buf, None)
+        .expect("accept");
+    conn.sent_version_information_for_test()
+        .map(|info| info.available_versions())
+        .unwrap_or_default()
+}
+
+#[test]
+fn available_versions_follow_fully_deployed_while_version_2_is_supported() {
+    use crate::transport_parameters::VersionInformation;
+
+    let _guard = subscribe();
+    let mut config = EndpointConfig::default();
+    config.supported_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    config.fully_deployed_versions(vec![QUIC_VERSION_1]);
+    let mut server = {
+        let mut transport = TransportConfig::default();
+        transport.send_version_information(true);
+        let mut server_cfg = server_config();
+        server_cfg.transport = Arc::new(transport);
+        Endpoint::new(Arc::new(config.clone()), Some(Arc::new(server_cfg)), true, None)
+    };
+    assert_negotiation_membership(&mut server, &[QUIC_VERSION_1, QUIC_VERSION_2], &[]);
+    let narrowed = server_available_after_accept(config.clone());
+    assert_eq!(narrowed, vec![QUIC_VERSION_1]);
+
+    config.fully_deployed_versions(vec![QUIC_VERSION_1, QUIC_VERSION_2]);
+    let restored = server_available_after_accept(config);
+    assert_eq!(
+        restored,
+        VersionInformation::for_endpoint(true, &[QUIC_VERSION_1, QUIC_VERSION_2])
+            .available_versions()
+    );
+    assert!(restored.contains(&QUIC_VERSION_2));
 }
 
 #[test]
