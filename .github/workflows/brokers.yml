@@ -50,5 +50,6 @@ jobs:
           if [ "$code" -ne 0 ]; then
             docker compose -f json-rpc-iot/tests/brokers/compose.yaml ps --format 'table {{.Name}}\t{{.Image}}\t{{.Service}}\t{{.Status}}\t{{.Ports}}'
             docker compose -f json-rpc-iot/tests/brokers/compose.yaml logs mosquitto
+            docker compose -f json-rpc-iot/tests/brokers/compose.yaml run --rm --no-deps --entrypoint /usr/sbin/mosquitto mosquitto -h || true
             exit "$code"
           fi
