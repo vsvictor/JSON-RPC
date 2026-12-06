@@ -2,7 +2,107 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 5 плану `.ai/plane_other.md` прийнятий. Кроки 1, 2, 2.1, 3, 3.1 і 4 плану прийняті. Кроки 6–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 6 плану не відкритий.
+Відкритий пункт — крок 6 плану `.ai/plane_other.md`. Кроки 1, 2, 2.1, 3, 3.1, 4 і 5 плану прийняті. Кроки 7–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 6 плану `.ai/plane_other.md`. MQTT 5.0
+
+План: `.ai/plane_other.md`, крок 6. Нумерація цього кроку не є кроком 6 черги. Кроки 1–14, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4 і 5 плану не переробляти. Кроки 7–16 плану не відкривати.
+
+Норма — OASIS MQTT Version 5.0, OASIS Standard, 7 March 2019. Це не RFC. Чернетки тут немає. Клітинка лишається «частково»: повного MQTT 5.0 цей крок не закриває. Дата читання `2026-12-02` лишається. Слова «відповідає» і «зареєстровано» цей крок не пише.
+
+### Суть
+
+`json-rpc-iot/src/mqtt.rs` лишається клієнтом OASIS MQTT 3.1.1 через корінь `rumqttc` 0.25. `MqttClientTransport::connect`, `connect_with_config`, `WebSocketMqttClientTransport::connect` і `connect_with_config` підпис не змінюють і рівень 5 не говорять. `spawn_io` лишається на `rumqttc::AsyncClient` кореня. `set_clean_session(true)`, `set_keep_alive` 15 с, `QoS::AtLeastOnce`, retain `false`, client id `rpc-{client_id}` і тема відповіді `json-rpc/replies/{client_id}` лишаються. `rumqttc::v5::AsyncClient` у `spawn_io` не з’являється.
+
+Новий шлях у тому самому крейті пише і читає байти. Сокета він не відкриває. Аргумент викликача — enum без `Default`, яке обирає 5.0:
+
+- `MqttConnectVersion::V311`
+- `MqttConnectVersion::V5 { session_expiry_secs: u32 }`
+
+Функції, публічні в `json-rpc-iot` і зібрані без feature `mqtt`:
+
+- `encode_connect_frame(version, client_id, keep_alive_secs) -> Result<Vec<u8>, TransportError>`
+- `decode_connack_v5(bytes) -> Result<u8, TransportError>`
+
+`MqttConfig` поля версії не отримує. CLI, FFI і фасад прапорця 5.0 не отримують. Нової змінної оточення немає. `JSON_RPC_MQTT_URL` лишається: порожнє і пробіли дають `None`, URL у лог не пишеться.
+
+Фіча `mqtt` далі збирає клієнт 3.1.1. Окремої фічі `mqtt5` немає. Версію `rumqttc` не піднімати. Нової залежності, нового члена workspace і нового імені носія немає. Крейтів лишається 20. `publish` лишається `false`. `python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`serve_mqtt` і `json-rpc-iot/src/broker_server.rs` не змінюються. `json-rpc-iot/src/amqp.rs` не змінюється. lapin лишається 0-9-1.
+
+### Дріт
+
+Обидва кадри цього кроку: фіксований заголовок `0x10`, ім’я протоколу MQTT як MQTT UTF-8 (`00 04 4d 51 54 54`), прапор з’єднання `0x02` (Clean Start у 5.0 і Clean Session у 3.1.1, біт 1), keep alive big-endian. Will, username і password лишаються знятими. Біт 0 лишається 0. Clean Start 0 цей крок не пише.
+
+`V311` ставить рівень `0x04` і секції властивостей не має. Нульової довжини властивостей на цьому кадрі немає.
+
+`V5` ставить рівень `0x05`. Одразу після keep alive йде довжина властивостей і рівно одна властивість. Ідентифікатор Session Expiry Interval — `0x11` (OASIS MQTT 5.0 §3.1.2.11.2). Далі чотири байти big-endian, значення аргумента `session_expiry_secs`, включно з `0`. Відсутня властивість тут не кодується: аргумент завжди стоїть на дроті. `0xFFFFFFFF` означає, що сесія не спливає; кодер пише чотири байти і таймер не ставить. Другу властивість кадр не несе. Стан сесії цей крок не зберігає.
+
+Client id — MQTT UTF-8 одразу після властивостей на кадрі 5.0 і одразу після keep alive на кадрі 3.1.1. Порожній id і id із байтом `0x00` дають `TransportError` і кадру не дають. Remaining length і довжина властивостей цього кроку — один байт, `0..=127`. Довший кадр дає `TransportError` з текстом `MQTT connect frame is too long`. Багатобайтовий remaining length цей крок не пише.
+
+Свідок рівня 5, client id `rpc-a`, keep alive 15, session expiry 60, порівнює кадр побайтово:
+
+`10 17 00 04 4d 51 54 54 05 02 00 0f 05 11 00 00 00 3c 00 05 72 70 63 2d 61`
+
+Той самий виклик із session expiry `0` має `11 00 00 00 00`. Із `0xFFFFFFFF` має `11 ff ff ff ff`. Решта цього кадру та сама, remaining length лишається `0x17`.
+
+Свідок 3.1.1, той самий id і keep alive 15, порівнює кадр побайтово:
+
+`10 11 00 04 4d 51 54 54 04 02 00 0f 00 05 72 70 63 2d 61`
+
+Рівень у ньому `0x04`. Байт `0x11` у ньому відсутній.
+
+`decode_connack_v5` повертає один байт reason code. Успіх — `0x00`. Ненульовий reason code теж повертається як `Ok`, не як документ JSON-RPC і не як новий код `-320xx`. Читач не відкриває сокет.
+
+CONNACK 5.0: фіксований заголовок `0x20`, один байт remaining length, прапори підтвердження, reason code, один байт довжини властивостей і рівно стільки наступних байтів. Біти 7–1 прапорів підтвердження зарезервовані і мусять бути 0. Session Present, біт 0, reason code не замінює. Блок властивостей, який вміщається, читач пропускає і ідентифікатори в ньому не розбирає.
+
+Вектори:
+
+- `20 03 00 00 00` дає `0x00`
+- `20 03 01 00 00` дає `0x00`
+- `20 03 00 84 00` дає `0x84`
+- `20 02 00 00` (CONNACK 3.1.1, без властивостей) дає помилку
+- `20 03 02 00 00` дає помилку
+- `20 04 00 00 02 11` дає помилку
+- порожній буфер дає помилку
+
+Текст помилки кадру — `MQTT CONNACK is rejected`. Текст порожнього id — `MQTT client id is empty`. Текст id із NUL — `MQTT client id is rejected`. URL, пароль і байти секрету в текст помилки не входять. `debug_redacts_the_url_and_the_password` лишається зеленим.
+
+### Межа
+
+`ws-mqtt` на типовому шляху лишається 3.1.1. У payload лишається один кадр `WSU2`. Функція CONNECT цей конверт не пише. `encode_open` не змінюється.
+
+Обидва `#[ignore]` лишаються на своїх місцях. `json-rpc-iot/src/mqtt.rs` тест `second_client_delivers_seq_frames_and_echo_ok` лишається під `#[ignore]`, читає `JSON_RPC_TEST_MQTT_URL` і лишає `set_clean_session(true)`. `json-rpc-iot/src/amqp.rs` тест тієї самої назви лишається під `#[ignore]`. Живий Mosquitto зеленим не називається. Образ `eclipse-mosquitto:2.1.4-alpine` не змінюється. Порт 1883 цей крок не відкриває.
+
+Дірка, яку клітинка називає і цей крок не закриває: решта каталогу властивостей, AUTH, will, request/response information, subscription identifier, shared subscriptions, topic alias, flow control, багатобайтовий remaining length, Clean Start 0, збереження стану сесії і живий брокер MQTT 5.
+
+`docs/README.md` тридцять імен не змінює. Речення про одинадцять імен `WSU2` не змінюється. `docs/TRANSPORTS.md` порядок не змінює. `mqtt` і `ws-mqtt` лишаються `OrderedDuplex`. `http1`, `http3`, `coap` і `ws-coap` не чіпати.
+
+### `RFCS.md`
+
+Рядок зведення `mqtt`, `ws-mqtt` більше не каже «MQTT 5.0 цей носій не говорить». Він каже: окремого RFC немає; клієнт за замовчуванням говорить OASIS MQTT 3.1.1, QoS 1, не retained; корінь відповіді `json-rpc/replies/` лишається; шлях викликача «частково»: CONNECT несе ім’я MQTT і рівень 5, властивість Session Expiry Interval `0x11` і читання reason code CONNACK. Дірка — речення з межі вище. `ws-mqtt` на типовому шляху лишається 3.1.1 і одним кадром `WSU2`.
+
+Секція `## mqtt` більше не каже «OASIS MQTT 5.0 — не профіль» для цього шляху. Вона тримає 3.1.1, QoS 1, не retained, `mqtts://` через rustls і feature `mqtt` для зліпленої бібліотеки, і додає той самий вердикт «частково» з тією самою діркою. Секція `## ws-mqtt` лишає один кадр `WSU2` і «RFC 6455 — не профіль». Речення про типовий шлях 3.1.1 дописується. Інші клітинки, включно з AMQP 0-9-1, не піднімати.
+
+Коментар на початку `json-rpc-iot/src/lib.rs` може назвати шлях викликача. Речення, що зліплений клієнт є MQTT 3.1.1, лишається.
+
+### Свідок
+
+Приймання читає байти. Брокер не потрібен. Команди окремі, без `--exact` і без кількох імен після `--`:
+
+`python3 tools/check-architecture.py`
+
+`cargo test --offline -p json-rpc-iot mqtt5_ -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot debug_redacts_the_url_and_the_password -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot connect_reports_the_missing_feature -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot trait_reconnect_and_close_report_the_missing_feature -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot --features mqtt ws_mqtt_open_is_one_wsu2_frame_and_a_push_reaches_the_observer -- --test-threads=1`
+
+Тести `mqtt5_` зібрані без `--features mqtt`. Фільтр, який на lib дає `0 passed`, прийманням не є. Рядок `tests/brokers.rs` із `0 passed` відмовою не є, коли рядок lib зелений. Два `#[ignore]` не запускати. Попередні попередження iot без фіч `mqtt` і `amqp` не чистити.
 
 ## Крок 5 плану `.ai/plane_other.md`. `ws-coap`, RFC 8323
 
