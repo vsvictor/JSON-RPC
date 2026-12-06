@@ -21,6 +21,8 @@ mod min_max;
 /// The automaton is not a full rewrite of
 /// [draft-ietf-ccwg-bbr-07](https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr-07).
 /// That draft is Experimental, published 2026-11-02, and expires 2027-05-06. It is not an RFC.
+/// The four ProbeBW phases, their gains, the boolean cycle, and the inflight_longterm
+/// increment are pure functions. The packet path remains an incomplete `-07`.
 /// `window` keeps Startup, the ProbeBw gain cycle, ProbeRtt, and recovery, then raises
 /// the result with the §5.5.8.2 QUIC offload budget. The ACK-frequency increment is part of
 /// that budget only after [`BbrConfig::ack_frequency_offload`].
@@ -734,6 +736,142 @@ fn quantization_budget(inflight: u64, offload_budget: u64, min_pipe_cwnd: u64) -
     inflight.max(offload_budget).max(min_pipe_cwnd)
 }
 
+/// Four ProbeBW phases from draft-ietf-ccwg-bbr-07 §5.3.3. Separate from [`Mode`].
+///
+/// The packet path does not call these functions. Startup `2.77` and Drain `0.5`
+/// are not represented here and do not replace `K_DEFAULT_HIGH_GAIN`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ProbeBwPhase {
+    Down,
+    Cruise,
+    Refill,
+    Up,
+}
+
+/// Pacing and cwnd gains in thousandths of one. `900` is `0.90`, `2250` is `2.25`.
+fn probe_bw_gains(phase: ProbeBwPhase) -> (u32, u32) {
+    match phase {
+        ProbeBwPhase::Down => (900, 2000),
+        ProbeBwPhase::Cruise => (1000, 2000),
+        ProbeBwPhase::Refill => (1000, 2000),
+        ProbeBwPhase::Up => (1250, 2250),
+    }
+}
+
+/// Where the §5.3.3.9 cycle is entered. The function does not measure time,
+/// inflight, or loss.
+enum ProbeBwStep {
+    /// Entering ProbeBW. The result is ProbeBW_DOWN.
+    Enter,
+    In(ProbeBwPhase),
+    /// Leaving ProbeRTT. Without `full_bw_reached` none of the four phases is returned.
+    ExitProbeRtt,
+}
+
+/// One step of the ProbeBW cycle. Flags are explicit; branches do not fall through.
+fn advance_probe_bw(
+    step: ProbeBwStep,
+    time_to_probe: bool,
+    time_to_cruise: bool,
+    round_start: bool,
+    time_to_go_down: bool,
+    full_bw_reached: bool,
+) -> Option<ProbeBwPhase> {
+    match step {
+        ProbeBwStep::Enter => Some(ProbeBwPhase::Down),
+        ProbeBwStep::ExitProbeRtt => full_bw_reached.then_some(ProbeBwPhase::Cruise),
+        ProbeBwStep::In(ProbeBwPhase::Down) => Some(if time_to_probe {
+            ProbeBwPhase::Refill
+        } else if time_to_cruise {
+            ProbeBwPhase::Cruise
+        } else {
+            ProbeBwPhase::Down
+        }),
+        ProbeBwStep::In(ProbeBwPhase::Cruise) => Some(if time_to_probe {
+            ProbeBwPhase::Refill
+        } else {
+            ProbeBwPhase::Cruise
+        }),
+        // `time_to_probe` does not cut a REFILL round short.
+        ProbeBwStep::In(ProbeBwPhase::Refill) => Some(if round_start {
+            ProbeBwPhase::Up
+        } else {
+            ProbeBwPhase::Refill
+        }),
+        ProbeBwStep::In(ProbeBwPhase::Up) => Some(if time_to_go_down {
+            ProbeBwPhase::Down
+        } else {
+            ProbeBwPhase::Up
+        }),
+    }
+}
+
+/// `inflight_longterm`. `None` is the draft's Infinity, not `0` and not `u64::MAX`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct InflightLongterm {
+    limit: Option<u64>,
+    accumulated: u64,
+    /// `None` or `Some(0)` skips the division. The slope may still replace this.
+    per_inc: Option<u64>,
+    rounds: u32,
+}
+
+/// §5.3.3.9 `ProbeInflightLongtermUpward`, then the slope when `round_start` is set
+/// and the call did not return early.
+fn probe_inflight_longterm_upward(
+    state: &mut InflightLongterm,
+    cwnd_limited: bool,
+    cwnd: u64,
+    newly_acked: u64,
+    smss: u64,
+    round_start: bool,
+) {
+    let below_limit = match state.limit {
+        None => true,
+        Some(limit) => cwnd < limit,
+    };
+    if !cwnd_limited || below_limit {
+        return;
+    }
+    state.accumulated = state.accumulated.saturating_add(newly_acked);
+    if let Some(per_inc) = state.per_inc.filter(|per_inc| *per_inc > 0) {
+        if state.accumulated >= per_inc {
+            let delta = state.accumulated / per_inc;
+            state.accumulated -= delta * per_inc;
+            let limit = state.limit.expect("limit is present when the flow is not below it");
+            state.limit = Some(limit.saturating_add(delta.saturating_mul(smss)));
+        }
+    }
+    if round_start {
+        raise_inflight_longterm_slope(state, cwnd, smss);
+    }
+}
+
+/// `RaiseInflightLongtermSlope`. `growth` is `1 << rounds` before the counter moves.
+fn raise_inflight_longterm_slope(state: &mut InflightLongterm, cwnd: u64, smss: u64) {
+    let rounds = state.rounds.min(30);
+    let growth = 1u64 << rounds;
+    state.rounds = (rounds + 1).min(30);
+    state.per_inc = Some((cwnd / growth).max(smss));
+}
+
+/// §5.6.4.2 ceiling: `max(inflight, offload budget, MinPipeCwnd)`, plus `2 * SMSS`
+/// only in ProbeBW_UP.
+fn probe_bw_ceiling(
+    phase: ProbeBwPhase,
+    inflight: u64,
+    offload_budget: u64,
+    min_pipe_cwnd: u64,
+    smss: u64,
+) -> u64 {
+    let ceiling = inflight.max(offload_budget).max(min_pipe_cwnd);
+    if phase == ProbeBwPhase::Up {
+        ceiling.saturating_add(smss.saturating_mul(2))
+    } else {
+        ceiling
+    }
+}
+
 // The gain used for the STARTUP, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 // The newly derived CWND gain for STARTUP, 2.
@@ -755,8 +893,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Bbr, BbrConfig, Controller, ack_frequency_increment, offload_budget, quantization_budget,
-        send_quantum,
+        Bbr, BbrConfig, Controller, InflightLongterm, ProbeBwPhase, ProbeBwStep,
+        ack_frequency_increment, advance_probe_bw, offload_budget, probe_bw_ceiling,
+        probe_bw_gains, probe_inflight_longterm_upward, quantization_budget,
+        raise_inflight_longterm_slope, send_quantum,
     };
 
     const SMSS: u64 = 1200;
@@ -798,5 +938,140 @@ mod tests {
         assert_eq!(Controller::window(&bbr), 4800);
         bbr.cwnd = 10_000;
         assert_eq!(Controller::window(&bbr), 10_000);
+    }
+
+    #[test]
+    fn bbr_probe_bw_gains_match_the_thousandths() {
+        assert_eq!(probe_bw_gains(ProbeBwPhase::Down), (900, 2000));
+        assert_eq!(probe_bw_gains(ProbeBwPhase::Cruise), (1000, 2000));
+        assert_eq!(probe_bw_gains(ProbeBwPhase::Refill), (1000, 2000));
+        assert_eq!(probe_bw_gains(ProbeBwPhase::Up), (1250, 2250));
+    }
+
+    #[test]
+    fn bbr_probe_bw_cycle_follows_the_explicit_booleans() {
+        let step = |step, probe, cruise, round, down, full| {
+            advance_probe_bw(step, probe, cruise, round, down, full)
+        };
+        assert_eq!(
+            step(ProbeBwStep::Enter, true, true, true, true, true),
+            Some(ProbeBwPhase::Down)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Down), true, true, false, false, false),
+            Some(ProbeBwPhase::Refill)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Down), false, true, false, false, false),
+            Some(ProbeBwPhase::Cruise)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Down), false, false, false, false, false),
+            Some(ProbeBwPhase::Down)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Cruise), true, false, false, false, false),
+            Some(ProbeBwPhase::Refill)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Cruise), false, true, false, false, false),
+            Some(ProbeBwPhase::Cruise)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Refill), true, false, true, false, false),
+            Some(ProbeBwPhase::Up)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Refill), true, false, false, false, false),
+            Some(ProbeBwPhase::Refill)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Up), false, false, false, true, false),
+            Some(ProbeBwPhase::Down)
+        );
+        assert_eq!(
+            step(ProbeBwStep::In(ProbeBwPhase::Up), true, false, false, false, false),
+            Some(ProbeBwPhase::Up)
+        );
+        assert_eq!(
+            step(ProbeBwStep::ExitProbeRtt, false, false, false, false, true),
+            Some(ProbeBwPhase::Cruise)
+        );
+        assert_eq!(
+            step(ProbeBwStep::ExitProbeRtt, false, false, false, false, false),
+            None
+        );
+    }
+
+    fn longterm(limit: Option<u64>, accumulated: u64, per_inc: Option<u64>, rounds: u32) -> InflightLongterm {
+        InflightLongterm {
+            limit,
+            accumulated,
+            per_inc,
+            rounds,
+        }
+    }
+
+    #[test]
+    fn bbr_probe_bw_inflight_longterm_grows_by_delta_smss() {
+        let mut state = longterm(Some(2400), 0, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut state, true, 2400, 2400, SMSS, false);
+        assert_eq!(state.limit, Some(4800));
+        assert_eq!(state.accumulated, 0);
+        assert_eq!(state.per_inc, Some(1200));
+
+        let mut held = longterm(Some(2400), 0, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut held, false, 2400, 2400, SMSS, false);
+        assert_eq!(held, longterm(Some(2400), 0, Some(1200), 0));
+
+        let mut below = longterm(Some(2400), 0, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut below, true, 2399, 2400, SMSS, true);
+        assert_eq!(below, longterm(Some(2400), 0, Some(1200), 0));
+
+        let mut absent = longterm(None, 0, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut absent, true, 2400, 2400, SMSS, true);
+        assert_eq!(absent, longterm(None, 0, Some(1200), 0));
+
+        let mut partial = longterm(Some(2400), 0, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut partial, true, 2400, 1000, SMSS, false);
+        assert_eq!(partial.accumulated, 1000);
+        assert_eq!(partial.limit, Some(2400));
+
+        let mut carried = longterm(Some(2400), 500, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut carried, true, 2400, 1900, SMSS, false);
+        assert_eq!(carried.accumulated, 0);
+        assert_eq!(carried.limit, Some(4800));
+
+        let mut sloped = longterm(Some(2400), 500, Some(1200), 0);
+        probe_inflight_longterm_upward(&mut sloped, true, 4800, 1900, SMSS, true);
+        assert_eq!(sloped.limit, Some(4800));
+        assert_eq!(sloped.rounds, 1);
+        assert_eq!(sloped.per_inc, Some(4800));
+    }
+
+    #[test]
+    fn bbr_probe_bw_longterm_slope_raises_per_inc() {
+        let mut rounds_0 = longterm(Some(2400), 0, None, 0);
+        raise_inflight_longterm_slope(&mut rounds_0, 4800, SMSS);
+        assert_eq!(rounds_0.rounds, 1);
+        assert_eq!(rounds_0.per_inc, Some(4800));
+
+        let mut rounds_2 = longterm(Some(2400), 0, None, 2);
+        raise_inflight_longterm_slope(&mut rounds_2, 4800, SMSS);
+        assert_eq!(rounds_2.rounds, 3);
+        assert_eq!(rounds_2.per_inc, Some(1200));
+
+        let mut rounds_30 = longterm(Some(2400), 0, None, 30);
+        raise_inflight_longterm_slope(&mut rounds_30, 4800, SMSS);
+        assert_eq!(rounds_30.rounds, 30);
+        assert_eq!(rounds_30.per_inc, Some(1200));
+    }
+
+    #[test]
+    fn bbr_probe_bw_up_ceiling_adds_two_smss() {
+        for phase in [ProbeBwPhase::Down, ProbeBwPhase::Cruise, ProbeBwPhase::Refill] {
+            assert_eq!(probe_bw_ceiling(phase, 100, 2400, 4800, SMSS), 4800);
+        }
+        assert_eq!(probe_bw_ceiling(ProbeBwPhase::Up, 100, 2400, 4800, SMSS), 7200);
     }
 }
