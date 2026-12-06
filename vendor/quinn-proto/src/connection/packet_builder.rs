@@ -42,7 +42,13 @@ impl PacketBuilder {
         ack_eliciting: bool,
         conn: &mut Connection,
     ) -> Option<Self> {
-        let version = conn.version;
+        // 0-RTT stays on the original version after compatible negotiation (RFC 9369 §4.1).
+        let zero_rtt = space_id == SpaceId::Data && conn.spaces[space_id].crypto.is_none();
+        let version = if zero_rtt {
+            conn.original_version
+        } else {
+            conn.version
+        };
         // Initiate key update if we're approaching the confidentiality limit
         let sent_with_keys = conn.spaces[space_id].sent_with_keys;
         if space_id == SpaceId::Data {

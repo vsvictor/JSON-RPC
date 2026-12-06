@@ -2,7 +2,7 @@ use tracing::{debug, trace};
 
 use crate::Instant;
 use crate::connection::spaces::PacketSpace;
-use crate::crypto::{HeaderKey, KeyPair, PacketKey};
+use crate::crypto::{HeaderKey, KeyPair, Keys, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
 use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
@@ -13,6 +13,7 @@ pub(super) fn unprotect_header(
     spaces: &[PacketSpace; 3],
     zero_rtt_crypto: Option<&ZeroRttCrypto>,
     stateless_reset_token: Option<ResetToken>,
+    initial_override: Option<&Keys>,
 ) -> Option<UnprotectHeaderResult> {
     let header_crypto = if partial_decode.is_0rtt() {
         if let Some(crypto) = zero_rtt_crypto {
@@ -22,7 +23,20 @@ pub(super) fn unprotect_header(
             return None;
         }
     } else if let Some(space) = partial_decode.space() {
-        if let Some(ref crypto) = spaces[space].crypto {
+        if space == SpaceId::Initial {
+            if let Some(keys) = initial_override {
+                Some(&*keys.header.remote)
+            } else if let Some(ref crypto) = spaces[space].crypto {
+                Some(&*crypto.header.remote)
+            } else {
+                debug!(
+                    "discarding unexpected {:?} packet ({} bytes)",
+                    space,
+                    partial_decode.len(),
+                );
+                return None;
+            }
+        } else if let Some(ref crypto) = spaces[space].crypto {
             Some(&*crypto.header.remote)
         } else {
             debug!(
@@ -75,6 +89,7 @@ pub(super) fn decrypt_packet_body(
     next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
     path_id: Option<u32>,
     number_base: Option<u64>,
+    initial_override: Option<&Keys>,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
     if !packet.header.is_protected() {
         // Unprotected packets also don't have packet numbers
@@ -94,6 +109,8 @@ pub(super) fn decrypt_packet_body(
     let mut crypto_update = false;
     let crypto = if packet.header.is_0rtt() {
         &zero_rtt_crypto.unwrap().packet
+    } else if space == SpaceId::Initial && initial_override.is_some() {
+        &initial_override.unwrap().packet.remote
     } else if packet_key_phase == conn_key_phase || space != SpaceId::Data {
         &spaces[space].crypto.as_ref().unwrap().packet.remote
     } else if let Some(prev) = prev_crypto.filter(|&crypto|

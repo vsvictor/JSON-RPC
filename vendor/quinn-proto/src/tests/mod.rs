@@ -4533,6 +4533,234 @@ fn negotiate_version_checks_the_first_flight_and_the_long_header() {
 }
 
 #[test]
+fn client_closes_when_the_server_choice_was_not_sent() {
+    use crate::transport_parameters::VersionInformation;
+
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(vec![crate::QUIC_VERSION_1]);
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
+    let mut transport = TransportConfig::default();
+    transport.send_version_information(true);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let (_, mut conn) = endpoint
+        .connect(
+            Instant::now(),
+            client,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            "localhost",
+        )
+        .expect("connect");
+    let mut params = TransportParameters::default();
+    params.version_information = Some(VersionInformation::for_witness(
+        crate::QUIC_VERSION_2,
+        &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+    ));
+    let error = conn
+        .negotiate_version_witness(
+            None,
+            true,
+            &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+            crate::QUIC_VERSION_1,
+            crate::QUIC_VERSION_2,
+            &params,
+        )
+        .expect_err("the sent list was only version 1");
+    assert_eq!(error.code, TransportErrorCode::VERSION_NEGOTIATION_ERROR);
+    assert_eq!(
+        error.reason,
+        "server chosen version is absent from the list this client sent"
+    );
+}
+
+#[test]
+fn first_flight_carries_version_information_under_version_1_salt() {
+    use crate::crypto::rustls::{configured_provider, initial_keys, initial_suite_from_provider};
+    use crate::packet::{FixedLengthConnectionIdParser, Header, PartialDecode};
+    use rustls::quic::Version;
+
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    let mut versions = crate::DEFAULT_SUPPORTED_VERSIONS.to_vec();
+    versions.push(crate::QUIC_VERSION_2);
+    endpoint_config.supported_versions(versions);
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
+    let mut transport = TransportConfig::default();
+    transport.send_version_information(true);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    client.version(crate::QUIC_VERSION_2);
+    let (_, mut conn) = endpoint
+        .connect(
+            Instant::now(),
+            client,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            "localhost",
+        )
+        .expect("connect");
+    let mut buf = Vec::new();
+    let transmit = conn
+        .poll_transmit(Instant::now(), 1, &mut buf)
+        .expect("initial");
+    let datagram = &buf[..transmit.size];
+    assert_eq!(&datagram[1..5], &crate::QUIC_VERSION_1.to_be_bytes());
+
+    let supported = [crate::QUIC_VERSION_1, crate::QUIC_VERSION_2];
+    let suite = initial_suite_from_provider(&configured_provider()).expect("aes-128-gcm");
+    let (partial, _) = PartialDecode::new(
+        BytesMut::from(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &supported,
+        true,
+    )
+    .expect("decode");
+    let dcid = *partial.dst_cid();
+    let v1 = initial_keys(Version::V1, dcid, Side::Server, &suite);
+    let mut packet = partial
+        .finish(Some(&*v1.header.remote))
+        .expect("v1 header protection");
+    let pn = match &packet.header {
+        Header::Initial(header) => header.number.expand(0),
+        _ => panic!("first flight is an Initial"),
+    };
+    v1.packet
+        .remote
+        .decrypt(pn, &packet.header_data, &mut packet.payload)
+        .expect("v1 salt opens the flight that carries version_information");
+    let needle = [
+        0x11, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00, 0x00, 0x01,
+    ];
+    assert!(
+        packet
+            .payload
+            .windows(needle.len())
+            .any(|window| window == needle)
+    );
+
+    let (partial, _) = PartialDecode::new(
+        BytesMut::from(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &supported,
+        true,
+    )
+    .expect("decode");
+    let v2 = initial_keys(Version::V2, dcid, Side::Server, &suite);
+    let v2_opens = match partial.finish(Some(&*v2.header.remote)) {
+        Ok(mut packet) => {
+            let pn = match &packet.header {
+                Header::Initial(header) => header.number.expand(0),
+                _ => 0,
+            };
+            v2.packet
+                .remote
+                .decrypt(pn, &packet.header_data, &mut packet.payload)
+                .is_ok()
+        }
+        Err(_) => false,
+    };
+    assert!(!v2_opens);
+}
+
+#[test]
+fn retry_of_another_version_is_ignored_and_the_token_initial_stays_v1() {
+    use crate::packet::{FixedLengthConnectionIdParser, Header, ProtectedHeader};
+    use std::io::Cursor;
+
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(vec![crate::QUIC_VERSION_1, crate::QUIC_VERSION_2]);
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, true, None);
+    let address = "[::1]:4433".parse().unwrap();
+    let now = Instant::now();
+    let mut client = client_config();
+    client.version(crate::QUIC_VERSION_2);
+    let (_, mut conn) = endpoint
+        .connect(now, client, address, "localhost")
+        .unwrap();
+    assert_eq!(
+        conn.versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_1)
+    );
+    let mut buf = Vec::new();
+    let _ = conn.poll_transmit(now, 1, &mut buf).unwrap();
+    let mut bytes = BytesMut::new();
+    bytes.extend_from_slice(&buf);
+    let ProtectedHeader::Initial(initial) = ProtectedHeader::decode(
+        &mut Cursor::new(bytes),
+        &FixedLengthConnectionIdParser::new(0),
+        &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+        false,
+    )
+    .unwrap() else {
+        panic!("expected an Initial packet")
+    };
+
+    let foreign = Header::Retry {
+        src_cid: ConnectionId::new(&[1; 8]),
+        dst_cid: initial.src_cid,
+        version: crate::QUIC_VERSION_2,
+    };
+    let mut retry = Vec::new();
+    foreign.encode(&mut retry);
+    retry.extend_from_slice(&[0; 32]);
+    let Some(DatagramEvent::ConnectionEvent(_, event)) = endpoint.handle(
+        now,
+        address,
+        None,
+        None,
+        BytesMut::from(&retry[..]),
+        &mut buf,
+    ) else {
+        panic!("Retry must be routed to the client connection")
+    };
+    conn.handle_event(event);
+    assert_eq!(
+        conn.versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_1)
+    );
+
+    let same = Header::Retry {
+        src_cid: ConnectionId::new(&[2; 8]),
+        dst_cid: initial.src_cid,
+        version: initial.version,
+    };
+    let mut retry = Vec::new();
+    same.encode(&mut retry);
+    retry.extend_from_slice(&[9; 24]);
+    let tag = server_config()
+        .crypto
+        .retry_tag(initial.version, &initial.dst_cid, &retry);
+    retry.extend_from_slice(&tag);
+    buf.clear();
+    let Some(DatagramEvent::ConnectionEvent(_, event)) = endpoint.handle(
+        now,
+        address,
+        None,
+        None,
+        BytesMut::from(&retry[..]),
+        &mut buf,
+    ) else {
+        panic!("same-version Retry must be routed")
+    };
+    conn.handle_event(event);
+    assert_eq!(
+        conn.versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_1)
+    );
+    buf.clear();
+    let transmit = conn
+        .poll_transmit(now + Duration::from_secs(1), 1, &mut buf)
+        .expect("Initial carrying the Retry token");
+    assert_eq!(
+        &buf[1..5],
+        &crate::QUIC_VERSION_1.to_be_bytes(),
+        "size {}",
+        transmit.size
+    );
+}
+
+#[test]
 fn reject_short_idcid() {
     let _guard = subscribe();
     let client_addr = "[::2]:7890".parse().unwrap();

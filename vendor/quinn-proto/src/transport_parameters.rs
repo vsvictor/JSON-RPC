@@ -582,10 +582,6 @@ impl TransportParameters {
             || params
                 .initial_max_path_id
                 .is_some_and(|id| id.0 > u64::from(u32::MAX))
-            || (side.is_server()
-                && params
-                    .version_information
-                    .is_some_and(|info| !info.contains(info.chosen)))
         {
             return Err(Error::IllegalValue);
         }
@@ -671,6 +667,11 @@ impl ReservedTransportParameter {
 
 const VERSION_LIST_CAP: usize = 8;
 
+/// RFC 9368 reserved version `0x?a?a?a?a`. It may be offered and is never chosen.
+pub(crate) fn is_reserved_version(version: u32) -> bool {
+    version & 0x0f0f_0f0f == 0x0a0a_0a0a
+}
+
 /// RFC 9368 version_information value: Chosen Version, then Available Versions.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct VersionInformation {
@@ -695,6 +696,16 @@ impl VersionInformation {
         }
         available[len] = crate::QUIC_VERSION_1;
         len += 1;
+        for version in supported {
+            if len == VERSION_LIST_CAP {
+                break;
+            }
+            if !is_reserved_version(*version) || available[..len].contains(version) {
+                continue;
+            }
+            available[len] = *version;
+            len += 1;
+        }
         Self {
             chosen,
             available,
@@ -704,6 +715,10 @@ impl VersionInformation {
 
     pub(crate) fn contains(self, version: u32) -> bool {
         self.available[..self.available_len as usize].contains(&version)
+    }
+
+    pub(crate) fn available_versions(self) -> Vec<u32> {
+        self.available[..self.available_len as usize].to_vec()
     }
 
     /// Chosen version plus the available list, for the RFC 9368 witness.
@@ -749,6 +764,9 @@ impl VersionInformation {
                 return Err(Error::Malformed);
             }
             *slot = version;
+        }
+        if !available[..count].contains(&chosen) {
+            return Err(Error::Malformed);
         }
         Ok(Self {
             chosen,
@@ -1063,6 +1081,66 @@ mod test {
             TransportParameters::read(Side::Client, &mut bad.as_slice()),
             Err(Error::Malformed)
         );
+    }
+
+    #[test]
+    fn v1_connection_closes_malformed_version_information_with_transport_parameter_error() {
+        // Same `Err(e) => Err(e.into())` mapping `TlsSession::transport_parameters` uses.
+        let cases: [&[u8]; 5] = [
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+            &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
+            &[0x00, 0x00, 0x01],
+            &[0x00, 0x00, 0x00, 0x01, 0x00],
+            &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01],
+        ];
+        for value in cases {
+            for side in [Side::Client, Side::Server] {
+                let mut buf = Vec::new();
+                buf.write_var(0x11u64);
+                buf.write_var(value.len() as u64);
+                buf.extend_from_slice(value);
+                let error = TransportParameters::read(side, &mut buf.as_slice()).unwrap_err();
+                assert_eq!(error, Error::Malformed);
+                let close: crate::TransportError = error.into();
+                assert_eq!(
+                    close.code,
+                    crate::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_version_is_listed_and_not_chosen() {
+        let grease = 0x0a0a_0a0a;
+        let server = VersionInformation::for_endpoint(
+            true,
+            &[
+                crate::QUIC_VERSION_1,
+                crate::QUIC_VERSION_2,
+                grease,
+                0x1a1a_1a1a,
+            ],
+        );
+        assert_eq!(server.chosen, crate::QUIC_VERSION_2);
+        assert!(server.contains(grease));
+        assert!(server.contains(0x1a1a_1a1a));
+        assert_ne!(server.chosen, grease);
+        let plain = VersionInformation::for_endpoint(
+            true,
+            &[crate::QUIC_VERSION_1, crate::QUIC_VERSION_2],
+        );
+        assert_eq!(
+            plain.available_versions(),
+            vec![crate::QUIC_VERSION_2, crate::QUIC_VERSION_1]
+        );
+        let client = VersionInformation::for_endpoint(false, &[crate::QUIC_VERSION_1, grease]);
+        assert_eq!(client.chosen, crate::QUIC_VERSION_1);
+        assert!(client.contains(grease));
+        assert!(!client.contains(crate::QUIC_VERSION_2));
+        assert!(!is_reserved_version(crate::QUIC_VERSION_1));
+        assert!(!is_reserved_version(crate::QUIC_VERSION_2));
+        assert!(is_reserved_version(grease));
     }
 
     #[test]

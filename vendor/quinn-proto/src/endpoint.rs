@@ -394,7 +394,7 @@ impl Endpoint {
             tls.set_initial_version(wire_version);
         }
 
-        let conn = self.add_connection(
+        let mut conn = self.add_connection(
             ch,
             wire_version,
             remote_id,
@@ -412,6 +412,9 @@ impl Endpoint {
                 server_name: server_name.into(),
             },
         );
+        if let Some(info) = params.version_information {
+            conn.remember_sent_versions(info.available_versions());
+        }
         Ok((ch, conn))
     }
 
@@ -809,6 +812,7 @@ impl Endpoint {
         let loc_cid = self.local_cid_generator.generate_cid();
 
         let payload = TokenPayload::Retry {
+            version: incoming.packet.header.version,
             address: incoming.addresses.remote,
             orig_dst_cid: incoming.packet.header.dst_cid,
             issued: server_config.time_source.now(),

@@ -446,6 +446,14 @@ impl Header {
         )
     }
 
+    pub(crate) fn long_header_version(&self) -> Option<u32> {
+        match self {
+            Self::Initial(header) => Some(header.version),
+            Self::Long { version, .. } | Self::Retry { version, .. } => Some(*version),
+            Self::Short { .. } | Self::VersionNegotiate { .. } => None,
+        }
+    }
+
     pub(crate) fn dst_cid(&self) -> ConnectionId {
         use Header::*;
         match *self {

@@ -36,6 +36,9 @@ pub trait Session: Send + Sync + 'static {
     /// default keeps both on the session version.
     fn set_initial_version(&mut self, _version: u32) {}
 
+    /// QUIC version a TLS ticket issued by this session belongs to (RFC 9369 §5).
+    fn set_ticket_version(&mut self, _version: u32) {}
+
     /// Get data negotiated during the handshake, if available
     ///
     /// Returns `None` until the connection emits `HandshakeDataReady`.

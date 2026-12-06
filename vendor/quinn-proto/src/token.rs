@@ -145,10 +145,15 @@ impl IncomingToken {
         // Validate token, then convert into Self
         match retry.payload {
             TokenPayload::Retry {
+                version,
                 address,
                 orig_dst_cid,
                 issued,
             } => {
+                // RFC 9369 §4.1: a Retry token belongs to the version that issued it.
+                if version != header.version {
+                    return Err(InvalidRetryTokenError);
+                }
                 if address != remote_address {
                     return Err(InvalidRetryTokenError);
                 }
@@ -162,8 +167,13 @@ impl IncomingToken {
                     validated: true,
                 })
             }
-            TokenPayload::Validation { ip, issued } => {
-                if ip != remote_address.ip() {
+            TokenPayload::Validation {
+                version,
+                ip,
+                issued,
+            } => {
+                // RFC 9369 §5: a rejected NEW_TOKEN leaves the address unverified.
+                if version != header.version || ip != remote_address.ip() {
                     return Ok(unvalidated);
                 }
                 if issued + server_config.validation_token.lifetime
@@ -219,17 +229,24 @@ impl Token {
         // Encode payload
         match self.payload {
             TokenPayload::Retry {
+                version,
                 address,
                 orig_dst_cid,
                 issued,
             } => {
                 buf.put_u8(TokenType::Retry as u8);
+                buf.put_u32(version);
                 encode_addr(&mut buf, address);
                 orig_dst_cid.encode_long(&mut buf);
                 encode_unix_secs(&mut buf, issued);
             }
-            TokenPayload::Validation { ip, issued } => {
+            TokenPayload::Validation {
+                version,
+                ip,
+                issued,
+            } => {
                 buf.put_u8(TokenType::Validation as u8);
+                buf.put_u32(version);
                 encode_ip(&mut buf, ip);
                 encode_unix_secs(&mut buf, issued);
             }
@@ -261,11 +278,13 @@ impl Token {
         let mut reader = &data[..];
         let payload = match TokenType::from_byte((&mut reader).get::<u8>().ok()?)? {
             TokenType::Retry => TokenPayload::Retry {
+                version: decode_version(&mut reader)?,
                 address: decode_addr(&mut reader)?,
                 orig_dst_cid: ConnectionId::decode_long(&mut reader)?,
                 issued: decode_unix_secs(&mut reader)?,
             },
             TokenType::Validation => TokenPayload::Validation {
+                version: decode_version(&mut reader)?,
                 ip: decode_ip(&mut reader)?,
                 issued: decode_unix_secs(&mut reader)?,
             },
@@ -284,6 +303,8 @@ impl Token {
 pub(crate) enum TokenPayload {
     /// Token originating from a Retry packet
     Retry {
+        /// QUIC version of the connection that issued the token (RFC 9369 §5).
+        version: u32,
         /// The client's address
         address: SocketAddr,
         /// The destination connection ID set in the very first packet from the client
@@ -293,6 +314,8 @@ pub(crate) enum TokenPayload {
     },
     /// Token originating from a NEW_TOKEN frame
     Validation {
+        /// QUIC version of the connection that issued the token (RFC 9369 §5).
+        version: u32,
         /// The client's IP address (its port is likely to change between sessions)
         ip: IpAddr,
         /// The time at which this token was issued
@@ -357,6 +380,13 @@ fn encode_unix_secs(buf: &mut Vec<u8>, time: SystemTime) {
 
 fn decode_unix_secs<B: Buf>(buf: &mut B) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(buf.get::<u64>().ok()?))
+}
+
+fn decode_version<B: Buf>(buf: &mut B) -> Option<u32> {
+    if buf.remaining() < 4 {
+        return None;
+    }
+    Some(buf.get_u32())
 }
 
 /// Stateless reset token
@@ -439,11 +469,13 @@ mod test {
         let orig_dst_cid_1 = RandomConnectionIdGenerator::new(MAX_CID_SIZE).generate_cid();
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
         let payload_1 = TokenPayload::Retry {
+            version: crate::QUIC_VERSION_1,
             address: address_1,
             orig_dst_cid: orig_dst_cid_1,
             issued: issued_1,
         };
         let TokenPayload::Retry {
+            version: version_2,
             address: address_2,
             orig_dst_cid: orig_dst_cid_2,
             issued: issued_2,
@@ -452,6 +484,7 @@ mod test {
             panic!("token decoded as wrong variant");
         };
 
+        assert_eq!(crate::QUIC_VERSION_1, version_2);
         assert_eq!(address_1, address_2);
         assert_eq!(orig_dst_cid_1, orig_dst_cid_2);
         assert_eq!(issued_1, issued_2);
@@ -467,10 +500,12 @@ mod test {
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
 
         let payload_1 = TokenPayload::Validation {
+            version: crate::QUIC_VERSION_2,
             ip: ip_1,
             issued: issued_1,
         };
         let TokenPayload::Validation {
+            version: version_2,
             ip: ip_2,
             issued: issued_2,
         } = token_round_trip(payload_1)
@@ -478,6 +513,7 @@ mod test {
             panic!("token decoded as wrong variant");
         };
 
+        assert_eq!(crate::QUIC_VERSION_2, version_2);
         assert_eq!(ip_1, ip_2);
         assert_eq!(issued_1, issued_2);
     }

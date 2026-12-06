@@ -250,6 +250,29 @@ pub struct Connection {
     version: u32,
     /// Version of the client's first flight. Stays put when `version` changes.
     original_version: u32,
+    /// Server Initial receive keys of `original_version`, kept until a Handshake
+    /// packet of the negotiated version is processed (RFC 9369 §4.1).
+    original_initial_keys: Option<Keys>,
+    /// Available versions this client wrote into its first `version_information`.
+    sent_available: Vec<u32>,
+}
+
+/// Initial receive keys of the original version, once negotiation has moved `version`.
+fn original_initial_override<'a>(
+    original_version: u32,
+    current_version: u32,
+    packet_version: Option<u32>,
+    space: Option<SpaceId>,
+    keys: Option<&'a Keys>,
+) -> Option<&'a Keys> {
+    if space == Some(SpaceId::Initial)
+        && packet_version == Some(original_version)
+        && original_version != current_version
+    {
+        keys
+    } else {
+        None
+    }
 }
 
 impl Connection {
@@ -370,6 +393,8 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
             original_version: version,
+            original_initial_keys: None,
+            sent_available: Vec::new(),
         };
         if path_validated {
             this.on_path_validated();
@@ -2465,20 +2490,34 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
-        if let Some(version) = partial_decode.long_header_version() {
-            if version == crate::QUIC_VERSION_2
-                && version != self.version
-                && self.offers_compatible_v2()
-            {
-                self.adopt_negotiated_version(version);
-            }
+        let packet_version = partial_decode.long_header_version();
+        let packet_space = partial_decode.space();
+        let packet_is_0rtt = partial_decode.is_0rtt();
+        // Learn before the drop, so the one packet that teaches version 2 is
+        // decrypted with the keys adopt just installed.
+        if let Some(version) =
+            self.negotiated_from_long_header(packet_version, packet_space, packet_is_0rtt)
+        {
+            self.adopt_negotiated_version(version);
         }
-        if let Some(decoded) = packet_crypto::unprotect_header(
+        if self.drops_other_version(packet_version, packet_space, packet_is_0rtt) {
+            trace!("dropping packet of a version this connection does not use");
+            return;
+        }
+        let decoded = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
             self.peer_params.stateless_reset_token,
-        ) {
+            original_initial_override(
+                self.original_version,
+                self.version,
+                packet_version,
+                packet_space,
+                self.original_initial_keys.as_ref(),
+            ),
+        );
+        if let Some(decoded) = decoded {
             self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
         }
     }
@@ -2505,6 +2544,20 @@ impl Connection {
         if self.is_handshaking() && remote != self.path.remote {
             debug!("discarding packet with unexpected remote during handshake");
             return;
+        }
+
+        // RFC 9369 §4.1. A client ignores a Retry of another version before
+        // authentication, so the counter, the idle timer, and the version stay put.
+        // A Retry sent by a client still reaches the server.
+        if self.side.is_client() {
+            if let Some(packet) = packet.as_ref() {
+                if let Header::Retry { version, .. } = &packet.header {
+                    if *version != self.original_version {
+                        trace!("discarding Retry of another version");
+                        return;
+                    }
+                }
+            }
         }
 
         let was_closed = self.state.is_closed();
@@ -2693,7 +2746,8 @@ impl Connection {
 
         match packet.header {
             Header::Retry {
-                src_cid: rem_cid, ..
+                src_cid: rem_cid,
+                ..
             } => {
                 if self.side.is_server() {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
@@ -2767,6 +2821,7 @@ impl Connection {
             Header::Long {
                 ty: LongType::Handshake,
                 src_cid: rem_cid,
+                version,
                 ..
             } => {
                 if rem_cid != self.rem_handshake_cid {
@@ -2782,6 +2837,7 @@ impl Connection {
                 if self.state.is_closed() {
                     return Ok(());
                 }
+                self.note_negotiated_handshake(version);
 
                 if self.crypto.is_handshaking() {
                     trace!("handshake ongoing");
@@ -3771,6 +3827,7 @@ impl Connection {
 
             let token = Token::new(
                 TokenPayload::Validation {
+                    version: self.version,
                     ip: remote_addr.ip(),
                     issued: server_config.time_source.now(),
                 },
@@ -3916,11 +3973,20 @@ impl Connection {
     }
 
     fn adopt_negotiated_version(&mut self, negotiated: u32) {
-        if self.version == negotiated {
+        if self.version == negotiated || crate::transport_parameters::is_reserved_version(negotiated)
+        {
             return;
+        }
+        // The server keeps the original Initial receive keys. Replacing them
+        // at the moment the §4.1 parameter is accepted does not close the
+        // requirement. The client replaces them: the packet that teaches the
+        // version decrypts with the new keys.
+        if self.side.is_server() && self.original_initial_keys.is_none() {
+            self.original_initial_keys = self.spaces[SpaceId::Initial].crypto.take();
         }
         self.version = negotiated;
         self.crypto.set_initial_version(negotiated);
+        self.crypto.set_ticket_version(negotiated);
         let keys = self
             .crypto
             .initial_keys(&self.initial_dst_cid, self.side());
@@ -3949,7 +4015,73 @@ impl Connection {
                 "server chosen version disagrees with the long header",
             ));
         }
+        if !self.sent_available.is_empty() && !self.sent_available.contains(&info.chosen) {
+            return Err(TransportError::VERSION_NEGOTIATION_ERROR(
+                "server chosen version is absent from the list this client sent",
+            ));
+        }
+        self.crypto.set_ticket_version(info.chosen);
         Ok(())
+    }
+
+    /// Drop a long-header packet whose version is not the one this space uses.
+    /// A short header has no version. Retry and Version Negotiation are not dropped here.
+    fn drops_other_version(
+        &self,
+        version: Option<u32>,
+        space: Option<SpaceId>,
+        is_0rtt: bool,
+    ) -> bool {
+        let Some(version) = version else {
+            return false;
+        };
+        if is_0rtt {
+            return version != self.original_version;
+        }
+        match space {
+            Some(SpaceId::Handshake) => version != self.version,
+            Some(SpaceId::Initial) => version != self.version && version != self.original_version,
+            _ => false,
+        }
+    }
+
+    /// Client learns the negotiated version from the first long header whose
+    /// Version differs from the original. 0-RTT and Retry do not teach it.
+    /// CRYPTO in the original version leaves the negotiated version equal to it.
+    fn negotiated_from_long_header(
+        &self,
+        version: Option<u32>,
+        space: Option<SpaceId>,
+        is_0rtt: bool,
+    ) -> Option<u32> {
+        if !self.side.is_client() || !self.offers_compatible_v2() || is_0rtt || space.is_none() {
+            return None;
+        }
+        let version = version?;
+        if version == self.original_version || version == self.version {
+            return None;
+        }
+        if version != crate::QUIC_VERSION_2
+            || crate::transport_parameters::is_reserved_version(version)
+        {
+            return None;
+        }
+        Some(version)
+    }
+
+    fn note_negotiated_handshake(&mut self, version: u32) {
+        if version == self.version {
+            self.original_initial_keys = None;
+        }
+    }
+
+    pub(crate) fn remember_sent_versions(&mut self, versions: Vec<u32>) {
+        self.sent_available = versions;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn versions_for_test(&self) -> (u32, u32) {
+        (self.original_version, self.version)
     }
 
     /// Records [`Self::negotiate_version`] without changing the negotiation.
@@ -3985,9 +4117,14 @@ impl Connection {
         self.endpoint_config = Arc::new(endpoint);
         self.original_version = original_version;
         self.version = long_header_version;
+        let saved_initial_crypto = self.spaces[SpaceId::Initial].crypto.take();
+        let saved_original_keys = self.original_initial_keys.take();
 
         let result = self.negotiate_version(params);
 
+        self.spaces[SpaceId::Initial].crypto = saved_initial_crypto;
+        self.original_initial_keys = saved_original_keys;
+        self.crypto.set_initial_version(saved_version);
         self.config = saved_config;
         self.endpoint_config = saved_endpoint;
         self.original_version = saved_original;
@@ -4069,6 +4206,8 @@ impl Connection {
             .filter(|id| *id > 0)
             .map(|id| self.multipath.rx_packet(id));
         let wire_len = packet.header_data.len() + packet.payload.len();
+        let header_version = packet.header.long_header_version();
+        let header_space = Some(packet.header.space());
         let result = packet_crypto::decrypt_packet_body(
             packet,
             &self.spaces,
@@ -4078,6 +4217,13 @@ impl Connection {
             self.next_crypto.as_ref(),
             path_id,
             number_base,
+            original_initial_override(
+                self.original_version,
+                self.version,
+                header_version,
+                header_space,
+                self.original_initial_keys.as_ref(),
+            ),
         )?;
 
         let result = match result {
@@ -4178,11 +4324,20 @@ impl Connection {
             panic!("Packets should never be coalesced in tests");
         }
 
+        let packet_version = first_decode.long_header_version();
+        let packet_space = first_decode.space();
         let decrypted_header = packet_crypto::unprotect_header(
             first_decode.clone(),
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
             self.peer_params.stateless_reset_token,
+            original_initial_override(
+                self.original_version,
+                self.version,
+                packet_version,
+                packet_space,
+                self.original_initial_keys.as_ref(),
+            ),
         )?;
 
         let mut packet = decrypted_header.packet?;
@@ -4190,6 +4345,8 @@ impl Connection {
         let number_base = path_id
             .filter(|id| *id > 0)
             .map(|id| self.multipath.rx_packet(id));
+        let header_version = packet.header.long_header_version();
+        let header_space = Some(packet.header.space());
         packet_crypto::decrypt_packet_body(
             &mut packet,
             &self.spaces,
@@ -4199,6 +4356,13 @@ impl Connection {
             self.next_crypto.as_ref(),
             path_id,
             number_base,
+            original_initial_override(
+                self.original_version,
+                self.version,
+                header_version,
+                header_space,
+                self.original_initial_keys.as_ref(),
+            ),
         )
         .ok()?;
 
@@ -4284,17 +4448,28 @@ impl Connection {
             self.endpoint_config.grease_quic_bit,
         )
         .ok()?;
+        let packet_version = partial.long_header_version();
+        let packet_space = partial.space();
         let decrypted = packet_crypto::unprotect_header(
             partial,
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
             self.peer_params.stateless_reset_token,
+            original_initial_override(
+                self.original_version,
+                self.version,
+                packet_version,
+                packet_space,
+                self.original_initial_keys.as_ref(),
+            ),
         )?;
         let mut packet = decrypted.packet?;
         let path_id = self.packet_path_id(&packet);
         let number_base = path_id
             .filter(|id| *id > 0)
             .map(|id| self.multipath.rx_packet(id));
+        let header_version = packet.header.long_header_version();
+        let header_space = Some(packet.header.space());
         let result = packet_crypto::decrypt_packet_body(
             &mut packet,
             &self.spaces,
@@ -4304,6 +4479,13 @@ impl Connection {
             self.next_crypto.as_ref(),
             path_id,
             number_base,
+            original_initial_override(
+                self.original_version,
+                self.version,
+                header_version,
+                header_space,
+                self.original_initial_keys.as_ref(),
+            ),
         )
         .ok()??;
         Some((result.number, packet.payload.to_vec()))
@@ -4992,5 +5174,152 @@ mod tests {
             assert_eq!(negotiate_max_idle_timeout(left, right), result);
             assert_eq!(negotiate_max_idle_timeout(right, left), result);
         }
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    fn connected_client() -> Connection {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut endpoint =
+            crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let now = Instant::now();
+        endpoint
+            .connect(
+                now,
+                config,
+                "[::1]:4433".parse().unwrap(),
+                "localhost",
+            )
+            .unwrap()
+            .1
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    fn server_side(conn: &mut Connection) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server = Arc::new(
+            crate::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap(),
+        );
+        conn.side = super::ConnectionSide::Server {
+            server_config: server,
+        };
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn server_keeps_original_initial_keys_until_negotiated_handshake() {
+        let mut conn = connected_client();
+        let header = b"v1-initial";
+        let plain = b"original-flight";
+        let mut sealed = header.to_vec();
+        sealed.extend_from_slice(plain);
+        let tag_len = conn.spaces[SpaceId::Initial]
+            .crypto
+            .as_ref()
+            .unwrap()
+            .packet
+            .local
+            .tag_len();
+        sealed.resize(sealed.len() + tag_len, 0);
+        conn.spaces[SpaceId::Initial]
+            .crypto
+            .as_ref()
+            .unwrap()
+            .packet
+            .local
+            .encrypt(7, &mut sealed, header.len());
+
+        server_side(&mut conn);
+        conn.adopt_negotiated_version(crate::QUIC_VERSION_2);
+        assert_eq!(conn.original_version, crate::QUIC_VERSION_1);
+        assert_eq!(conn.version, crate::QUIC_VERSION_2);
+        let stashed = conn.original_initial_keys.as_ref().expect("original keys");
+        let mut opened = bytes::BytesMut::from(&sealed[header.len()..]);
+        stashed
+            .packet
+            .local
+            .decrypt(7, header, &mut opened)
+            .expect("stashed original keys open the first flight");
+        assert_eq!(&opened[..], plain);
+        let fresh = conn.spaces[SpaceId::Initial].crypto.as_ref().unwrap();
+        let mut rejected = bytes::BytesMut::from(&sealed[header.len()..]);
+        assert!(fresh.packet.local.decrypt(7, header, &mut rejected).is_err());
+        assert!(fresh.packet.remote.decrypt(7, header, &mut rejected).is_err());
+
+        let grease = 0x0a0a_0a0a;
+        assert!(conn.drops_other_version(Some(grease), Some(SpaceId::Handshake), false));
+        conn.note_negotiated_handshake(grease);
+        assert!(conn.original_initial_keys.is_some());
+        assert_eq!(conn.version, crate::QUIC_VERSION_2);
+        conn.note_negotiated_handshake(crate::QUIC_VERSION_2);
+        assert!(conn.original_initial_keys.is_none());
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn client_learns_version_2_only_from_a_long_header() {
+        let mut conn = connected_client();
+        let mut transport = crate::TransportConfig::default();
+        transport.send_version_information(true);
+        conn.config = Arc::new(transport);
+        let mut endpoint = EndpointConfig::default();
+        endpoint
+            .supported_versions(vec![crate::QUIC_VERSION_1, crate::QUIC_VERSION_2]);
+        conn.endpoint_config = Arc::new(endpoint);
+
+        assert_eq!(
+            conn.negotiated_from_long_header(Some(crate::QUIC_VERSION_1), Some(SpaceId::Initial), false),
+            None
+        );
+        assert_eq!(
+            conn.negotiated_from_long_header(Some(crate::QUIC_VERSION_2), Some(SpaceId::Data), true),
+            None
+        );
+        assert_eq!(
+            conn.negotiated_from_long_header(Some(0x0a0a_0a0a), Some(SpaceId::Handshake), false),
+            None
+        );
+        assert_eq!(
+            conn.negotiated_from_long_header(Some(crate::QUIC_VERSION_2), Some(SpaceId::Initial), false),
+            Some(crate::QUIC_VERSION_2)
+        );
+        server_side(&mut conn);
+        assert_eq!(
+            conn.negotiated_from_long_header(Some(crate::QUIC_VERSION_2), Some(SpaceId::Initial), false),
+            None
+        );
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn zero_rtt_header_stays_on_the_original_version() {
+        let mut conn = connected_client();
+        let keys = conn
+            .crypto
+            .initial_keys(&conn.initial_dst_cid, Side::Client);
+        conn.zero_rtt_crypto = Some(super::packet_crypto::ZeroRttCrypto {
+            header: keys.header.local,
+            packet: keys.packet.local,
+        });
+        conn.spaces[SpaceId::Data].crypto = None;
+        conn.version = crate::QUIC_VERSION_2;
+        assert_eq!(conn.original_version, crate::QUIC_VERSION_1);
+        let mut buf = Vec::new();
+        let built = super::packet_builder::PacketBuilder::new(
+            Instant::now(),
+            SpaceId::Data,
+            conn.rem_handshake_cid,
+            &mut buf,
+            1200,
+            0,
+            false,
+            &mut conn,
+        );
+        assert!(built.is_some());
+        assert_eq!(&buf[1..5], &crate::QUIC_VERSION_1.to_be_bytes());
+        assert_ne!(&buf[1..5], &crate::QUIC_VERSION_2.to_be_bytes());
     }
 }

@@ -439,6 +439,125 @@ fn use_token_expired() {
     assert_eq!(pair.server.known_cids(), 0);
 }
 
+/// RFC 9369 §5. A token belongs to the version that issued it. A v1 token does not open a v2
+/// connection, and the reverse. A rejected validation token leaves the address unverified. A
+/// rejected Retry token is `InvalidRetryTokenError`. An empty or undecodable token stays
+/// unverified.
+#[test]
+fn token_of_another_quic_version_does_not_open_the_connection() {
+    use crate::packet::{InitialHeader, PacketNumber};
+    use crate::token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload};
+
+    let config = server_config();
+    let remote: SocketAddr = "[::1]:4433".parse().unwrap();
+    let issued = config.time_source.now();
+    let orig = ConnectionId::new(&[9; 8]);
+    let dst = ConnectionId::new(&[3; 8]);
+    let src = ConnectionId::new(&[4; 8]);
+
+    let seal = |payload: TokenPayload| -> Bytes {
+        Token::new(payload, &mut rand::rng())
+            .encode(&*config.token_key)
+            .into()
+    };
+    let opened = |result: Result<IncomingToken, InvalidRetryTokenError>| match result {
+        Ok(token) => token,
+        Err(InvalidRetryTokenError) => panic!("a token of this version must open"),
+    };
+    let header = |version: u32, token: Bytes| InitialHeader {
+        dst_cid: dst,
+        src_cid: src,
+        token,
+        number: PacketNumber::U8(0),
+        version,
+    };
+    let retry = |version: u32| TokenPayload::Retry {
+        version,
+        address: remote,
+        orig_dst_cid: orig,
+        issued,
+    };
+    let validation = |version: u32| TokenPayload::Validation {
+        version,
+        ip: remote.ip(),
+        issued,
+    };
+
+    let empty = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_1, Bytes::new()),
+        &config,
+        remote,
+    ));
+    assert!(!empty.validated);
+    assert!(empty.retry_src_cid.is_none());
+
+    let garbage = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_1, vec![7u8; 48].into()),
+        &config,
+        remote,
+    ));
+    assert!(!garbage.validated);
+
+    let same = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_1, seal(retry(QUIC_VERSION_1))),
+        &config,
+        remote,
+    ));
+    assert!(same.validated);
+    assert_eq!(same.orig_dst_cid, orig);
+    assert_eq!(same.retry_src_cid, Some(dst));
+
+    let opened_v2 = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_2, seal(retry(QUIC_VERSION_2))),
+        &config,
+        remote,
+    ));
+    assert!(opened_v2.validated);
+    assert_eq!(opened_v2.orig_dst_cid, orig);
+
+    assert!(matches!(
+        IncomingToken::from_header(
+            &header(QUIC_VERSION_2, seal(retry(QUIC_VERSION_1))),
+            &config,
+            remote,
+        ),
+        Err(InvalidRetryTokenError)
+    ));
+    assert!(matches!(
+        IncomingToken::from_header(
+            &header(QUIC_VERSION_1, seal(retry(QUIC_VERSION_2))),
+            &config,
+            remote,
+        ),
+        Err(InvalidRetryTokenError)
+    ));
+
+    let rejected = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_2, seal(validation(QUIC_VERSION_1))),
+        &config,
+        remote,
+    ));
+    assert!(!rejected.validated);
+    assert!(rejected.retry_src_cid.is_none());
+    assert_eq!(rejected.orig_dst_cid, dst);
+
+    let rejected_back = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_1, seal(validation(QUIC_VERSION_2))),
+        &config,
+        remote,
+    ));
+    assert!(!rejected_back.validated);
+
+    let accepted = opened(IncomingToken::from_header(
+        &header(QUIC_VERSION_2, seal(validation(QUIC_VERSION_2))),
+        &config,
+        remote,
+    ));
+    assert!(accepted.validated);
+    assert!(accepted.retry_src_cid.is_none());
+    assert_eq!(accepted.orig_dst_cid, dst);
+}
+
 pub(super) struct FakeTimeSource(Mutex<SystemTime>);
 
 impl FakeTimeSource {
