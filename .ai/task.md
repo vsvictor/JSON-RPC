@@ -2,7 +2,51 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга має відкритий крок 15 плану `.ai/plane_other.md`. Крок 14 плану прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану прийняті. Крок 16 плану не відкритий. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 16 плану не відкритий.
+Черга має відкритий крок 15.1 плану `.ai/plane_other.md`. Крок 15 плану не прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану прийняті. Крок 16 плану не відкритий. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 16 плану не відкритий.
+
+## Крок 15.1 плану `.ai/plane_other.md`. Цитата `license`
+
+Рев’ю кроку 15 — [NEEDS REFACTORING], 9/10. Блокерів і major немає. Є minor із патчем. Крок 15 не прийнятий. Крок 16 плану не відкривати.
+
+План: `.ai/plane_other.md`, крок 15. Нумерація 15.1 не є кроком черги. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану не переробляти.
+
+### Дірка
+
+`docs/crates-publication.md`, рядки 11 і 23. Обидва об’єкти `crate` містять `"license":null`. Повторний публічний GET у цей перегляд показує, що ключа `license` в об’єкті `crate` немає. Ліцензія лежить на об’єкті версії. Наступне речення кожного розділу вже цитує її правильно: `MIT OR Apache-2.0`. Поле `null` у цитату файл додав сам.
+
+На цьому перегляді:
+
+- `https://crates.io/api/v1/crates/quinn-proto` — HTTP 200, ключа `license` в об’єкті `crate` немає, `max_version` і `newest_version` дорівнюють `0.11.19`, версія `0.11.19` має `"license": "MIT OR Apache-2.0"`.
+- `https://crates.io/api/v1/crates/tstrans-srt-sys` — HTTP 200, ключа `license` в об’єкті `crate` немає, `newest_version` `0.10.0`, версія `0.10.0` має `"license": "MIT OR Apache-2.0"`.
+- `https://crates.io/api/v1/crates/json-rpc-quinn-proto` — HTTP 404, тіло `{"errors":[{"detail":"crate `json-rpc-quinn-proto` does not exist"}]}`.
+
+### Патч
+
+Єдина зміна — два JSON-рядки. Рядок `quinn-proto` стає:
+
+```json
+{"name":"quinn-proto","max_version":"0.11.19","newest_version":"0.11.19","trustpub_only":false,"repository":"https://github.com/quinn-rs/quinn"}
+```
+
+Рядок `tstrans-srt-sys` стає:
+
+```json
+{"name":"tstrans-srt-sys","max_version":"0.10.0","newest_version":"0.10.0","trustpub_only":true,"repository":"https://github.com/aklofas/ts-transformer"}
+```
+
+Речення про об’єкт версії лишаються. Перше речення файлу лишається `This text has not been submitted to crates.io.` Рядок 404 лишається. Іншого імені файл не обирає. Слів `has been published` і «зареєстровано» не з’являється. Рядка `"license":null` у файлі не лишається.
+
+### Що не чіпати
+
+Решта файлу. `Cargo.toml`, `Cargo.lock`, `vendor/`, `NOTICE`, Rust, workflow, `tools/`, `RFCS.md`, `docs/iana-application.md`. `cargo publish` не викликається. Токен реєстру не читається. `publish` лишається `false`. Версія workspace лишається `0.1.0`. Обидва path-патчі лишаються. Крок 16 не відкривається.
+
+### Свідки, які має назвати результат
+
+- У `docs/crates-publication.md` немає рядка `"license":null`.
+- Два JSON-рядки дорівнюють патчу вище.
+- Обидва речення версії і далі цитують `MIT OR Apache-2.0`.
+- `git diff` проти черги кроку 15 містить лише `docs/crates-publication.md`.
+- `python3 tools/check-architecture.py` друкує 20 крейтів.
 
 ## Крок 15 плану `.ai/plane_other.md`. Публікація форків
 
