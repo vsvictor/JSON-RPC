@@ -10,7 +10,7 @@ description = "Command-line client."
 mqtt = ["json-rpc/mqtt"]
 amqp = ["json-rpc/amqp"]
 srt = ["json-rpc/srt"]
-default = []
+default = ["full"]
 full = ["mqtt", "amqp", "srt"]
 
 [dependencies]

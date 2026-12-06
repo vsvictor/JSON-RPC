@@ -110,8 +110,8 @@ def feature_errors(packages):
         if name in FULL_CRATES:
             if features.get("full") != FULL_FEATURES:
                 errors.append(f"{name} feature full must be {FULL_FEATURES}")
-            if "default" not in features or features["default"] != []:
-                errors.append(f"{name} feature default must be []")
+            if features.get("default") != ["full"]:
+                errors.append(f"{name} feature default must be ['full']")
         elif "full" in features:
             errors.append(f"{name} must not define feature full")
         if name == "json-rpc-iot" and features.get("amqp1") != []:

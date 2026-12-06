@@ -11,7 +11,7 @@ name = "json_rpc_ffi"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
-default = []
+default = ["full"]
 mqtt = ["json-rpc/mqtt"]
 amqp = ["json-rpc/amqp"]
 srt = ["json-rpc/srt"]
