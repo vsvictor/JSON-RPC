@@ -2,7 +2,63 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 9 плану `.ai/plane_other.md` прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7 і 8 плану прийняті. Кроки 10–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 10 плану не відкритий.
+Черга має відкритий крок 10 плану `.ai/plane_other.md`. Крок 9 плану прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8 і 9 плану прийняті. Кроки 11–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 11 плану не відкритий.
+
+## Крок 10 плану `.ai/plane_other.md`. ACK frequency
+
+План: `.ai/plane_other.md`, крок 10. Нумерація цього кроку не є кроком 10 черги. Кроки 1–14, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8 і 9 плану не переробляти. Кроки 11–16 плану не відкривати.
+
+Норма — чернетка `draft-ietf-quic-ack-frequency-14`, QUIC Acknowledgment Frequency, опублікована 5 лютого 2026, спливає 9 серпня 2026. Це не RFC. На datatracker номер `-14` лишається останнім нумерованим текстом, стан IESG — Expired. Редакторська копія на GitHub не є наступним номером. Клітинка лишається «немає чинного RFC». Дата читання `2026-12-02` лишається. Слова «відповідає» і «зареєстровано» цей крок не пише. §11 чернетки лише просить тимчасово додати codepoint. Постійним записом IANA вони не є.
+
+Розходження, яке клітинка називає. План каже, що вимкнений peer кадр ігнорує. Правило невідомого типу, яке латка вже має для неузгодженого з’єднання, не є тихим відкиданням. `IterErr::InvalidFrameId` стає `FRAME_ENCODING_ERROR` з причиною `"invalid frame ID"`. Те саме каже RFC 9000 §12.4: невідомий тип кадру — помилка з’єднання `FRAME_ENCODING_ERROR`. Цей крок ставить `0xaf` і `0x1f` на це правило, коли розширення не оголошене. Тихий пропуск цих байтів цей крок не додає.
+
+Дірка, яку крок закриває. `TransportParameters::new` зараз завжди ставить `min_ack_delay: Some(TIMER_GRANULARITY)`. Тоді кожне з’єднання оголошує чернетку, хоча `QuicProfile::default` має `ack_frequency: false`. Кадри `0xaf` і `0x1f` ітератор розбирає завжди, без прапорця. Коментарі цитують `draft-04`, `draft-08` і URL без номера.
+
+### Суть
+
+`QuicProfile::default` лишається `ack_frequency: false`. `json-rpc-quic/src/profile.rs` цей крок не змінює поведінку. `apply_quic_profile` і далі кличе `ack_frequency_config` лише коли прапорець `true`. Типовий профіль кадр не шле і параметр `0xff04de1b` не шле. `bbr`, `multipath`, `version_2`, `compatible_version_negotiation`, `zero_rtt`, Cubic, spin, grease і датаграми цей крок не змінює.
+
+Параметр `min_ack_delay` (`0xff04de1b`) пишеться лише коли `TransportConfig.ack_frequency_config` є `Some`. Значення лишається `TIMER_GRANULARITY`: 1 мс, тобто 1000 мікросекунд. На дроті це `c0 00 00 00 ff 04 de 1b 02 43 e8`: ідентифікатор восьмибайтовим varint, довжина 2, значення 1000 двобайтовим varint. Коли конфіг `None`, цих байтів у записаних параметрах немає.
+
+Кадри чернетки розбираються лише коли цей кінець оголосив параметр і пакет не є 0-RTT. Інакше тип `0xaf` і тип `0x1f` дають `"invalid frame ID"`, як неузгоджені типи RFC 10069. `Iter::new` прапорець лишає вимкненим. Handshake і Initial цей прапорець не вмикають. `process_payload` передає прапорець лише для пакета, який не є 0-RTT, і лише коли локальний `ack_frequency_config` є `Some`.
+
+Надсилання лишається за наявними воротами: `ACK_FREQUENCY` іде, коли конфіг є `Some`, простір Data і peer оголосив `min_ack_delay`. `IMMEDIATE_ACK` на зонді MTU лишається за `peer_supports_ack_frequency`. `peer_params_from_ticket` і далі ставить `min_ack_delay: None`, тож 0-RTT кадр чернетки не шле і параметр з квитка не відновлює. Прийом 0-RTT ці типи не розбирає.
+
+Автомат `AckFrequencyState` цей крок не переписує. `AckFrequencyConfig::default` лишається: поріг ack-eliciting 1, reordering 2, `max_ack_delay: None`. Перший кадр має тип `0xaf`, sequence 0, поріг 1 і reordering 2. Requested Max Ack Delay лишається тим, що вже рахує `candidate_max_ack_delay`. `IMMEDIATE_ACK` лишається типом `0x1f` без полів. Контролер BBR цей крок не чіпає. Крок 11 не відкривати.
+
+Коментар біля кадрів, біля `AckFrequencyConfig` і біля ідентифікатора параметра називає `draft-ietf-quic-ack-frequency-14`. Типи `0xaf` і `0x1f` названі пробними codepoint цієї чернетки, не записом постійного реєстру IANA. Варіант `MinAckDelayDraft07` цей крок не перейменовує.
+
+### Свідок поведінки
+
+Усередині `vendor/quinn-proto`, без сокета. Ім’я нового тесту починається з `ack_frequency_draft14_`.
+
+`TransportParameters::new` з типовим `TransportConfig` не містить `c0 00 00 00 ff 04 de 1b`. Той самий виклик після `ack_frequency_config(Some(AckFrequencyConfig::default()))` містить `c0 00 00 00 ff 04 de 1b 02 43 e8`.
+
+Ітератор без прапорця на байтах типу `0xaf` і на байтах типу `0x1f` дає причину `"invalid frame ID"`. Ітератор з прапорцем розбирає `AckFrequency` і `ImmediateAck`. `ack_frequency_coding` і `immediate_ack_coding` лишаються зеленими через ітератор з прапорцем.
+
+Пара, де клієнт має `AckFrequencyConfig::default()` і сервер теж оголошує параметр, після з’єднання має у клієнта `frame_tx.ack_frequency` не менше 1. Розібраний кадр 1-RTT є `Frame::AckFrequency`: тип `0xaf`, поріг 1, reordering 2. Сервер без конфіга параметр не оголошує, і клієнт йому кадр не шле: `frame_tx.ack_frequency` клієнта лишається 0.
+
+`setup_ack_frequency_test` ставить `ack_frequency_config` і на сервер, щоб сервер оголосив `min_ack_delay` і розібрав кадр клієнта. Поріг 10 і `max_ack_delay` лишаються на клієнті. Твердження `frame_tx.ack_frequency == 1` у клієнта і `frame_rx.ack_frequency` у сервера не ослаблювати. Якщо сервер із конфігом сам шле один `ACK_FREQUENCY` на старті, лічильники тіла тесту лишаються про ACK сервера на ping клієнта.
+
+`QuicProfile::default` у `default_profile_offers_version_2_and_the_nine_name_prefix` лишає `ack_frequency: false` і текст `ack_frequency_config: None`. `ack_frequency_true_sets_the_config` лишає текст `ack_frequency_config: Some`.
+
+### Клітинка
+
+`RFCS.md` змінює лише речення ACK frequency. Дата `2026-12-02` лишається. Вердикт лишається «немає чинного RFC». Речення називає три факти: типовий профіль кадр і параметр `0xff04de1b` не шле; прапорець `true` шле пробні `0xaf` і `0x1f` чернетки `-14`; peer без параметра трактує ці типи як невідомий кадр. Чернетка прострочена `2026-08-09`. Codepoint не є записом IANA. Рядок «BBR, ACK frequency і qlog лишаються вимкненими» для типового профілю лишається. Клітинки RFC 10069, RFC 9369, RFC 9368, RFC 8866, MQTT 5.0 і AMQP 1.0 цей крок не піднімає.
+
+### Що не чіпати
+
+Новий крейт, залежність, ім’я носія, прапорець CLI, функція FFI, змінна середовища. `publish` лишається `false`. Крейтів лишається 20. `Cargo.lock` не змінюється. Сокет не біндиться. `json-rpc-server`, `json-rpc-datagram` і `json-rpc-iot` цей крок не змінює. Крок 9 не переробляти: документ лишається на path 0, `PATH_ABANDON` лишається `7e 75 01 00`, `multipath: false`. Крок 11, BBR, типовий ACK frequency, заявка IANA і слово «зареєстровано» не йдуть.
+
+### Свідки, які має назвати результат
+
+- `python3 tools/check-architecture.py`
+- `cargo test --offline -p json-rpc-quic default_profile_offers_version_2_and_the_nine_name_prefix -- --test-threads=1`
+- `cargo test --offline -p json-rpc-quic ack_frequency_true_sets_the_config -- --test-threads=1`
+- `cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml ack_frequency_ -- --test-threads=1`
+- `cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml a_ticket_does_not_restore_initial_max_path_id -- --test-threads=1`
+
+`--exact` не використовувати. `cargo test -p quinn-proto` не використовувати: крейт виключений. Рядок `0 passed` іншого бінарника не рахується, коли рядок lib зелений. Локальний macOS не є зеленим CI.
 
 ## Крок 9 плану `.ai/plane_other.md`. Повний RFC 10069
 
