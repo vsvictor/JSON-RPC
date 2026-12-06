@@ -5371,6 +5371,160 @@ fn a_non_probing_1200_does_not_leave_before_mtu_is_proved() {
     assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
 }
 
+/// Path 1 takes only an address a datagram already brought. After PATH_ABANDON
+/// the JSON-RPC document leaves on path 0.
+#[test]
+fn rfc10069_document_stays_on_path_0_after_path_1_is_abandoned() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = multipath_pair();
+    let now = pair.time;
+    let path0 = pair.client_conn_mut(client_ch).primary_path_remote();
+    let foreign = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 5), 9));
+    assert_ne!(foreign, path0);
+    pair.client_conn_mut(client_ch)
+        .open_path(1, now)
+        .expect("client opens path 1");
+    assert!(pair
+        .server_conn_mut(server_ch)
+        .open_path(1, now)
+        .is_err());
+    let client_local = pair
+        .client_conn_mut(client_ch)
+        .path_local_cid(1)
+        .expect("client path 1 cid");
+
+    let mut ping = Vec::new();
+    ping.write(FrameType::PING);
+    let same = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_on_path(1, client_local, &ping);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, path0, &same);
+    assert!(pair.client_conn_mut(client_ch).path_remote(1).is_none());
+    assert!(pair.client_conn_mut(client_ch).path_remote(2).is_none());
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+
+    let opened = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_numbered(1, client_local, 1, &ping);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, foreign, &opened);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_remote(1),
+        Some(foreign)
+    );
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+
+    let again = pair
+        .server_conn_mut(server_ch)
+        .seal_1rtt_numbered(1, client_local, 2, &ping);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(now, path0, &again);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_remote(1),
+        Some(foreign)
+    );
+    assert!(!pair.client_conn_mut(client_ch).path_abandoned(1));
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+
+    let mut buf = Vec::new();
+    if let Some(extra) = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut buf)
+    {
+        if extra.destination == foreign {
+            let bytes = buf[..extra.size].to_vec();
+            if let Some((_, payload)) = pair.server_conn_mut(server_ch).decode_datagram(&bytes) {
+                assert!(
+                    !payload.windows(DOCUMENT.len()).any(|window| window == DOCUMENT),
+                    "path 1 carried the document before it was written"
+                );
+            }
+        }
+    }
+
+    pair.client_conn_mut(client_ch).fail_path_validation(1);
+    assert!(pair.client_conn_mut(client_ch).path_abandoned(1));
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_remote(1),
+        Some(foreign)
+    );
+
+    let mut saw_abandon = false;
+    for _ in 0..8 {
+        buf.clear();
+        let Some(sent) = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now, 1, &mut buf)
+        else {
+            break;
+        };
+        let bytes = buf[..sent.size].to_vec();
+        let Some((_, payload)) = pair.server_conn_mut(server_ch).decode_datagram(&bytes) else {
+            continue;
+        };
+        let abandon = frames_of(&payload).into_iter().any(|frame| {
+            matches!(
+                frame,
+                crate::frame::Frame::PathAbandon {
+                    path_id: 1,
+                    error_code: 0,
+                }
+            )
+        });
+        if abandon {
+            assert_eq!(sent.destination, path0);
+            assert!(
+                payload.windows(4).any(|window| window == [0x7e, 0x75, 0x01, 0x00]),
+                "PATH_ABANDON type 0x3e75, path id 1, error 0"
+            );
+            saw_abandon = true;
+            break;
+        }
+    }
+    assert!(saw_abandon, "PATH_ABANDON left on path 0");
+
+    let client = pair.client_conn_mut(client_ch);
+    let stream = client.streams().open(Dir::Uni).expect("uni stream");
+    assert_eq!(
+        client.send_stream(stream).write(DOCUMENT).expect("write"),
+        DOCUMENT.len()
+    );
+
+    let mut saw_document = false;
+    for _ in 0..8 {
+        buf.clear();
+        let Some(sent) = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now, 1, &mut buf)
+        else {
+            break;
+        };
+        let bytes = buf[..sent.size].to_vec();
+        let Some((_, payload)) = pair.server_conn_mut(server_ch).decode_datagram(&bytes) else {
+            continue;
+        };
+        let carries = payload.windows(DOCUMENT.len()).any(|window| window == DOCUMENT);
+        if sent.destination == foreign {
+            assert!(!carries, "path 1 datagram holds the document");
+        }
+        if sent.destination == path0 && carries {
+            saw_document = true;
+            break;
+        }
+    }
+    assert!(saw_document, "document left on path 0");
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0);
+    assert!(pair.client_conn_mut(client_ch).path_abandoned(1));
+    assert_eq!(
+        pair.client_conn_mut(client_ch).path_remote(1),
+        Some(foreign)
+    );
+}
+
+const DOCUMENT: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
 fn issued_path(event: &ConnectionEvent) -> (Option<u32>, ConnectionId) {
     match &event.0 {
         crate::shared::ConnectionEventInner::NewIdentifiers(ids, _, path_id) => {

@@ -1085,6 +1085,8 @@ impl Connection {
         let mtu_ok = self.multipath.mtu_ok(path_id);
         // A padded PATH_CHALLENGE is probing. PATH_ACK or PATH_ABANDON in that same
         // 1200-byte datagram would make it non-probing, which must wait for `mtu_ok`.
+        // STREAM stays on path 0, including after PATH_ABANDON. This datagram does
+        // not carry the JSON-RPC document.
         let pad_challenge = outbound.challenge.is_some() && allowance >= usize::from(MIN_INITIAL_SIZE);
         if pad_challenge && !mtu_ok {
             for &(abandon_id, error_code) in &outbound.abandons {
@@ -4231,22 +4233,27 @@ impl Connection {
             None => return Ok(None),
         };
         if let Some(path_id) = path_id.filter(|id| *id > 0) {
-            // A new 4-tuple on a path id that already has an address is a migration of
-            // that path id. It is applied only after the packet is known to be non-probing.
-            // The first datagram still opens the path here and does not call `Connection::migrate`.
-            if self.multipath.remote_differs(path_id, remote) {
-                self.multipath
-                    .set_migration_candidate(path_id, remote, wire_len);
-            } else {
-                self.multipath.observe_peer_path(
-                    path_id,
-                    remote,
-                    now,
-                    &self.config,
-                    self.allow_mtud,
-                );
-                self.multipath.record_recv(path_id, wire_len);
-                self.multipath.note_datagram(path_id, wire_len);
+            // Path 0's remote is the same 4-tuple. That datagram does not open
+            // another path id and does not move one onto path 0.
+            // A different 4-tuple on a path id that already has an address is a
+            // migration of that path id. It is applied only after the packet is
+            // known to be non-probing. The first datagram still opens the path
+            // here and does not call `Connection::migrate`.
+            if remote != self.path.remote {
+                if self.multipath.remote_differs(path_id, remote) {
+                    self.multipath
+                        .set_migration_candidate(path_id, remote, wire_len);
+                } else {
+                    self.multipath.observe_peer_path(
+                        path_id,
+                        remote,
+                        now,
+                        &self.config,
+                        self.allow_mtud,
+                    );
+                    self.multipath.record_recv(path_id, wire_len);
+                    self.multipath.note_datagram(path_id, wire_len);
+                }
             }
         }
 
@@ -4581,6 +4588,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_abandoned(&self, path_id: u32) -> bool {
         self.multipath.is_abandoned(path_id)
+    }
+
+    /// Consumes `path_id` and queues PATH_ABANDON with error 0, as a failed check does.
+    #[cfg(test)]
+    pub(crate) fn fail_path_validation(&mut self, path_id: u32) {
+        self.multipath.fail_validation(path_id);
     }
 
     #[cfg(test)]
