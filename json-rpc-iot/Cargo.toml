@@ -9,6 +9,7 @@ description = "IoT transport family."
 [features]
 mqtt = ["dep:rumqttc"]
 amqp = ["dep:lapin", "dep:futures-util"]
+amqp1 = []
 
 [dependencies]
 json-rpc-core = { path = "../json-rpc-core" }

@@ -1,0 +1,221 @@
+//! AMQP 1.0 frames the caller asked for. The linked client stays 0-9-1.
+//! These functions do not open a socket and do not call lapin.
+
+use json_rpc_transport::TransportError;
+
+/// Link role on an AMQP 1.0 attach. There is no [`Default`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Amqp1Role {
+    /// Wire boolean false, `0x42`.
+    Sender,
+    /// Wire boolean true, `0x41`.
+    Receiver,
+}
+
+/// Protocol header `AMQP` 0 1 0 0. SASL protocol id 3 is not written.
+pub fn encode_amqp1_header() -> [u8; 8] {
+    *b"AMQP\x00\x01\x00\x00"
+}
+
+/// Open with only the container-id. The frame channel is 0.
+///
+/// `max-frame-size` stays absent. This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP container id is empty` when `container_id` is
+/// empty, `AMQP container id is rejected` when it contains a zero byte, and
+/// `AMQP frame is too long` when the string exceeds 255 bytes or the list
+/// does not fit in list8.
+pub fn encode_amqp1_open(container_id: &str) -> Result<Vec<u8>, TransportError> {
+    reject_text(
+        container_id,
+        "AMQP container id is empty",
+        "AMQP container id is rejected",
+    )?;
+    let mut elements = Vec::new();
+    push_str(&mut elements, container_id)?;
+    frame(0, 0x10, 1, &elements)
+}
+
+/// Begin. `remote-channel` is null and `next-outgoing-id` is 0.
+///
+/// The windows are the caller's values. Session state is not stored.
+/// This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_begin(
+    channel: u16,
+    incoming_window: u32,
+    outgoing_window: u32,
+) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    elements.push(0x40);
+    push_uint(&mut elements, 0);
+    push_uint(&mut elements, incoming_window);
+    push_uint(&mut elements, outgoing_window);
+    frame(channel, 0x11, 4, &elements)
+}
+
+/// Attach with name, handle, and role. Source and target stay absent.
+///
+/// This function does not open a socket and does not write a `WSU2` envelope.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP link name is empty` when `name` is empty,
+/// `AMQP link name is rejected` when it contains a zero byte, and
+/// `AMQP frame is too long` when the string exceeds 255 bytes or the list
+/// does not fit in list8.
+pub fn encode_amqp1_attach(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role: Amqp1Role,
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(name, "AMQP link name is empty", "AMQP link name is rejected")?;
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    push_uint(&mut elements, handle);
+    elements.push(match role {
+        Amqp1Role::Sender => 0x42,
+        Amqp1Role::Receiver => 0x41,
+    });
+    frame(channel, 0x12, 3, &elements)
+}
+
+fn reject_text(text: &str, empty: &str, nul: &str) -> Result<(), TransportError> {
+    if text.is_empty() {
+        return Err(TransportError::new(empty));
+    }
+    if text.as_bytes().contains(&0) {
+        return Err(TransportError::new(nul));
+    }
+    Ok(())
+}
+
+fn push_str(out: &mut Vec<u8>, text: &str) -> Result<(), TransportError> {
+    if text.len() > 255 {
+        return Err(TransportError::new("AMQP frame is too long"));
+    }
+    out.push(0xa1);
+    out.push(text.len() as u8);
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn push_uint(out: &mut Vec<u8>, value: u32) {
+    match value {
+        0 => out.push(0x43),
+        1..=255 => {
+            out.push(0x52);
+            out.push(value as u8);
+        }
+        _ => {
+            out.push(0x70);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+}
+
+/// `list_size` counts the count byte and the elements.
+fn frame(channel: u16, code: u8, count: u8, elements: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let list_body = 1 + elements.len();
+    let Ok(list_size) = u8::try_from(list_body) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let mut out = Vec::with_capacity(14 + elements.len());
+    let size = u32::try_from(14 + elements.len())
+        .map_err(|_| TransportError::new("AMQP frame is too long"))?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.push(2);
+    out.push(0);
+    out.extend_from_slice(&channel.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x53, code, 0xc0, list_size, count]);
+    out.extend_from_slice(elements);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amqp1_header_open_begin_and_attach_match_the_vectors() {
+        assert_eq!(
+            encode_amqp1_header(),
+            [0x41, 0x4d, 0x51, 0x50, 0x00, 0x01, 0x00, 0x00]
+        );
+        assert_eq!(
+            encode_amqp1_open("rpc").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x13, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x10, 0xc0, 0x06, 0x01,
+                0xa1, 0x03, 0x72, 0x70, 0x63,
+            ]
+        );
+        let begin = encode_amqp1_begin(0, 1, 1).unwrap();
+        assert_eq!(
+            begin,
+            [
+                0x00, 0x00, 0x00, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x11, 0xc0, 0x07, 0x04,
+                0x40, 0x43, 0x52, 0x01, 0x52, 0x01,
+            ]
+        );
+        let mut on_channel_one = begin;
+        on_channel_one[6] = 0x00;
+        on_channel_one[7] = 0x01;
+        assert_eq!(encode_amqp1_begin(1, 1, 1).unwrap(), on_channel_one);
+        assert_eq!(
+            encode_amqp1_attach(0, "rpc", 0, Amqp1Role::Sender).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x08, 0x03,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42,
+            ]
+        );
+        let receiver = encode_amqp1_attach(0, "rpc", 0, Amqp1Role::Receiver).unwrap();
+        assert_eq!(receiver[receiver.len() - 2..], [0x43, 0x41]);
+    }
+
+    #[test]
+    fn amqp1_uint_zero_and_wide_values_use_the_named_forms() {
+        let zero = encode_amqp1_begin(0, 0, 0).unwrap();
+        assert_eq!(&zero[zero.len() - 4..], &[0x40, 0x43, 0x43, 0x43]);
+        let wide = encode_amqp1_begin(0, 256, 1).unwrap();
+        assert_eq!(
+            &wide[wide.len() - 9..],
+            &[0x40, 0x43, 0x70, 0x00, 0x00, 0x01, 0x00, 0x52, 0x01]
+        );
+    }
+
+    #[test]
+    fn amqp1_ids_and_overlong_frames_are_rejected() {
+        assert_eq!(
+            encode_amqp1_open("").unwrap_err().to_string(),
+            "AMQP container id is empty"
+        );
+        let nul = encode_amqp1_open("secret\0").unwrap_err();
+        assert_eq!(nul.to_string(), "AMQP container id is rejected");
+        assert!(!nul.to_string().contains("secret"));
+        assert_eq!(
+            encode_amqp1_attach(0, "", 0, Amqp1Role::Sender)
+                .unwrap_err()
+                .to_string(),
+            "AMQP link name is empty"
+        );
+        let name = encode_amqp1_attach(0, "a\0b", 0, Amqp1Role::Receiver).unwrap_err();
+        assert_eq!(name.to_string(), "AMQP link name is rejected");
+        assert!(!name.to_string().contains('\0'));
+        let long = "a".repeat(256);
+        let over = encode_amqp1_open(&long).unwrap_err();
+        assert_eq!(over.to_string(), "AMQP frame is too long");
+        assert!(!over.to_string().contains(&long));
+        let list = "b".repeat(253);
+        assert_eq!(
+            encode_amqp1_open(&list).unwrap_err().to_string(),
+            "AMQP frame is too long"
+        );
+    }
+}

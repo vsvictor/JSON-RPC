@@ -2,7 +2,9 @@
 //!
 //! MQTT 3.1.1 and AMQP 0-9-1 clients. The linked MQTT client stays 3.1.1.
 //! The caller path encodes CONNECT level 5 with Session Expiry Interval `0x11`
-//! and reads a CONNACK reason code. The WebSocket variants carry one `WSU2`
+//! and reads a CONNACK reason code. The linked AMQP client stays 0-9-1.
+//! Feature `amqp1` encodes the protocol header and the open, begin, and attach
+//! frames. The WebSocket variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
 //! per CoAP message. `WSU2` is private to this crate.
@@ -27,9 +29,15 @@ mod wsu2;
 mod tls;
 
 mod amqp;
+#[cfg(feature = "amqp1")]
+mod amqp1;
 mod mqtt;
 
 pub use amqp::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
+#[cfg(feature = "amqp1")]
+pub use amqp1::{
+    Amqp1Role, encode_amqp1_attach, encode_amqp1_begin, encode_amqp1_header, encode_amqp1_open,
+};
 pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
 pub use coap_dtls::CoapDtlsSession;
 pub use coap_udp::{
