@@ -1,3 +1,4 @@
 armv7-linux-androideabi: ELF 32-bit LSB pie executable, ARM, EABI5 version 1 (SYSV), dynamically linked, interpreter /system/bin/linker, not stripped
 x86_64-linux-android: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /system/bin/linker64, not stripped
 Підключені пристрої мають ABI arm64-v8a. Образу armeabi-v7a немає. Емулятор 37.3.10 на хості arm64 гостьовий x86_64 не приймає.
+USB 9FT9K20613907508 HUAWEI DRA_LX9 Android 10: ro.product.cpu.abi=armeabi-v7a, abilist=armeabi-v7a,armeabi. Це журнал пристрою. Крос-збірка, проходження UDP-Lite, DCCP, SRT і SCTP і зелений CI це не є.
