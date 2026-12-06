@@ -1,7 +1,10 @@
 //! CoAP over UDP. `ws-coap` puts one private `WSU2` frame in the payload.
 //!
-//! Observe, Uri-Path, Content-Format, Block1, and Block2 sit on the CoAP
-//! header. The `WSU2` frame stays the payload. A unary call is one confirmable
+//! Observe, Uri-Path, Content-Format, Block1, Block2, Echo, and Request-Tag
+//! sit on the CoAP header. Echo is one value for the whole socket: the first
+//! frame of a Content response carries it while it is set, and a later Block2
+//! frame of that response does not. Request-Tag stays inside one token's
+//! Block1 assembly and is not a second key. The `WSU2` frame stays the payload. A unary call is one confirmable
 //! POST and one piggybacked Content (or an empty acknowledgement). A body that
 //! does not fit in 1152 bytes is split into Block1 or Block2 and joined before
 //! the dispatcher sees it. A stream keeps that POST's token. The first frame
@@ -50,8 +53,9 @@ use tokio::{
 };
 
 use crate::coap::{
-    BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON,
-    TYPE_NON, TYPE_RST, WireOptions, decode, encode, encode_with, split_body,
+    BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, ECHO_MAX_LEN, ECHO_MIN_LEN, MAX_PACKET,
+    Packet, TYPE_ACK, TYPE_CON, TYPE_NON, TYPE_RST, WireOptions, decode, encode, encode_with,
+    split_body,
 };
 use crate::wsu2::{self, Frame};
 
@@ -93,6 +97,17 @@ pub struct RunningCoap {
     task: Option<JoinHandle<()>>,
     sessions: SessionSet,
     deadline: Duration,
+    echo: Arc<Mutex<EchoSlot>>,
+}
+
+/// One Echo value for the whole socket, plus the freshness of the last POST.
+///
+/// `fresh` stays empty until the first decoded POST. The issued bytes are not
+/// written to a log.
+#[derive(Default)]
+struct EchoSlot {
+    issued: Option<Vec<u8>>,
+    fresh: Option<bool>,
 }
 
 impl RunningCoap {
@@ -112,6 +127,34 @@ impl RunningCoap {
     pub async fn shutdown(self) {
         let deadline = self.deadline;
         self.shutdown_within(deadline).await;
+    }
+
+    /// Install the Echo bytes for this socket.
+    ///
+    /// The length must be 1 to 40. Any other length leaves the current bytes
+    /// in place and returns an error. A later call replaces the previous
+    /// bytes. The value is not written to a log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when `bytes` is shorter than 1 or longer
+    /// than 40.
+    pub fn issue_echo(&self, bytes: &[u8]) -> Result<(), TransportError> {
+        if !(ECHO_MIN_LEN..=ECHO_MAX_LEN).contains(&bytes.len()) {
+            return Err(TransportError::new("CoAP Echo must be 1 to 40 bytes"));
+        }
+        let mut slot = self.echo.lock().unwrap_or_else(|error| error.into_inner());
+        slot.issued = Some(bytes.to_vec());
+        Ok(())
+    }
+
+    /// Freshness of the last decoded POST on this socket.
+    ///
+    /// `None` before that POST. `Some(true)` when its Echo bytes were the
+    /// ones this socket had issued. Any other POST is `Some(false)`.
+    pub fn echo_matched(&self) -> Option<bool> {
+        let slot = self.echo.lock().unwrap_or_else(|error| error.into_inner());
+        slot.fresh
     }
 
     /// [`Self::shutdown`] with `deadline` instead of the stored one.
@@ -939,6 +982,8 @@ fn absorb(guard: &mut DemuxState, packet: Packet) -> Option<Packet> {
         content_format: packet.content_format,
         block1: None,
         block2: None,
+        echo: None,
+        request_tag: None,
     })
 }
 
@@ -1046,6 +1091,8 @@ fn empty_ping_reply(packet: &Packet) -> bool {
         && packet.content_format.is_none()
         && packet.block1.is_none()
         && packet.block2.is_none()
+        && packet.echo.is_none()
+        && packet.request_tag.is_none()
 }
 
 fn request_is_stream(body: &[u8]) -> bool {
@@ -1132,8 +1179,10 @@ where
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
     let sessions = SessionSet::new();
+    let echo = Arc::new(Mutex::new(EchoSlot::default()));
+    let task_echo = Arc::clone(&echo);
     let task = tokio::spawn(async move {
-        run(socket, protocol, task_stop, wsu2).await;
+        run(socket, protocol, task_stop, wsu2, task_echo).await;
     });
     Ok(RunningCoap {
         local_addr,
@@ -1141,10 +1190,17 @@ where
         task: Some(task),
         sessions,
         deadline: SHUTDOWN_DEADLINE,
+        echo,
     })
 }
 
-async fn run<P>(socket: UdpSocket, protocol: Arc<P>, stop: CancellationToken, wsu2: bool)
+async fn run<P>(
+    socket: UdpSocket,
+    protocol: Arc<P>,
+    stop: CancellationToken,
+    wsu2: bool,
+    echo: Arc<Mutex<EchoSlot>>,
+)
 where
     P: JsonRpcProtocol + SessionProtocol,
 {
@@ -1190,6 +1246,10 @@ where
         if packet.code != CODE_POST {
             continue;
         }
+        // Counted before Block1 assembly. A repeated message id already
+        // returned on the cache path and is not counted again. A decode
+        // failure never reaches this point.
+        note_post_echo(&echo, &packet.echo);
         let document = match take_request(&mut inbox, &packet) {
             RequestBody::Incomplete => {
                 if let Ok(reply) =
@@ -1220,7 +1280,14 @@ where
         // Register before the notify task can send. Later posts update `book`.
         let ack_observe = registration_value(&book, &packet);
         if let Some(incoming) = peers.take_notify(peer) {
-            spawn_notify(Arc::clone(&socket), peer, wsu2, incoming, Arc::clone(&book));
+            spawn_notify(
+                Arc::clone(&socket),
+                peer,
+                wsu2,
+                incoming,
+                Arc::clone(&book),
+                Arc::clone(&echo),
+            );
         }
         if request_is_stream(&document) {
             drive_stream(
@@ -1236,6 +1303,7 @@ where
                 &stop,
                 &mut buffer,
                 ack_observe,
+                &echo,
             )
             .await;
             continue;
@@ -1247,6 +1315,7 @@ where
             wsu2,
             &document,
             ack_observe,
+            &echo,
         )
         .await
         else {
@@ -1265,6 +1334,32 @@ enum RequestBody {
     Drop,
 }
 
+fn note_post_echo(slot: &Mutex<EchoSlot>, request_echo: &Option<Vec<u8>>) {
+    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    let matched = guard
+        .issued
+        .as_ref()
+        .is_some_and(|issued| request_echo.as_ref() == Some(issued));
+    if matched {
+        guard.issued = None;
+    }
+    guard.fresh = Some(matched);
+}
+
+fn issued_echo(slot: &Mutex<EchoSlot>) -> Option<Vec<u8>> {
+    let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    guard.issued.clone()
+}
+
+/// Echo is not repeatable. [`split_body`](crate::coap::split_body) copies the
+/// option onto every piece so the first frame's size includes it. Later
+/// pieces of that same response drop it.
+fn echo_on_first_frame_only(pieces: &mut [(WireOptions, Vec<u8>)]) {
+    for (options, _) in pieces.iter_mut().skip(1) {
+        options.echo = None;
+    }
+}
+
 fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) -> RequestBody {
     let Some(block) = packet.block1.clone() else {
         if packet.payload.len() > MAX_MESSAGE_BYTES {
@@ -1272,13 +1367,20 @@ fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) ->
         }
         return RequestBody::Ready(packet.payload.clone());
     };
-    if !inbox.contains_key(&packet.token) && inbox.len() >= INBOX_CAP {
+    if let Some(assembly) = inbox.get(&packet.token) {
+        // A different tag does not join this token, does not open another
+        // key, and does not evict. The assembly stays incomplete.
+        if !assembly.same_tag(&packet.request_tag) {
+            return RequestBody::Incomplete;
+        }
+    } else if inbox.len() >= INBOX_CAP {
         if let Some(old) = inbox.keys().next().cloned() {
             inbox.remove(&old);
         }
     }
     let joined = {
         let assembly = inbox.entry(packet.token.clone()).or_default();
+        assembly.remember_tag(&packet.request_tag);
         assembly.push(&block, packet.payload.clone())
     };
     let Some(joined) = joined else {
@@ -1413,11 +1515,13 @@ fn spawn_notify(
     wsu2: bool,
     mut incoming: mpsc::Receiver<Vec<u8>>,
     observe: Arc<Mutex<ObserveState>>,
+    echo: Arc<Mutex<EchoSlot>>,
 ) {
     tokio::spawn(async move {
         let ids = AtomicU16::new(1);
         while let Some(document) = incoming.recv().await {
-            if send_notify(&socket, peer, wsu2, &ids, &document, &observe).await == NotifyStep::Stop
+            if send_notify(&socket, peer, wsu2, &ids, &document, &observe, &echo).await
+                == NotifyStep::Stop
             {
                 break;
             }
@@ -1438,7 +1542,9 @@ enum NotifyStep {
 /// same token, and one Observe value on every Block2 frame. An engaged peer
 /// with no tokens left sends nothing. `frame_payload`, `split_body`, or
 /// `encode_with` failing stops the task. A `send_to` error drops the rest of
-/// this document and allows the next one.
+/// this document and allows the next one. While the socket Echo slot is set,
+/// the first frame of each copy carries those bytes. Later Block2 frames of
+/// that copy do not. The copy does not consume the slot or change freshness.
 async fn send_notify(
     socket: &UdpSocket,
     peer: SocketAddr,
@@ -1446,6 +1552,7 @@ async fn send_notify(
     ids: &AtomicU16,
     document: &[u8],
     observe: &Mutex<ObserveState>,
+    echo: &Mutex<EchoSlot>,
 ) -> NotifyStep {
     let Some(payload) = frame_payload(document, wsu2) else {
         return NotifyStep::Stop;
@@ -1454,13 +1561,17 @@ async fn send_notify(
     if targets.is_empty() {
         return NotifyStep::Next;
     }
+    // Copied out of the lock before any send. A notification is not a POST.
+    let echo_bytes = issued_echo(echo);
     let mut frames = Vec::new();
     for (token, observe_value) in &targets {
         let mut options = document_options(document);
         options.observe = *observe_value;
-        let Ok(pieces) = split_body(token.len(), options, &payload, false) else {
+        options.echo = echo_bytes.clone();
+        let Ok(mut pieces) = split_body(token.len(), options, &payload, false) else {
             return NotifyStep::Stop;
         };
+        echo_on_first_frame_only(&mut pieces);
         for (opts, chunk) in &pieces {
             let id = alloc_non_id(ids);
             let Ok(bytes) = encode_with(TYPE_NON, CODE_CONTENT, id, token, opts, chunk) else {
@@ -1510,6 +1621,7 @@ async fn drive_stream<P>(
     stop: &CancellationToken,
     buffer: &mut [u8],
     ack_observe: Option<u32>,
+    echo: &Mutex<EchoSlot>,
 ) where
     P: SessionProtocol,
 {
@@ -1540,6 +1652,7 @@ async fn drive_stream<P>(
                 &mut sent_any,
                 &frame,
                 ack_observe,
+                echo,
             )
             .await
             {
@@ -1563,6 +1676,7 @@ async fn drive_stream<P>(
                     &mut sent_any,
                     &document,
                     ack_observe,
+                    echo,
                 )
                 .await
                 {
@@ -1667,6 +1781,7 @@ async fn send_frame(
     sent_any: &mut bool,
     frame: &[u8],
     ack_observe: Option<u32>,
+    echo: &Mutex<EchoSlot>,
 ) -> bool {
     let Some(payload) = frame_payload(frame, wsu2) else {
         return false;
@@ -1674,14 +1789,17 @@ async fn send_frame(
     // The value is the one `registration_value` already returned. Only the
     // first frame of this response carries it. Later frames stay on
     // `document_options`, which leaves Observe empty. `split_body` copies
-    // these options onto every Block2 piece of this frame.
+    // these options onto every Block2 piece of this frame. Echo is included
+    // in that size, then removed from every piece after the first.
     let mut options = document_options(frame);
     if *first {
         options.observe = ack_observe;
     }
-    let Ok(pieces) = split_body(token.len(), options, &payload, false) else {
+    options.echo = issued_echo(echo);
+    let Ok(mut pieces) = split_body(token.len(), options, &payload, false) else {
         return false;
     };
+    echo_on_first_frame_only(&mut pieces);
     let mut cursor = *last_id;
     let mut encoded = Vec::with_capacity(pieces.len());
     for (index, (opts, chunk)) in pieces.iter().enumerate() {
@@ -1777,11 +1895,12 @@ async fn reply_unary<P>(
     wsu2: bool,
     document: &[u8],
     observe: Option<u32>,
+    echo: &Mutex<EchoSlot>,
 ) -> Option<Vec<Vec<u8>>>
 where
     P: JsonRpcProtocol,
 {
-    let (payload, options) = match protocol
+    let (payload, mut options) = match protocol
         .handle_message_with_context(document, context)
         .await
     {
@@ -1796,7 +1915,9 @@ where
             return Some(vec![bytes]);
         }
     };
-    let pieces = split_body(packet.token.len(), options, &payload, false).ok()?;
+    options.echo = issued_echo(echo);
+    let mut pieces = split_body(packet.token.len(), options, &payload, false).ok()?;
+    echo_on_first_frame_only(&mut pieces);
     let mut out = Vec::with_capacity(pieces.len());
     let mut last_id = packet.message_id;
     for (index, (opts, chunk)) in pieces.iter().enumerate() {
@@ -2885,6 +3006,7 @@ mod tests {
             wsu2,
             rx,
             Arc::new(std::sync::Mutex::new(super::ObserveState::default())),
+            Arc::new(std::sync::Mutex::new(super::EchoSlot::default())),
         );
         for document in documents {
             tx.send(document).await.unwrap();
@@ -3514,6 +3636,474 @@ mod tests {
         let seen = deliver_notify(true, &packets).await;
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].as_ref(), document);
+        server.shutdown().await;
+    }
+
+    fn tagged_block(
+        token: &[u8],
+        num: u32,
+        more: bool,
+        payload: &[u8],
+        tag: Option<Vec<u8>>,
+    ) -> Packet {
+        let options = WireOptions {
+            block1: Some(crate::coap::Block { num, more, szx: 4 }),
+            request_tag: tag,
+            ..WireOptions::default()
+        };
+        let bytes = encode_with(TYPE_CON, CODE_POST, 1, token, &options, payload).unwrap();
+        decode(&bytes).unwrap()
+    }
+
+    fn ready(
+        inbox: &mut std::collections::HashMap<Vec<u8>, crate::coap::BlockAssembly>,
+        packet: &Packet,
+    ) -> Vec<u8> {
+        match super::take_request(inbox, packet) {
+            super::RequestBody::Ready(body) => body,
+            super::RequestBody::Incomplete => panic!("block stayed incomplete"),
+            super::RequestBody::Drop => panic!("block was dropped"),
+        }
+    }
+
+    fn stalled(
+        inbox: &mut std::collections::HashMap<Vec<u8>, crate::coap::BlockAssembly>,
+        packet: &Packet,
+    ) {
+        match super::take_request(inbox, packet) {
+            super::RequestBody::Incomplete => {}
+            super::RequestBody::Ready(_) => panic!("tag entered the body"),
+            super::RequestBody::Drop => panic!("tag was dropped"),
+        }
+    }
+
+    #[test]
+    fn two_tokens_with_the_same_request_tag_stay_separate() {
+        let mut inbox = std::collections::HashMap::new();
+        let tag = Some(vec![7, 7]);
+        let token_a = b"aa".to_vec();
+        let token_b = b"bb".to_vec();
+        stalled(
+            &mut inbox,
+            &tagged_block(&token_a, 0, true, b"AAA", tag.clone()),
+        );
+        stalled(
+            &mut inbox,
+            &tagged_block(&token_b, 0, true, b"BBB", tag.clone()),
+        );
+        assert_eq!(inbox.len(), 2);
+        let keys = inbox.keys().cloned().collect::<std::collections::HashSet<_>>();
+        assert!(keys.contains(&token_a));
+        assert!(keys.contains(&token_b));
+        let body_a = ready(
+            &mut inbox,
+            &tagged_block(&token_a, 1, false, b"aaa", tag.clone()),
+        );
+        assert_eq!(body_a, b"AAAaaa");
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox.contains_key(&token_b));
+        assert!(!inbox.contains_key(&token_a));
+        let body_b = ready(&mut inbox, &tagged_block(&token_b, 1, false, b"bbb", tag));
+        assert_eq!(body_b, b"BBBbbb");
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn different_request_tag_does_not_enter_the_token_assembly() {
+        let mut inbox = std::collections::HashMap::new();
+        let unary = {
+            let options = WireOptions {
+                request_tag: Some(vec![1]),
+                ..WireOptions::default()
+            };
+            let bytes = encode_with(TYPE_CON, CODE_POST, 1, b"u", &options, b"{}").unwrap();
+            decode(&bytes).unwrap()
+        };
+        assert_eq!(ready(&mut inbox, &unary), b"{}");
+        assert!(inbox.is_empty());
+
+        let token = b"tok".to_vec();
+        stalled(
+            &mut inbox,
+            &tagged_block(&token, 0, true, b"AAA", Some(vec![9])),
+        );
+        assert_eq!(inbox.len(), 1);
+        stalled(
+            &mut inbox,
+            &tagged_block(&token, 1, false, b"ZZZ", Some(vec![8])),
+        );
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox.contains_key(&token));
+        let joined = ready(
+            &mut inbox,
+            &tagged_block(&token, 1, false, b"BBB", Some(vec![9])),
+        );
+        assert_eq!(joined, b"AAABBB");
+
+        let absent = b"abs".to_vec();
+        stalled(&mut inbox, &tagged_block(&absent, 0, true, b"aa", None));
+        assert_eq!(
+            ready(&mut inbox, &tagged_block(&absent, 1, false, b"bb", None)),
+            b"aabb"
+        );
+
+        let empty_tag = b"emp".to_vec();
+        stalled(
+            &mut inbox,
+            &tagged_block(&empty_tag, 0, true, b"aa", Some(Vec::new())),
+        );
+        stalled(
+            &mut inbox,
+            &tagged_block(&empty_tag, 1, false, b"ZZ", None),
+        );
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(
+            ready(
+                &mut inbox,
+                &tagged_block(&empty_tag, 1, false, b"bb", Some(Vec::new()))
+            ),
+            b"aabb"
+        );
+
+        let missing = b"no".to_vec();
+        stalled(&mut inbox, &tagged_block(&missing, 0, true, b"aa", None));
+        stalled(
+            &mut inbox,
+            &tagged_block(&missing, 1, false, b"ZZ", Some(Vec::new())),
+        );
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(
+            ready(&mut inbox, &tagged_block(&missing, 1, false, b"cc", None)),
+            b"aacc"
+        );
+
+        let repeated = b"re".to_vec();
+        stalled(
+            &mut inbox,
+            &tagged_block(&repeated, 0, true, b"first", Some(vec![1])),
+        );
+        stalled(
+            &mut inbox,
+            &tagged_block(&repeated, 0, true, b"SECOND", Some(vec![1])),
+        );
+        assert_eq!(
+            ready(
+                &mut inbox,
+                &tagged_block(&repeated, 1, false, b"-end", Some(vec![1]))
+            ),
+            b"first-end"
+        );
+
+        let mut full = std::collections::HashMap::new();
+        let kept = b"kept".to_vec();
+        stalled(
+            &mut full,
+            &tagged_block(&kept, 0, true, b"AA", Some(vec![1])),
+        );
+        for index in 0..super::INBOX_CAP - 1 {
+            let other = vec![0x80, u8::try_from(index).unwrap()];
+            stalled(
+                &mut full,
+                &tagged_block(&other, 0, true, b"xx", Some(vec![1])),
+            );
+        }
+        assert_eq!(full.len(), super::INBOX_CAP);
+        stalled(
+            &mut full,
+            &tagged_block(&kept, 1, false, b"ZZ", Some(vec![2])),
+        );
+        assert_eq!(full.len(), super::INBOX_CAP);
+        assert!(full.contains_key(&kept));
+        assert_eq!(
+            ready(&mut full, &tagged_block(&kept, 1, false, b"BB", Some(vec![1]))),
+            b"AABB"
+        );
+    }
+
+    fn con_post(message_id: u16, token: &[u8], echo: Option<Vec<u8>>, body: &[u8]) -> Vec<u8> {
+        let options = WireOptions {
+            echo,
+            ..WireOptions::default()
+        };
+        encode_with(TYPE_CON, CODE_POST, message_id, token, &options, body).unwrap()
+    }
+
+    async fn recv_burst(socket: &UdpSocket) -> Vec<Packet> {
+        let mut buffer = vec![0_u8; MAX_PACKET];
+        let mut packets = Vec::new();
+        let (size, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        packets.push(decode(&buffer[..size]).unwrap());
+        while let Ok(Ok((size, _))) =
+            timeout(Duration::from_millis(50), socket.recv_from(&mut buffer)).await
+        {
+            packets.push(decode(&buffer[..size]).unwrap());
+        }
+        packets
+    }
+
+    #[tokio::test]
+    async fn echo_matches_only_the_issued_bytes() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        assert!(server.echo_matched().is_none());
+
+        let first = exchange(&socket, dest, &con_post(1, &[0x01], None, b"{}")).await;
+        assert_eq!(first.code, CODE_CONTENT);
+        assert!(first.echo.is_none());
+        assert!(first.request_tag.is_none());
+        assert_eq!(first.payload, b"{}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(server.echo_matched(), Some(false));
+
+        assert_eq!(
+            server.issue_echo(&[]).unwrap_err().to_string(),
+            "CoAP Echo must be 1 to 40 bytes"
+        );
+        let rejected = vec![0xA5; 41];
+        let refusal = server.issue_echo(&rejected).unwrap_err().to_string();
+        assert_eq!(refusal, "CoAP Echo must be 1 to 40 bytes");
+        assert!(!refusal.contains("A5"));
+        let still = exchange(&socket, dest, &con_post(2, &[0x02], None, b"{}")).await;
+        assert!(still.echo.is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let wide = vec![0x5A; 40];
+        server.issue_echo(&wide).unwrap();
+        let carried = exchange(&socket, dest, &con_post(3, &[0x03], None, b"{}")).await;
+        assert_eq!(carried.code, CODE_CONTENT);
+        assert_eq!(carried.echo.as_deref(), Some(wide.as_slice()));
+        assert!(carried.request_tag.is_none());
+        assert_eq!(server.echo_matched(), Some(false));
+        assert!(server.issue_echo(&[]).is_err());
+        assert!(server.issue_echo(&rejected).is_err());
+        let kept = exchange(&socket, dest, &con_post(4, &[0x04], None, b"{}")).await;
+        assert_eq!(kept.echo.as_deref(), Some(wide.as_slice()));
+
+        let issued = b"issued-echo".to_vec();
+        server.issue_echo(&issued).unwrap();
+        let replaced = exchange(&socket, dest, &con_post(5, &[0x05], None, b"{}")).await;
+        assert_eq!(replaced.echo.as_deref(), Some(issued.as_slice()));
+        assert_ne!(replaced.echo.as_deref(), Some(wide.as_slice()));
+        assert_eq!(server.echo_matched(), Some(false));
+
+        let chunk = vec![b'x'; 1000];
+        let block_token = [0x09_u8];
+        let opened = exchange(
+            &socket,
+            dest,
+            &block1(&block_token, 6, 0, true, &chunk),
+        )
+        .await;
+        assert_eq!(opened.code, CODE_EMPTY);
+        assert!(opened.echo.is_none());
+        assert!(opened.request_tag.is_none());
+        socket
+            .send_to(
+                &block1(&block_token, 7, 1, false, &chunk),
+                dest,
+            )
+            .await
+            .unwrap();
+        let mut frames = recv_burst(&socket).await;
+        frames.retain(|packet| packet.code == CODE_CONTENT);
+        frames.sort_by_key(|packet| packet.block2.as_ref().map(|block| block.num).unwrap_or(0));
+        assert!(frames.len() > 1);
+        assert_eq!(frames[0].echo.as_deref(), Some(issued.as_slice()));
+        assert!(frames[0].block2.as_ref().is_some_and(|block| block.num == 0));
+        assert!(frames[1..].iter().all(|packet| packet.echo.is_none()));
+        assert!(frames.iter().all(|packet| packet.request_tag.is_none()));
+        let mut joined = Vec::new();
+        for frame in &frames {
+            joined.extend_from_slice(&frame.payload);
+        }
+        let mut expect = chunk.clone();
+        expect.extend_from_slice(&chunk);
+        assert_eq!(joined, expect);
+        assert_eq!(server.echo_matched(), Some(false));
+
+        let confirm = exchange(
+            &socket,
+            dest,
+            &con_post(8, &[0x0A], Some(issued.clone()), b"{}"),
+        )
+        .await;
+        assert_eq!(confirm.code, CODE_CONTENT);
+        assert!(confirm.echo.is_none());
+        assert_eq!(confirm.payload, b"{}");
+        assert_eq!(server.echo_matched(), Some(true));
+
+        let again = exchange(
+            &socket,
+            dest,
+            &con_post(9, &[0x0A], Some(issued.clone()), b"{}"),
+        )
+        .await;
+        assert_eq!(again.code, CODE_CONTENT);
+        assert!(again.echo.is_none());
+        assert_eq!(again.payload, b"{}");
+        assert_eq!(server.echo_matched(), Some(false));
+
+        server.issue_echo(&issued).unwrap();
+        let other = b"other-echo!".to_vec();
+        let mismatch = exchange(
+            &socket,
+            dest,
+            &con_post(10, &[0x0B], Some(other.clone()), b"{}"),
+        )
+        .await;
+        assert_eq!(mismatch.code, CODE_CONTENT);
+        assert_eq!(mismatch.payload, b"{}");
+        assert_eq!(mismatch.echo.as_deref(), Some(issued.as_slice()));
+        assert_ne!(mismatch.echo.as_deref(), Some(other.as_slice()));
+        assert_eq!(server.echo_matched(), Some(false));
+        let still_issued = exchange(&socket, dest, &con_post(11, &[0x0C], None, b"{}")).await;
+        assert_eq!(still_issued.echo.as_deref(), Some(issued.as_slice()));
+
+        socket.send_to(&[0x42, 0x02], dest).await.unwrap();
+        let after_garbage = exchange(&socket, dest, &con_post(12, &[0x0D], None, b"{}")).await;
+        assert_eq!(after_garbage.echo.as_deref(), Some(issued.as_slice()));
+        assert_eq!(after_garbage.payload, b"{}");
+        assert_eq!(server.echo_matched(), Some(false));
+
+        let left = b"left";
+        let right = b"right";
+        let partial = exchange(
+            &socket,
+            dest,
+            &con_post_block(13, &[0x0E], 0, true, Some(issued.clone()), left),
+        )
+        .await;
+        assert_eq!(partial.code, CODE_EMPTY);
+        assert!(partial.echo.is_none());
+        assert_eq!(server.echo_matched(), Some(true));
+        let hits_before_tail = hits.load(Ordering::Relaxed);
+        let tail = exchange(
+            &socket,
+            dest,
+            &con_post_block(14, &[0x0E], 1, false, None, right),
+        )
+        .await;
+        assert_eq!(tail.code, CODE_CONTENT);
+        assert!(tail.echo.is_none());
+        assert_eq!(tail.payload, b"leftright");
+        assert_eq!(hits.load(Ordering::Relaxed), hits_before_tail + 1);
+        assert_eq!(server.echo_matched(), Some(false));
+        server.shutdown().await;
+    }
+
+    fn con_post_block(
+        message_id: u16,
+        token: &[u8],
+        num: u32,
+        more: bool,
+        echo: Option<Vec<u8>>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let options = WireOptions {
+            block1: Some(crate::coap::Block { num, more, szx: 4 }),
+            echo,
+            ..WireOptions::default()
+        };
+        encode_with(TYPE_CON, CODE_POST, message_id, token, &options, body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn observe_notification_carries_the_issued_echo_on_its_first_frame() {
+        let probe = Arc::new(ObserveProbe::new());
+        let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        let token = [0x51_u8, 0x52];
+        let register = observe_packet(
+            &token,
+            70,
+            0,
+            br#"{"jsonrpc":"2.0","method":"watch","id":1}"#,
+            false,
+        );
+        let ack = exchange(&socket, dest, &register).await;
+        assert_eq!(ack.code, CODE_CONTENT);
+        assert!(ack.echo.is_none());
+        assert!(ack.request_tag.is_none());
+        let matched = server.echo_matched();
+        assert_eq!(matched, Some(false));
+
+        let tx = probe.sender();
+        let small = br#"{"jsonrpc":"2.0","method":"tick"}"#.to_vec();
+        tx.send(small.clone()).await.unwrap();
+        let plain = collect_notify(&socket).await;
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].ty, TYPE_NON);
+        assert_eq!(plain[0].code, CODE_CONTENT);
+        assert_eq!(plain[0].token, token);
+        assert!(plain[0].observe.is_some());
+        assert!(plain[0].block2.is_none());
+        assert!(plain[0].echo.is_none());
+        assert!(plain[0].request_tag.is_none());
+        assert_eq!(plain[0].payload, small);
+        assert_eq!(server.echo_matched(), matched);
+
+        let issued = b"issued-echo".to_vec();
+        server.issue_echo(&issued).unwrap();
+        let rejected = vec![0xA5; 41];
+        let refusal = server.issue_echo(&rejected).unwrap_err().to_string();
+        assert_eq!(refusal, "CoAP Echo must be 1 to 40 bytes");
+        assert!(!refusal.contains("issued-echo"));
+        assert!(!refusal.contains("A5"));
+        assert_eq!(server.echo_matched(), matched);
+
+        tx.send(small.clone()).await.unwrap();
+        let armed = collect_notify(&socket).await;
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed[0].ty, TYPE_NON);
+        assert_eq!(armed[0].code, CODE_CONTENT);
+        assert_eq!(armed[0].token, token);
+        assert!(armed[0].observe.is_some());
+        assert!(armed[0].block2.is_none());
+        assert_eq!(armed[0].echo.as_deref(), Some(issued.as_slice()));
+        assert!(armed[0].request_tag.is_none());
+        assert_eq!(armed[0].payload, small);
+        assert_eq!(server.echo_matched(), matched);
+
+        let large = notify_document("note", 4_000);
+        assert!(large.len() > MAX_PACKET);
+        tx.send(large.clone()).await.unwrap();
+        let mut parts = collect_notify(&socket).await;
+        parts.sort_by_key(|packet| packet.block2.as_ref().map(|block| block.num).unwrap_or(0));
+        assert!(parts.len() > 1);
+        assert_eq!(parts[0].echo.as_deref(), Some(issued.as_slice()));
+        assert!(parts[0].block2.as_ref().is_some_and(|block| block.num == 0));
+        assert!(parts[1..].iter().all(|packet| packet.echo.is_none()));
+        assert!(parts.iter().all(|packet| {
+            packet.ty == TYPE_NON
+                && packet.code == CODE_CONTENT
+                && packet.token == token
+                && packet.observe.is_some()
+                && packet.request_tag.is_none()
+        }));
+        assert_eq!(join_blocks(&parts), large);
+        assert_eq!(server.echo_matched(), matched);
+
+        let reply = exchange(&socket, dest, &con_post(71, &[0x53], None, b"{}")).await;
+        assert_eq!(reply.code, CODE_CONTENT);
+        assert_eq!(reply.payload, b"{}");
+        assert_eq!(reply.echo.as_deref(), Some(issued.as_slice()));
+        assert!(reply.request_tag.is_none());
+        assert_eq!(server.echo_matched(), Some(false));
         server.shutdown().await;
     }
 }

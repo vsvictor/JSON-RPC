@@ -1,7 +1,11 @@
 //! CoAP header subset. Version 1, a token, options, and an optional payload marker.
 //!
-//! Known options are Observe, Uri-Path, Content-Format, Block1, and Block2.
+//! Known options are Observe, Uri-Path, Content-Format, Block1, Block2,
+//! Echo, and Request-Tag.
 //! An even unknown option is skipped. An odd unknown option is rejected.
+//! Echo is option 252 and is 1 to 40 bytes. Request-Tag is option 292 and
+//! is 0 to 8 bytes. A length outside that bound rejects the packet. A repeated
+//! option keeps the first value. A missing Request-Tag and an empty one differ.
 //! This parser does not read DTLS records. An enabled session decrypts with
 //! the `dtls` crate first, and these bytes are then the CoAP header. A nibble
 //! 15 that is not the byte `0xff` is
@@ -27,6 +31,11 @@ const URI_PATH: u16 = 11;
 const CONTENT_FORMAT: u16 = 12;
 const BLOCK2: u16 = 23;
 const BLOCK1: u16 = 27;
+const ECHO: u16 = 252;
+const REQUEST_TAG: u16 = 292;
+pub(crate) const ECHO_MIN_LEN: usize = 1;
+pub(crate) const ECHO_MAX_LEN: usize = 40;
+pub(crate) const REQUEST_TAG_MAX_LEN: usize = 8;
 const JSON_FORMAT: u32 = 50;
 const MAX_BLOCK_PARTS: usize = 16_384;
 
@@ -44,6 +53,11 @@ pub(crate) struct WireOptions {
     pub content_format_json: bool,
     pub block1: Option<Block>,
     pub block2: Option<Block>,
+    /// Opaque Echo. `None` is absence. A set value is 1 to 40 bytes.
+    pub echo: Option<Vec<u8>>,
+    /// Opaque Request-Tag. `None` is absence. `Some` of an empty vector is
+    /// a present empty tag, and that is a different state.
+    pub request_tag: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +74,8 @@ pub(crate) struct Packet {
     pub content_format: Option<u32>,
     pub block1: Option<Block>,
     pub block2: Option<Block>,
+    pub echo: Option<Vec<u8>>,
+    pub request_tag: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -68,6 +84,9 @@ pub(crate) struct BlockAssembly {
     end: Option<u32>,
     ready: Option<Vec<u8>>,
     poison: bool,
+    /// Request-Tag of the first Block1. Outer `None` means not recorded yet.
+    /// Inner `None` is a recorded absence, which is not an empty tag.
+    opened_tag: Option<Option<Vec<u8>>>,
 }
 
 impl BlockAssembly {
@@ -104,6 +123,25 @@ impl BlockAssembly {
         }
         self.ready = Some(out.clone());
         Some(out)
+    }
+
+    /// Records the Request-Tag of the first Block1, including absence.
+    /// A later block does not overwrite that record.
+    pub(crate) fn remember_tag(&mut self, tag: &Option<Vec<u8>>) {
+        if self.opened_tag.is_none() {
+            self.opened_tag = Some(tag.clone());
+        }
+    }
+
+    /// Whether `tag` may enter this assembly.
+    ///
+    /// No record yet accepts the first block. An empty tag and a missing tag
+    /// are not the same record.
+    pub(crate) fn same_tag(&self, tag: &Option<Vec<u8>>) -> bool {
+        match &self.opened_tag {
+            Some(opened) => opened == tag,
+            None => true,
+        }
     }
 }
 
@@ -228,6 +266,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
     let mut content_format = None;
     let mut block1 = None;
     let mut block2 = None;
+    let mut echo = None;
+    let mut request_tag = None;
     let mut payload = Vec::new();
     while !rest.is_empty() {
         if rest[0] == MARKER {
@@ -260,7 +300,19 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
             }
             BLOCK2 if block2.is_none() => block2 = Some(parse_block(value)?),
             BLOCK1 if block1.is_none() => block1 = Some(parse_block(value)?),
-            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 => {}
+            ECHO if echo.is_none() => {
+                if !(ECHO_MIN_LEN..=ECHO_MAX_LEN).contains(&length) {
+                    return Err(TransportError::new("CoAP option truncated"));
+                }
+                echo = Some(value.to_vec());
+            }
+            REQUEST_TAG if request_tag.is_none() => {
+                if length > REQUEST_TAG_MAX_LEN {
+                    return Err(TransportError::new("CoAP option truncated"));
+                }
+                request_tag = Some(value.to_vec());
+            }
+            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | ECHO | REQUEST_TAG => {}
             _ if number % 2 == 1 => {
                 return Err(TransportError::new(format!(
                     "CoAP critical option {number}"
@@ -281,6 +333,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
         content_format,
         block1,
         block2,
+        echo,
+        request_tag,
     })
 }
 
@@ -308,7 +362,19 @@ fn write_options(out: &mut Vec<u8>, options: &WireOptions) -> Result<(), Transpo
         previous = write_option(out, previous, BLOCK2, &block_bytes(block))?;
     }
     if let Some(block) = &options.block1 {
-        write_option(out, previous, BLOCK1, &block_bytes(block))?;
+        previous = write_option(out, previous, BLOCK1, &block_bytes(block))?;
+    }
+    if let Some(echo) = &options.echo {
+        if !(ECHO_MIN_LEN..=ECHO_MAX_LEN).contains(&echo.len()) {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        previous = write_option(out, previous, ECHO, echo)?;
+    }
+    if let Some(tag) = &options.request_tag {
+        if tag.len() > REQUEST_TAG_MAX_LEN {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        write_option(out, previous, REQUEST_TAG, tag)?;
     }
     Ok(())
 }
@@ -617,5 +683,178 @@ mod tests {
         assert_eq!(joined, b"aabbcc");
         let again = assembly.push(&two, b"zz".to_vec()).expect("same end");
         assert_eq!(again, b"aabbcc");
+    }
+
+    fn post_with(option: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x42, 0x02, 0x00, 0x01, 0xaa, 0xbb];
+        bytes.extend_from_slice(option);
+        bytes.extend_from_slice(&[0xff, b'{', b'}']);
+        bytes
+    }
+
+    fn option_numbers(bytes: &[u8]) -> Vec<u16> {
+        let tkl = usize::from(bytes[0] & 0x0f);
+        let mut rest = &bytes[4 + tkl..];
+        let mut previous = 0_u16;
+        let mut numbers = Vec::new();
+        while !rest.is_empty() && rest[0] != 0xff {
+            let delta_nibble = rest[0] >> 4;
+            let len_nibble = rest[0] & 0x0f;
+            let mut cursor = 1_usize;
+            let delta = take_ext(rest, &mut cursor, delta_nibble);
+            let length = usize::from(take_ext(rest, &mut cursor, len_nibble));
+            rest = &rest[cursor + length..];
+            previous = previous.checked_add(delta).expect("option number");
+            numbers.push(previous);
+        }
+        numbers
+    }
+
+    fn take_ext(bytes: &[u8], cursor: &mut usize, nibble: u8) -> u16 {
+        match nibble {
+            0..=12 => u16::from(nibble),
+            13 => {
+                let value = u16::from(bytes[*cursor]) + 13;
+                *cursor += 1;
+                value
+            }
+            14 => {
+                let extra = u16::from_be_bytes([bytes[*cursor], bytes[*cursor + 1]]);
+                *cursor += 2;
+                extra + 269
+            }
+            _ => panic!("option nibble 15"),
+        }
+    }
+
+    #[test]
+    fn echo_option_and_request_tag_round_trip() {
+        let options = WireOptions {
+            block1: Some(Block {
+                num: 3,
+                more: true,
+                szx: 1,
+            }),
+            echo: Some(vec![0xab]),
+            request_tag: Some(vec![0xcd, 0xce]),
+            ..WireOptions::default()
+        };
+        let bytes = encode_with(TYPE_CON, CODE_POST, 9, &[0xaa], &options, b"xy").unwrap();
+        assert_eq!(
+            option_numbers(&bytes),
+            vec![super::BLOCK1, super::ECHO, super::REQUEST_TAG]
+        );
+        let packet = decode(&bytes).unwrap();
+        assert_eq!(packet.block1.as_ref().unwrap().num, 3);
+        assert_eq!(packet.echo.as_deref(), Some(&[0xab][..]));
+        assert_eq!(packet.request_tag.as_deref(), Some(&[0xcd, 0xce][..]));
+
+        let one = post_with(&[0xd1, 0xef, 0x7e]);
+        assert_eq!(decode(&one).unwrap().echo.as_deref(), Some(&[0x7e][..]));
+        let mut forty = vec![0xdd, 0xef, 27];
+        forty.extend(std::iter::repeat_n(0x7e, 40));
+        assert_eq!(decode(&post_with(&forty)).unwrap().echo.unwrap().len(), 40);
+        assert!(decode(&post_with(&[0xd0, 0xef])).is_err());
+        let mut too_long = vec![0xdd, 0xef, 28];
+        too_long.extend(std::iter::repeat_n(0x7e, 41));
+        assert!(decode(&post_with(&too_long)).is_err());
+
+        let encoded_one = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[0xaa, 0xbb],
+            &WireOptions {
+                echo: Some(vec![0x7e]),
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(encoded_one, one);
+        let encoded_forty = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[0xaa, 0xbb],
+            &WireOptions {
+                echo: Some(vec![0x7e; 40]),
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(
+            decode(&encoded_forty).unwrap().echo.as_deref(),
+            Some(&[0x7e; 40][..])
+        );
+
+        let empty_tag = post_with(&[0xe0, 0x00, 0x17]);
+        assert_eq!(
+            decode(&empty_tag).unwrap().request_tag.as_deref(),
+            Some(&[][..])
+        );
+        let mut eight = vec![0xe8, 0x00, 0x17];
+        eight.extend(std::iter::repeat_n(0x11, 8));
+        assert_eq!(decode(&post_with(&eight)).unwrap().request_tag.unwrap().len(), 8);
+        let mut nine = vec![0xe9, 0x00, 0x17];
+        nine.extend(std::iter::repeat_n(0x11, 9));
+        assert!(decode(&post_with(&nine)).is_err());
+        let written_empty = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[0xaa, 0xbb],
+            &WireOptions {
+                request_tag: Some(Vec::new()),
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(written_empty, empty_tag);
+        let missing = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[0xaa, 0xbb],
+            &WireOptions::default(),
+            b"{}",
+        )
+        .unwrap();
+        assert!(decode(&missing).unwrap().request_tag.is_none());
+        assert_ne!(missing, written_empty);
+
+        let repeated_echo = decode(&post_with(&[0xd1, 0xef, 0x11, 0x01, 0x22])).unwrap();
+        assert_eq!(repeated_echo.echo.as_deref(), Some(&[0x11][..]));
+        let repeated_tag = decode(&post_with(&[0xe1, 0x00, 0x17, 0x01, 0x01, 0x02])).unwrap();
+        assert_eq!(repeated_tag.request_tag.as_deref(), Some(&[0x01][..]));
+
+        let elective = decode(&post_with(&[0x40])).unwrap();
+        assert_eq!(elective.payload, b"{}");
+        assert!(elective.echo.is_none());
+        assert!(elective.request_tag.is_none());
+        assert_eq!(
+            decode(&post_with(&[0x10])).unwrap_err().to_string(),
+            "CoAP critical option 1"
+        );
+
+        let response = encode_with(
+            TYPE_ACK,
+            CODE_CONTENT,
+            4,
+            &[0x01],
+            &WireOptions {
+                content_format_json: true,
+                echo: Some(vec![0xab]),
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        let numbers = option_numbers(&response);
+        assert!(numbers.contains(&super::ECHO));
+        assert!(!numbers.contains(&super::REQUEST_TAG));
+        assert!(decode(&response).unwrap().request_tag.is_none());
     }
 }
