@@ -19,6 +19,8 @@ jobs:
           test "$got" = "$want"
       - name: Start brokers
         run: docker compose -f json-rpc-iot/tests/brokers/compose.yaml up -d
+      - name: Mosquitto binary banner
+        run: docker compose -f json-rpc-iot/tests/brokers/compose.yaml run --rm --no-deps --entrypoint /usr/sbin/mosquitto mosquitto -h || true
       - name: Wait until both broker ports accept TCP
         run: |
           start=$SECONDS
@@ -50,6 +52,5 @@ jobs:
           if [ "$code" -ne 0 ]; then
             docker compose -f json-rpc-iot/tests/brokers/compose.yaml ps --format 'table {{.Name}}\t{{.Image}}\t{{.Service}}\t{{.Status}}\t{{.Ports}}'
             docker compose -f json-rpc-iot/tests/brokers/compose.yaml logs mosquitto
-            docker compose -f json-rpc-iot/tests/brokers/compose.yaml run --rm --no-deps --entrypoint /usr/sbin/mosquitto mosquitto -h || true
             exit "$code"
           fi
