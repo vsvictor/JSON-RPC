@@ -2,7 +2,61 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга має відкритий крок 11 плану `.ai/plane_other.md`. Крок 10 плану прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9 і 10 плану прийняті. Кроки 12–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 12 плану не відкритий.
+Черга має відкритий крок 11.1 плану `.ai/plane_other.md`. Крок 11 плану не прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9 і 10 плану прийняті. Кроки 12–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 12 плану не відкритий.
+
+## Крок 11.1 плану `.ai/plane_other.md`. Підлога вікна BBR
+
+Письмове рев’ю кроку 11 лишилось [APPROVED], 10/10. Прийняття немає. Дірка ламає контракт вікна. Кроки 1–14, фази A–Y, X, X.1 і кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9 та 10 плану не переробляти. Крок 12 плану не відкривати.
+
+`git diff` проти `72f5423` далі містить здачу кроку 11. Нове редагування цього пункту — `Controller::window` у `vendor/quinn-proto/src/congestion/bbr/mod.rs` і свідок `bbr_offload_quantization_floor_enters_the_window`. `RFCS.md` і `json-rpc-quic/src/profile.rs` цей пункт не змінює, поки речення клітинки і провід обох прапорців лишаються тими, що вже в diff.
+
+### Дірка
+
+`window` у `vendor/quinn-proto/src/congestion/bbr/mod.rs` спочатку рахує вікно гілок ProbeRtt, recovery і звичайного `cwnd`. Потім піднімає його викликом `quantization_budget(self.prev_in_flight_count, self.quic_offload_budget(), self.min_cwnd)`.
+
+`quantization_budget` рахує `max(inflight, offload_budget)`, потім `max(..., MinPipeCwnd)`. Перший аргумент зараз — байти вже в польоті. Тоді `window` не опускається нижче `prev_in_flight_count`. ProbeRtt і recovery не зменшують вікно відправлення нижче останньої кількості байтів у польоті. `metrics().congestion_window` читає те саме `window`, тож звітне вікно теж стоїть на байтах у польоті.
+
+Контракт кроку 11: автомат Startup, цикл gain, ProbeRtt і recovery не замінюються. Підлога — бюджет offload і `MinPipeCwnd`, і вона прикладається до вже порахованого вікна. Чиста функція `quantization_budget(10_000, 2400, 4800) = 10_000` лишається про саму функцію. Вона не підставляє байти в польоті замість `cwnd`.
+
+Свідок `bbr_offload_quantization_floor_enters_the_window` кодує дірку. Він ставить `cwnd = 100`, потім `prev_in_flight_count = 10_000` і чекає `window() == 10_000`. Друге очікування змінюється.
+
+### Контракт
+
+Підлога вікна: `max(порахований cwnd, offload_budget, min_cwnd)`. Перший аргумент `quantization_budget` у `window` — уже порахований `cwnd`, не `prev_in_flight_count`.
+
+Типовий `BbrConfig`: ACK frequency вимкнений, `pacing_rate` 0, тож quantum дорівнює `2 * SMSS` = 2400, `min_cwnd` дорівнює `4 * 1200` = 4800. `cwnd` 100 і `prev_in_flight_count` 10_000 дають вікно 4800. `cwnd` 10_000 дає вікно 10_000. Гілка свідка з `cwnd` 100 і `prev_in_flight_count` 100 лишає вікно 4800.
+
+Підйом уже порахованого вікна ProbeRtt або recovery до `max(offload_budget, MinPipeCwnd)` лишається. Підйом до `prev_in_flight_count` цей пункт знімає.
+
+Автомат Startup, цикл gain, ProbeRtt і recovery не переписувати. `send_quantum`, `ack_frequency_increment`, `offload_budget` і чистий `quantization_budget` не змінювати.
+
+Число 14400 лишається. У тексті кроку 11 бюджет названий 13200. Це арифметична помилка тексту завдання: quantum 2400 плюс приріст `min(10 * 1200, 25_000 * 1_000_000 / 1_000_000)` = `min(12000, 25000)` = 12000 дає 14400. Свідок `bbr_offload_budget_is_send_quantum_plus_the_ack_frequency_increment` лишає 14400. Повертати бюджет до 13200 не треба.
+
+`apply_quic_profile`, обидва прапорці, типовий Cubic, кадри кроку 10, параметр `0xff04de1b`, правило шляху 0 кроку 9 і клітинка `RFCS.md` лишаються. Слово «відповідає» не писати. Дата читання `2026-12-02` лишається. Клітинка лишається «немає RFC».
+
+### Свідок
+
+Той самий тест `bbr_offload_quantization_floor_enters_the_window`. Без сокета.
+
+`quantization_budget(100, 2400, 4800)` лишається 4800. `quantization_budget(10_000, 2400, 4800)` лишається 10_000.
+
+`Bbr::new` із типовим `BbrConfig` і MTU 1200. `cwnd = 100`, `prev_in_flight_count = 100`: `window` дорівнює 4800. `cwnd = 100`, `prev_in_flight_count = 10_000`: `window` дорівнює 4800. `cwnd = 10_000`: `window` дорівнює 10_000.
+
+`bbr_offload_budget_is_send_quantum_plus_the_ack_frequency_increment` лишається: quantum 2400, 2400 і 65536; прапорець вимкнений дає 2400; прапорець увімкнений, поріг 10, затримка 25 мс, `max_bw` `1_000_000` дає 14400; затримка відсутня дає 2400.
+
+### Що не чіпати
+
+Новий крейт, залежність, ім’я носія. `publish` лишається `false`. Крейтів лишається 20. `Cargo.lock` не змінюється. Сокет не біндиться. `json-rpc-server`, `json-rpc-datagram` і `json-rpc-iot` не змінюються. Крок 10 не переробляти. Крок 9 не переробляти. Повний автомат `-07` (ProbeBW_UP, ProbeBW_REFILL, ProbeBW_DOWN, ProbeBW_CRUISE, `inflight_longterm`, `inflight_shortterm`, Undo, приріст `2 * SMSS` у ProbeBW_UP) не писати. Планувальник pacing offload не вигадувати. `AckFrequencyConfig` з BBR не переписувати. `IMMEDIATE_ACK` з BBR не слати. `enable_segmentation_offload(false)`, `mtu_discovery_config(None)`, `migration(false)`, `max_idle_timeout(None)`, `pad_to_mtu(true)` і `709a50c4` у продукційний профіль не додавати. Типовий BBR не вмикати. Крок 12 не відкривати.
+
+### Свідки, які має назвати результат
+
+- `python3 tools/check-architecture.py`
+- `cargo test --offline -p json-rpc-quic default_profile_offers_version_2_and_the_nine_name_prefix -- --test-threads=1`
+- `cargo test --offline -p json-rpc-quic bbr_true_names_bbr_in_the_report -- --test-threads=1`
+- `cargo test --offline -p json-rpc-quic bbr_and_ack_frequency_share_one_profile -- --test-threads=1`
+- `cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml bbr_offload_ -- --test-threads=1`
+
+`--exact` не використовувати. `cargo test -p quinn-proto` не використовувати: крейт виключений. Рядок `0 passed` іншого бінарника не рахується, коли рядок lib зелений. Локальний macOS не є зеленим CI.
 
 ## Крок 11 плану `.ai/plane_other.md`. BBR
 
