@@ -10,6 +10,8 @@ description = "Command-line client."
 mqtt = ["json-rpc/mqtt"]
 amqp = ["json-rpc/amqp"]
 srt = ["json-rpc/srt"]
+default = []
+full = ["mqtt", "amqp", "srt"]
 
 [dependencies]
 json-rpc = { path = "../json-rpc" }

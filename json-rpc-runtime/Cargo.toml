@@ -13,6 +13,8 @@ srt = ["json-rpc-datagram/srt", "json-rpc-websockets/srt"]
 mqtt = ["json-rpc-iot/mqtt"]
 # Live AMQP broker server. Off unless this feature is selected.
 amqp = ["json-rpc-iot/amqp"]
+default = []
+full = ["mqtt", "amqp", "srt"]
 
 [dependencies]
 json-rpc-core = { path = "../json-rpc-core" }

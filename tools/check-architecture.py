@@ -92,6 +92,35 @@ def violations(packages):
     return errors
 
 
+FULL_CRATES = {
+    "json-rpc",
+    "json-rpc-runtime",
+    "json-rpc-cli",
+    "json-rpc-ffi",
+}
+FULL_FEATURES = ["mqtt", "amqp", "srt"]
+SRT_BONDING = ["srt", "json-rpc-datagram/srt-bonding"]
+
+
+def feature_errors(packages):
+    errors = []
+    for package in packages:
+        name = package["name"]
+        features = package.get("features", {})
+        if name in FULL_CRATES:
+            if features.get("full") != FULL_FEATURES:
+                errors.append(f"{name} feature full must be {FULL_FEATURES}")
+            if "default" not in features or features["default"] != []:
+                errors.append(f"{name} feature default must be []")
+        elif "full" in features:
+            errors.append(f"{name} must not define feature full")
+        if name == "json-rpc-iot" and features.get("amqp1") != []:
+            errors.append("json-rpc-iot feature amqp1 must stay []")
+        if name == "json-rpc" and features.get("srt-bonding") != SRT_BONDING:
+            errors.append(f"json-rpc feature srt-bonding must stay {SRT_BONDING}")
+    return errors
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(
@@ -105,6 +134,7 @@ def main():
     members = set(metadata["workspace_members"])
     packages = [package for package in metadata["packages"] if package["id"] in members]
     errors = violations(packages)
+    errors.extend(feature_errors(packages))
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

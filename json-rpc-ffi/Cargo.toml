@@ -15,6 +15,7 @@ default = []
 mqtt = ["json-rpc/mqtt"]
 amqp = ["json-rpc/amqp"]
 srt = ["json-rpc/srt"]
+full = ["mqtt", "amqp", "srt"]
 
 [dependencies]
 bytes = "1"
