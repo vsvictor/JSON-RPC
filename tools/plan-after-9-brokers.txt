@@ -1,0 +1,24 @@
+Прогін 47695644499, подія push, репозиторій vsvictor/JSON-RPC.
+headSha 6d20403c2d20956c6d690e50e4f56ba36aa757f8.
+https://github.com/vsvictor/JSON-RPC/actions/runs/47695644499
+status completed. Висновок прогону — failure. Job brokers — failure.
+
+Compose image lines are the pinned tags — success.
+Start brokers — success.
+Mosquitto binary banner — success.
+Wait until both broker ports accept TCP — failure.
+Broker tests — skipped.
+
+Пін лишається eclipse-mosquitto:2.1.4-alpine.
+Image eclipse-mosquitto:2.1.4-alpine Pulled
+
+Банер процесу:
+mosquitto version 2.1.4
+
+Рядок завершення банером не є:
+1796587665: mosquitto version 2.1.4 terminating
+
+Очікування завершується рядком:
+127.0.0.1:18831 or 127.0.0.1:56721 did not accept TCP within 60s
+
+Цей журнал не є чотирма зеленими тестами MQTT і не є зеленим workflow `brokers`.

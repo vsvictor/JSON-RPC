@@ -1,0 +1,13 @@
+Прогін 47695644546, подія push, репозиторій vsvictor/JSON-RPC.
+headSha 6d20403c2d20956c6d690e50e4f56ba36aa757f8.
+https://github.com/vsvictor/JSON-RPC/actions/runs/47695644546
+status completed. Висновок прогону — success. Job live-transmit — success.
+
+Locate srt-live-transmit — success.
+Live transmit test — success.
+
+SRT_LIVE_TRANSMIT: /usr/bin/srt-live-transmit
+test srt_live_transmit_delivers_with_the_listener_passphrase ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.66s
+
+Цей журнал не є проходженням Windows, MQTT, UDP-Lite, DCCP, SRT на пристрої чи SCTP.

@@ -1,0 +1,21 @@
+Прогін 47695644596, подія push, репозиторій vsvictor/JSON-RPC.
+headSha 6d20403c2d20956c6d690e50e4f56ba36aa757f8.
+https://github.com/vsvictor/JSON-RPC/actions/runs/47695644596
+status completed. Висновок прогону — success. Job fuzz — success.
+
+Команда CI лишається `-max_total_time=60`.
+cargo +nightly fuzz run decode_message -- -max_total_time=60
+cargo +nightly fuzz run structured_batch -- -max_total_time=60
+cargo +nightly fuzz run tcp_framing -- -max_total_time=60
+cargo +nightly fuzz run http1_framing -- -max_total_time=60
+cargo +nightly fuzz run websocket_messages -- -max_total_time=60
+cargo +nightly fuzz run quic_control -- -max_total_time=60
+
+Fuzz decode_message — success.
+Fuzz structured_batch — success.
+Fuzz tcp_framing — success.
+Fuzz http1_framing — success.
+Fuzz websocket_messages — success.
+Fuzz quic_control — success.
+
+У цих шести кроках артефакта креша немає.

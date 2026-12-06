@@ -1,0 +1,18 @@
+Прогін 47695644531, подія push, репозиторій vsvictor/JSON-RPC.
+headSha 6d20403c2d20956c6d690e50e4f56ba36aa757f8.
+https://github.com/vsvictor/JSON-RPC/actions/runs/47695644531
+status completed. Висновок прогону — failure.
+
+Job check — failure.
+Architecture and locked tests — failure.
+Перший рядок помилки компілятора з ім’ям файлу:
+--> json-rpc-tcp\src\profile.rs:10:14
+Над ним: error[E0432]: unresolved import `std::os::fd`.
+error: could not compile `json-rpc-tcp` (lib) due to 5 previous errors; 3 warnings emitted
+
+Job libsrt — success.
+Build libsrt — success.
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 13s
+Успіх libsrt успіхом check не є.
+
+Job check зеленим не є.
