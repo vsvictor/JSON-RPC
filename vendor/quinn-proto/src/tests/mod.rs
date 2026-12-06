@@ -2832,8 +2832,8 @@ fn malformed_token_len() {
 #[test]
 fn loss_probe_requests_immediate_ack() {
     let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, _) = pair.connect();
+    let (mut pair, client_config) = pair_with_ack_frequency();
+    let (client_ch, _) = pair.connect_with(client_config);
     pair.drive();
 
     let stats_after_connect = pair.client_conn_mut(client_ch).stats();
@@ -3054,8 +3054,8 @@ fn blackhole_after_mtu_change_repairs_itself() {
 #[test]
 fn mtud_probes_include_immediate_ack() {
     let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, _) = pair.connect();
+    let (mut pair, client_config) = pair_with_ack_frequency();
+    let (client_ch, _) = pair.connect_with(client_config);
     pair.drive();
 
     let stats = pair.client_conn_mut(client_ch).stats();
@@ -3177,8 +3177,18 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 #[test]
 fn immediate_ack_triggers_ack() {
     let _guard = subscribe();
-    let mut pair = Pair::default_with_deterministic_pns();
-    let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+    let mut client_config = client_config_with_deterministic_pns();
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(AckFrequencyConfig::default()));
+    let mut server_config = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport
+        .deterministic_packet_numbers(true)
+        .ack_frequency_config(Some(AckFrequencyConfig::default()));
+    server_config.transport = Arc::new(server_transport);
+    let mut pair = Pair::new(Default::default(), server_config);
+    let (client_ch, _) = pair.connect_with(client_config);
     pair.drive();
 
     let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
@@ -3289,6 +3299,132 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     );
 }
 
+const MIN_ACK_DELAY_ID: &[u8] = &[0xc0, 0x00, 0x00, 0x00, 0xff, 0x04, 0xde, 0x1b];
+const MIN_ACK_DELAY_PARAM: &[u8] = &[
+    0xc0, 0x00, 0x00, 0x00, 0xff, 0x04, 0xde, 0x1b, 0x02, 0x43, 0xe8,
+];
+
+fn contains_bytes(buf: &[u8], window: &[u8]) -> bool {
+    buf.windows(window.len()).any(|part| part == window)
+}
+
+fn written_transport_parameters(config: &TransportConfig) -> Vec<u8> {
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    let endpoint = EndpointConfig::default();
+    let cid_gen = RandomConnectionIdGenerator::new(8);
+    let mut rng = StdRng::from_seed([7; 32]);
+    let params = TransportParameters::new(
+        config,
+        &endpoint,
+        &cid_gen,
+        ConnectionId::new(&[1, 2, 3, 4]),
+        None,
+        &mut rng,
+    );
+    let mut buf = Vec::new();
+    params.write(&mut buf);
+    buf
+}
+
+fn pair_with_ack_frequency() -> (Pair, ClientConfig) {
+    let mut server_config = server_config();
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(AckFrequencyConfig::default()));
+    let mut client_config = client_config();
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(AckFrequencyConfig::default()));
+    (
+        Pair::new(Default::default(), server_config),
+        client_config,
+    )
+}
+
+#[test]
+fn ack_frequency_draft14_parameter_bytes() {
+    let absent = written_transport_parameters(&TransportConfig::default());
+    assert!(
+        !contains_bytes(&absent, MIN_ACK_DELAY_ID),
+        "default parameters announce min_ack_delay"
+    );
+
+    let mut config = TransportConfig::default();
+    config.ack_frequency_config(Some(AckFrequencyConfig::default()));
+    let present = written_transport_parameters(&config);
+    assert!(
+        contains_bytes(&present, MIN_ACK_DELAY_PARAM),
+        "configured parameters lack min_ack_delay"
+    );
+}
+
+#[test]
+fn ack_frequency_draft14_negotiated_pair_sends_the_frame() {
+    let _guard = subscribe();
+    let (mut pair, client_config) = pair_with_ack_frequency();
+    pair.client.capture_outbound = true;
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .frame_tx
+            .ack_frequency
+            >= 1
+    );
+
+    let mut saw = false;
+    let datagrams = pair.client.captured_outbound.clone();
+    for datagram in &datagrams {
+        for payload in pair
+            .server_conn_mut(server_ch)
+            .decode_datagram_payloads(datagram)
+        {
+            let Ok(frames) = frame::Iter::with_extensions(
+                Bytes::copy_from_slice(&payload),
+                false,
+                true,
+            ) else {
+                continue;
+            };
+            for frame in frames {
+                let Ok(frame) = frame else {
+                    continue;
+                };
+                if let Frame::AckFrequency(ack_frequency) = &frame {
+                    assert_eq!(frame.ty(), crate::frame::FrameType::ACK_FREQUENCY);
+                    assert_eq!(ack_frequency.ack_eliciting_threshold, VarInt(1));
+                    assert_eq!(ack_frequency.reordering_threshold, VarInt(2));
+                    if ack_frequency.sequence == VarInt(0) {
+                        saw = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw, "1-RTT ACK_FREQUENCY was not in the client flight");
+}
+
+#[test]
+fn ack_frequency_draft14_peer_without_the_parameter_gets_no_frame() {
+    let _guard = subscribe();
+    let mut client_config = client_config();
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(AckFrequencyConfig::default()));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_config);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .frame_tx
+            .ack_frequency,
+        0
+    );
+}
+
 fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut client_config = client_config_with_deterministic_pns();
     let mut ack_freq_config = AckFrequencyConfig::default();
@@ -3300,7 +3436,15 @@ fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle,
         .ack_frequency_config(Some(ack_freq_config))
         .mtu_discovery_config(None); // To keep traffic cleaner
 
-    let mut pair = Pair::default_with_deterministic_pns();
+    // The server announces min_ack_delay and parses 0xaf. The client's threshold
+    // and max_ack_delay stay on the client config above.
+    let mut server_config = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport.deterministic_packet_numbers(true);
+    server_transport.ack_frequency_config(Some(AckFrequencyConfig::default()));
+    server_config.transport = Arc::new(server_transport);
+
+    let mut pair = Pair::new(Default::default(), server_config);
     pair.latency = Duration::from_millis(10); // Need latency to avoid an RTT = 0
     let (client_ch, server_ch) = pair.connect_with(client_config);
     pair.drive();

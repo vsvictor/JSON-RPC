@@ -75,7 +75,7 @@ quinn-proto = { path = "vendor/quinn-proto" }
 | RFC 9312 | spin bit | профіль кличе `allow_spin` |
 | RFC 9438 | Cubic | контролер за замовчуванням Quinn, і профіль його лишає |
 | — | BBR, `quinn::congestion::BbrConfig` | немає RFC. Файл контролера цитує чернетку. Профіль за замовчуванням його не ставить |
-| — | ACK frequency, `AckFrequencyConfig` | немає чинного RFC. `draft-ietf-quic-ack-frequency-14` прострочений 2026-08-09. Профіль setter не кличе |
+| — | ACK frequency, `AckFrequencyConfig` | немає чинного RFC. `draft-ietf-quic-ack-frequency-14` прострочений 2026-08-09. Типовий профіль кадр і параметр `0xff04de1b` не шле. Прапорець `true` шле пробні `0xaf` і `0x1f` чернетки `-14`. Peer без параметра трактує ці типи як невідомий кадр. Codepoint не є записом IANA |
 | RFC 9369 | QUIC v2 | не профіль стоку. #2740 лишає `0x6b3343cf` відхиленим |
 | RFC 9368 | `version_information` | не профіль стоку. У латці `send_version_information` за замовчуванням `false` |
 | RFC 10069 | кілька шляхів | не профіль стоку. У латці `initial_max_path_id` за замовчуванням `None`. Автомат працює лише коли обидва кінці оголосили параметр |

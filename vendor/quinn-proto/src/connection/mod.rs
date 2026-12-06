@@ -3029,13 +3029,17 @@ impl Connection {
         packet: Packet,
     ) -> Result<(), TransportError> {
         let parse_multipath = self.multipath.active() && !packet.header.is_0rtt();
+        let parse_ack_frequency =
+            self.config.ack_frequency_config.is_some() && !packet.header.is_0rtt();
         let dst_cid = packet.header.dst_cid();
         let payload = packet.payload.freeze();
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::with_multipath(payload, parse_multipath)? {
+        for result in
+            frame::Iter::with_extensions(payload, parse_multipath, parse_ack_frequency)?
+        {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -4496,6 +4500,79 @@ impl Connection {
         )
         .ok()??;
         Some((result.number, packet.payload.to_vec()))
+    }
+
+    /// Open every packet in one datagram. Packets that cannot be decrypted are skipped.
+    #[cfg(test)]
+    pub(crate) fn decode_datagram_payloads(&self, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut payloads = Vec::new();
+        let mut remaining = Some(BytesMut::from(data));
+        while let Some(chunk) = remaining {
+            if chunk.is_empty() {
+                break;
+            }
+            let parser = FixedLengthConnectionIdParser::new(self.local_cid_state.cid_len());
+            let Ok((partial, rest)) = PartialDecode::new(
+                chunk,
+                &parser,
+                &self.endpoint_config.supported_versions,
+                self.endpoint_config.grease_quic_bit,
+            ) else {
+                break;
+            };
+            remaining = rest;
+            let packet_version = partial.long_header_version();
+            let packet_space = partial.space();
+            let Some(decrypted) = packet_crypto::unprotect_header(
+                partial,
+                &self.spaces,
+                self.zero_rtt_crypto.as_ref(),
+                self.peer_params.stateless_reset_token,
+                original_initial_override(
+                    self.original_version,
+                    self.version,
+                    packet_version,
+                    packet_space,
+                    self.original_initial_keys.as_ref(),
+                ),
+            ) else {
+                continue;
+            };
+            let Some(mut packet) = decrypted.packet else {
+                continue;
+            };
+            let path_id = self.packet_path_id(&packet);
+            let number_base = path_id
+                .filter(|id| *id > 0)
+                .map(|id| self.multipath.rx_packet(id));
+            let header_version = packet.header.long_header_version();
+            let header_space = Some(packet.header.space());
+            if packet_crypto::decrypt_packet_body(
+                &mut packet,
+                &self.spaces,
+                self.zero_rtt_crypto.as_ref(),
+                self.key_phase,
+                self.prev_crypto.as_ref(),
+                self.next_crypto.as_ref(),
+                path_id,
+                number_base,
+                original_initial_override(
+                    self.original_version,
+                    self.version,
+                    header_version,
+                    header_space,
+                    self.original_initial_keys.as_ref(),
+                ),
+            )
+            .ok()
+            .flatten()
+            .is_none()
+            {
+                continue;
+            }
+            payloads.push(packet.payload.to_vec());
+        }
+        payloads
     }
 
     /// Deliver one datagram straight to this connection, bypassing the endpoint index.

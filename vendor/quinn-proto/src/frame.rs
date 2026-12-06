@@ -141,7 +141,8 @@ frame_types! {
     MAX_PATH_ID = 0x3e7a,
     PATHS_BLOCKED = 0x3e7b,
     PATH_CIDS_BLOCKED = 0x3e7c,
-    // ACK Frequency
+    // draft-ietf-quic-ack-frequency-14. Provisional codepoints, not an IANA registry entry.
+    // Parsed only when this endpoint announced min_ack_delay and the packet is not 0-RTT.
     ACK_FREQUENCY = 0xaf,
     IMMEDIATE_ACK = 0x1f,
     // DATAGRAM
@@ -607,6 +608,8 @@ pub(crate) struct Iter {
     last_ty: Option<FrameType>,
     /// RFC 10069 frames are recognized only when this is set.
     multipath: bool,
+    /// Provisional draft-ietf-quic-ack-frequency-14 types `0xaf` and `0x1f`.
+    ack_frequency: bool,
 }
 
 impl Iter {
@@ -618,6 +621,16 @@ impl Iter {
     /// `initial_max_path_id`. [`Self::new`] leaves it false, so those types stay
     /// an unknown frame id.
     pub(crate) fn with_multipath(payload: Bytes, multipath: bool) -> Result<Self, TransportError> {
+        Self::with_extensions(payload, multipath, false)
+    }
+
+    /// `ack_frequency` is set only for a non-0-RTT payload when this endpoint announced
+    /// `min_ack_delay`. Otherwise `0xaf` and `0x1f` stay an unknown frame id.
+    pub(crate) fn with_extensions(
+        payload: Bytes,
+        multipath: bool,
+        ack_frequency: bool,
+    ) -> Result<Self, TransportError> {
         if payload.is_empty() {
             // "An endpoint MUST treat receipt of a packet containing no frames as a
             // connection error of type PROTOCOL_VIOLATION."
@@ -631,6 +644,7 @@ impl Iter {
             bytes: payload,
             last_ty: None,
             multipath,
+            ack_frequency,
         })
     }
 
@@ -836,13 +850,13 @@ impl Iter {
                 token: self.take_len()?,
             }),
             FrameType::HANDSHAKE_DONE => Frame::HandshakeDone,
-            FrameType::ACK_FREQUENCY => Frame::AckFrequency(AckFrequency {
+            FrameType::ACK_FREQUENCY if self.ack_frequency => Frame::AckFrequency(AckFrequency {
                 sequence: self.bytes.get()?,
                 ack_eliciting_threshold: self.bytes.get()?,
                 request_max_ack_delay: self.bytes.get()?,
                 reordering_threshold: self.bytes.get()?,
             }),
-            FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
+            FrameType::IMMEDIATE_ACK if self.ack_frequency => Frame::ImmediateAck,
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {
@@ -1138,7 +1152,7 @@ mod test {
             reordering_threshold: VarInt(1),
         };
         original.encode(&mut buf);
-        let frames = frames(buf);
+        let frames = ack_frequency_frames(buf);
         assert_eq!(frames.len(), 1);
         match &frames[0] {
             Frame::AckFrequency(decoded) => assert_eq!(decoded, &original),
@@ -1150,9 +1164,58 @@ mod test {
     fn immediate_ack_coding() {
         let mut buf = Vec::new();
         FrameType::IMMEDIATE_ACK.encode(&mut buf);
-        let frames = frames(buf);
+        let frames = ack_frequency_frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    fn ack_frequency_frames(buf: Vec<u8>) -> Vec<Frame> {
+        Iter::with_extensions(Bytes::from(buf), false, true)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn ack_frequency_draft14_types_need_the_flag() {
+        for ty in [FrameType::ACK_FREQUENCY, FrameType::IMMEDIATE_ACK] {
+            let mut buf = Vec::new();
+            ty.encode(&mut buf);
+            let err = Iter::new(Bytes::from(buf))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.reason, "invalid frame ID");
+            assert_eq!(err.ty, Some(ty));
+        }
+
+        let mut ack_frequency = Vec::new();
+        AckFrequency {
+            sequence: VarInt(0),
+            ack_eliciting_threshold: VarInt(1),
+            request_max_ack_delay: VarInt(25_000),
+            reordering_threshold: VarInt(2),
+        }
+        .encode(&mut ack_frequency);
+        let parsed = ack_frequency_frames(ack_frequency);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].ty(), FrameType::ACK_FREQUENCY);
+        match &parsed[0] {
+            Frame::AckFrequency(decoded) => {
+                assert_eq!(decoded.sequence, VarInt(0));
+                assert_eq!(decoded.ack_eliciting_threshold, VarInt(1));
+                assert_eq!(decoded.reordering_threshold, VarInt(2));
+            }
+            x => panic!("incorrect frame {x:?}"),
+        }
+
+        let mut immediate = Vec::new();
+        FrameType::IMMEDIATE_ACK.encode(&mut immediate);
+        let parsed = ack_frequency_frames(immediate);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].ty(), FrameType::IMMEDIATE_ACK);
+        assert_matches!(&parsed[0], Frame::ImmediateAck);
     }
 
     #[test]

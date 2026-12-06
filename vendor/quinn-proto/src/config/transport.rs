@@ -505,8 +505,10 @@ impl fmt::Debug for TransportConfig {
 /// connection, so it can take them into account when sending acknowledgements (see each parameter's
 /// description for details on how it influences acknowledgement frequency).
 ///
-/// Quinn's implementation follows the fourth draft of the
-/// [QUIC Acknowledgement Frequency extension](https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency-04).
+/// Quinn's implementation follows
+/// [draft-ietf-quic-ack-frequency-14](https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency-14).
+/// That draft expired on 2026-08-09 and is not an RFC. Types `0xaf` and `0x1f` are provisional
+/// codepoints of the draft, not an IANA registry entry.
 /// The defaults produce behavior slightly different than the behavior without this extension,
 /// because they change the way reordered packets are handled (see
 /// [`AckFrequencyConfig::reordering_threshold`] for details).

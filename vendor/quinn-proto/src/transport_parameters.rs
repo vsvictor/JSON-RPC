@@ -179,9 +179,11 @@ impl TransportParameters {
                 .datagram_receive_buffer_size
                 .map(|x| (x.min(u16::MAX.into()) as u16).into()),
             grease_quic_bit: endpoint_config.grease_quic_bit,
-            min_ack_delay: Some(
-                VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
-            ),
+            // draft-ietf-quic-ack-frequency-14. The parameter goes out only when this
+            // endpoint will send the provisional frames. The value stays the timer granularity.
+            min_ack_delay: config.ack_frequency_config.as_ref().map(|_| {
+                VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap()
+            }),
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
             version_information: if config.send_version_information {
                 Some(VersionInformation::for_endpoint(
@@ -565,9 +567,9 @@ impl TransportParameters {
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6-2
             || params.initial_max_streams_bidi.0 > MAX_STREAM_COUNT
             || params.initial_max_streams_uni.0 > MAX_STREAM_COUNT
-            // https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-08.html#section-3-4
+            // draft-ietf-quic-ack-frequency-14: min_ack_delay is microseconds,
+            // max_ack_delay is milliseconds.
             || params.min_ack_delay.is_some_and(|min_ack_delay| {
-                // min_ack_delay uses microseconds, whereas max_ack_delay uses milliseconds
                 min_ack_delay.0 > params.max_ack_delay.0 * 1_000
             })
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-8
@@ -812,7 +814,7 @@ pub(crate) enum TransportParameterId {
     // https://www.rfc-editor.org/rfc/rfc9287.html#section-3
     GreaseQuicBit = 0x2AB2,
 
-    // https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency#section-10.1
+    // draft-ietf-quic-ack-frequency-14 provisional identifier. Not an IANA registry entry.
     MinAckDelayDraft07 = 0xFF04DE1B,
 }
 
