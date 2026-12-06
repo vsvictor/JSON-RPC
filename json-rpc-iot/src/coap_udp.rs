@@ -53,10 +53,12 @@ use tokio::{
 };
 
 use crate::coap::{
-    BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, ECHO_MAX_LEN, ECHO_MIN_LEN, MAX_PACKET,
-    Packet, TYPE_ACK, TYPE_CON, TYPE_NON, TYPE_RST, WireOptions, decode, encode, encode_with,
+    Block, BlockAssembly, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST, ECHO_MAX_LEN,
+    ECHO_MIN_LEN, MAX_PACKET, OscoreOption, OscoreRequest, Packet, TYPE_ACK, TYPE_CON, TYPE_NON,
+    TYPE_RST, WireOptions, class_e_plaintext, decode, decode_plaintext, encode, encode_with,
     split_body,
 };
+pub use crate::oscore::OscoreContext;
 use crate::wsu2::{self, Frame};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -984,6 +986,8 @@ fn absorb(guard: &mut DemuxState, packet: Packet) -> Option<Packet> {
         block2: None,
         echo: None,
         request_tag: None,
+        oscore: None,
+        oscore_request: None,
     })
 }
 
@@ -1093,6 +1097,7 @@ fn empty_ping_reply(packet: &Packet) -> bool {
         && packet.block2.is_none()
         && packet.echo.is_none()
         && packet.request_tag.is_none()
+        && packet.oscore.is_none()
 }
 
 fn request_is_stream(body: &[u8]) -> bool {
@@ -1145,7 +1150,27 @@ pub async fn serve_coap<P>(
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
-    listen(address, protocol, false).await
+    listen(address, protocol, false, None).await
+}
+
+/// Accept OSCORE CoAP until [`RunningCoap::shutdown`].
+///
+/// The context is the only one for this socket. A datagram without option 9
+/// does not reach the handler. `serve_coap` is unchanged.
+///
+/// # Errors
+///
+/// Returns the bind error. An empty Master Secret is refused by
+/// [`OscoreContext::new`] before this function binds.
+pub async fn serve_coap_oscore<P>(
+    address: SocketAddr,
+    protocol: Arc<P>,
+    context: OscoreContext,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    listen(address, protocol, false, Some(context)).await
 }
 
 /// Accept `ws-coap` until [`RunningCoap::shutdown`].
@@ -1163,13 +1188,14 @@ pub async fn serve_ws_coap<P>(
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
-    listen(address, protocol, true).await
+    listen(address, protocol, true, None).await
 }
 
 async fn listen<P>(
     address: SocketAddr,
     protocol: Arc<P>,
     wsu2: bool,
+    oscore: Option<OscoreContext>,
 ) -> Result<RunningCoap, TransportError>
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
@@ -1181,8 +1207,9 @@ where
     let sessions = SessionSet::new();
     let echo = Arc::new(Mutex::new(EchoSlot::default()));
     let task_echo = Arc::clone(&echo);
+    let task_oscore = oscore.map(|context| Arc::new(Mutex::new(context)));
     let task = tokio::spawn(async move {
-        run(socket, protocol, task_stop, wsu2, task_echo).await;
+        run(socket, protocol, task_stop, wsu2, task_echo, task_oscore).await;
     });
     Ok(RunningCoap {
         local_addr,
@@ -1200,6 +1227,7 @@ async fn run<P>(
     stop: CancellationToken,
     wsu2: bool,
     echo: Arc<Mutex<EchoSlot>>,
+    oscore: Option<Arc<Mutex<OscoreContext>>>,
 )
 where
     P: JsonRpcProtocol + SessionProtocol,
@@ -1224,7 +1252,7 @@ where
         if size == 0 || size > MAX_PACKET {
             continue;
         }
-        let Ok(packet) = decode(&buffer[..size]) else {
+        let Ok(mut packet) = decode(&buffer[..size]) else {
             continue;
         };
         if packet.ty != TYPE_CON {
@@ -1236,11 +1264,19 @@ where
             }
             continue;
         }
-        if packet.code == CODE_EMPTY && packet.payload.is_empty() {
+        if packet.code == CODE_EMPTY && packet.payload.is_empty() && packet.oscore.is_none() {
             if let Ok(reply) = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"") {
                 cache.store(packet.message_id, reply.clone());
                 let _ = socket.send_to(&reply, peer).await;
             }
+            continue;
+        }
+        if let Some(ctx) = &oscore {
+            let Some(opened) = open_oscore(ctx, &packet) else {
+                continue;
+            };
+            packet = opened;
+        } else if packet.oscore.is_some() {
             continue;
         }
         if packet.code != CODE_POST {
@@ -1287,6 +1323,7 @@ where
                 incoming,
                 Arc::clone(&book),
                 Arc::clone(&echo),
+                oscore.clone(),
             );
         }
         if request_is_stream(&document) {
@@ -1304,6 +1341,8 @@ where
                 &mut buffer,
                 ack_observe,
                 &echo,
+                packet.oscore_request.clone(),
+                oscore.as_deref(),
             )
             .await;
             continue;
@@ -1316,6 +1355,7 @@ where
             &document,
             ack_observe,
             &echo,
+            oscore.as_deref(),
         )
         .await
         else {
@@ -1358,6 +1398,156 @@ fn echo_on_first_frame_only(pieces: &mut [(WireOptions, Vec<u8>)]) {
     for (options, _) in pieces.iter_mut().skip(1) {
         options.echo = None;
     }
+}
+
+/// Decrypts one OSCORE request. Outer Block and a missing option 9 are dropped.
+/// The window lock is not held past this function, and never across `.await`.
+fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
+    if packet.block1.is_some() || packet.block2.is_some() {
+        return None;
+    }
+    let option = packet.oscore.as_ref()?;
+    let opened = {
+        let mut guard = ctx.lock().unwrap_or_else(|error| error.into_inner());
+        guard.open_request(option, &packet.payload).ok()?
+    };
+    decode_plaintext(
+        &opened.plaintext,
+        packet.ty,
+        packet.message_id,
+        &packet.token,
+        packet.echo.clone(),
+        packet.request_tag.clone(),
+        Some(opened.request),
+    )
+    .ok()
+}
+
+/// Splits a protected body so each outer datagram stays within 1152 bytes.
+///
+/// Class E options sit in the plaintext. Echo is outer and only on the first
+/// piece. `first_reuses` sizes the first option 9 as empty; every other piece
+/// budgets a 5-byte Partial IV.
+fn plan_oscore_pieces(
+    token_len: usize,
+    base: &WireOptions,
+    payload: &[u8],
+    echo: &Option<Vec<u8>>,
+    first_reuses: bool,
+) -> Option<Vec<(WireOptions, Vec<u8>)>> {
+    let single = WireOptions {
+        observe: base.observe,
+        uri_path: base.uri_path.clone(),
+        content_format_json: base.content_format_json,
+        ..WireOptions::default()
+    };
+    if payload.is_empty()
+        || oscore_frame_fits(token_len, &single, payload, true, first_reuses, echo)
+    {
+        return Some(vec![(single, payload.to_vec())]);
+    }
+    for szx in (0..=6).rev() {
+        let size = 1_usize << (szx + 4);
+        let chunks: Vec<&[u8]> = payload.chunks(size).collect();
+        if chunks.is_empty() {
+            continue;
+        }
+        let mut pieces = Vec::with_capacity(chunks.len());
+        let mut fits = true;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let Some(num) = u32::try_from(index).ok() else {
+                fits = false;
+                break;
+            };
+            let mut options = single.clone();
+            options.block2 = Some(Block {
+                num,
+                more: index + 1 != chunks.len(),
+                szx,
+            });
+            if !oscore_frame_fits(token_len, &options, chunk, index == 0, first_reuses, echo) {
+                fits = false;
+                break;
+            }
+            pieces.push((options, chunk.to_vec()));
+        }
+        if fits {
+            return Some(pieces);
+        }
+    }
+    None
+}
+
+fn oscore_frame_fits(
+    token_len: usize,
+    options: &WireOptions,
+    chunk: &[u8],
+    first: bool,
+    first_reuses: bool,
+    echo: &Option<Vec<u8>>,
+) -> bool {
+    let header = if first && first_reuses {
+        OscoreOption {
+            piv: None,
+            kid: None,
+        }
+    } else {
+        OscoreOption {
+            piv: Some(vec![0; 5]),
+            kid: None,
+        }
+    };
+    let mut outer = WireOptions {
+        oscore: Some(header),
+        ..WireOptions::default()
+    };
+    if first {
+        outer.echo = echo.clone();
+    }
+    let Ok(plain) = class_e_plaintext(CODE_CONTENT, options, chunk) else {
+        return false;
+    };
+    let token = vec![0_u8; token_len];
+    let cipher = vec![0_u8; plain.len() + 8];
+    encode_with(TYPE_CON, CODE_CHANGED, 1, &token, &outer, &cipher)
+        .is_ok_and(|bytes| bytes.len() <= MAX_PACKET)
+}
+
+fn seal_oscore_frames(
+    ctx: &Mutex<OscoreContext>,
+    token: &[u8],
+    outer_code: u8,
+    ids: &[(u8, u16)],
+    pieces: &[(WireOptions, Vec<u8>)],
+    echo: &Option<Vec<u8>>,
+    binding: &OscoreRequest,
+    first_reuses: bool,
+) -> Option<Vec<Vec<u8>>> {
+    if ids.len() != pieces.len() {
+        return None;
+    }
+    let mut guard = ctx.lock().unwrap_or_else(|error| error.into_inner());
+    let mut out = Vec::with_capacity(pieces.len());
+    for (index, (opts, chunk)) in pieces.iter().enumerate() {
+        let fresh = !(first_reuses && index == 0);
+        let sealed = guard
+            .seal_response(CODE_CONTENT, opts, chunk, binding, fresh)
+            .ok()?;
+        let (ty, id) = ids[index];
+        let mut outer = WireOptions {
+            oscore: Some(sealed.header),
+            ..WireOptions::default()
+        };
+        if index == 0 {
+            outer.echo = echo.clone();
+        }
+        let bytes = encode_with(ty, outer_code, id, token, &outer, &sealed.ciphertext).ok()?;
+        if bytes.len() > MAX_PACKET {
+            return None;
+        }
+        out.push(bytes);
+    }
+    Some(out)
 }
 
 fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) -> RequestBody {
@@ -1404,6 +1594,8 @@ struct HeldPeer {
 struct ObserveSlot {
     token: Vec<u8>,
     next: u32,
+    /// Request kid and Partial IV when this registration arrived through OSCORE.
+    oscore: Option<OscoreRequest>,
 }
 
 /// Registrations of one peer. The notify task reads this at send time.
@@ -1468,12 +1660,16 @@ fn registration_value(state: &Mutex<ObserveState>, packet: &Packet) -> Option<u3
     match packet.observe {
         Some(OBSERVE_REGISTER) => {
             state.engaged = true;
-            if let Some(slot) = state.slots.iter().find(|slot| slot.token == packet.token) {
+            if let Some(slot) = state.slots.iter_mut().find(|slot| slot.token == packet.token) {
+                if packet.oscore_request.is_some() {
+                    slot.oscore = packet.oscore_request.clone();
+                }
                 return Some(slot.next & OBSERVE_MASK);
             }
             state.slots.push(ObserveSlot {
                 token: packet.token.clone(),
                 next: 0,
+                oscore: packet.oscore_request.clone(),
             });
             Some(0)
         }
@@ -1489,14 +1685,17 @@ fn registration_value(state: &Mutex<ObserveState>, packet: &Packet) -> Option<u3
 ///
 /// An engaged peer with no tokens left yields nothing: the document is not
 /// sent on a new token. Counters advance here, before any await.
-fn notify_targets(state: &Mutex<ObserveState>, ids: &AtomicU16) -> Vec<(Vec<u8>, Option<u32>)> {
+fn notify_targets(
+    state: &Mutex<ObserveState>,
+    ids: &AtomicU16,
+) -> Vec<(Vec<u8>, Option<u32>, Option<OscoreRequest>)> {
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if state.slots.is_empty() {
         if state.engaged {
             return Vec::new();
         }
         let token = alloc_non_id(ids).to_be_bytes().to_vec();
-        return vec![(token, None)];
+        return vec![(token, None, None)];
     }
     state
         .slots
@@ -1504,7 +1703,7 @@ fn notify_targets(state: &Mutex<ObserveState>, ids: &AtomicU16) -> Vec<(Vec<u8>,
         .map(|slot| {
             let value = slot.next & OBSERVE_MASK;
             slot.next = value.wrapping_add(1) & OBSERVE_MASK;
-            (slot.token.clone(), Some(value))
+            (slot.token.clone(), Some(value), slot.oscore.clone())
         })
         .collect()
 }
@@ -1516,11 +1715,22 @@ fn spawn_notify(
     mut incoming: mpsc::Receiver<Vec<u8>>,
     observe: Arc<Mutex<ObserveState>>,
     echo: Arc<Mutex<EchoSlot>>,
+    oscore: Option<Arc<Mutex<OscoreContext>>>,
 ) {
     tokio::spawn(async move {
         let ids = AtomicU16::new(1);
         while let Some(document) = incoming.recv().await {
-            if send_notify(&socket, peer, wsu2, &ids, &document, &observe, &echo).await
+            if send_notify(
+                &socket,
+                peer,
+                wsu2,
+                &ids,
+                &document,
+                &observe,
+                &echo,
+                oscore.as_deref(),
+            )
+            .await
                 == NotifyStep::Stop
             {
                 break;
@@ -1545,6 +1755,9 @@ enum NotifyStep {
 /// this document and allows the next one. While the socket Echo slot is set,
 /// the first frame of each copy carries those bytes. Later Block2 frames of
 /// that copy do not. The copy does not consume the slot or change freshness.
+/// A registration that arrived through OSCORE is itself an OSCORE message:
+/// option 9, a new Partial IV, and a protected body. Its outer code stays
+/// Content. Echo on that copy stays outside and only on the first frame.
 async fn send_notify(
     socket: &UdpSocket,
     peer: SocketAddr,
@@ -1553,6 +1766,7 @@ async fn send_notify(
     document: &[u8],
     observe: &Mutex<ObserveState>,
     echo: &Mutex<EchoSlot>,
+    oscore: Option<&Mutex<OscoreContext>>,
 ) -> NotifyStep {
     let Some(payload) = frame_payload(document, wsu2) else {
         return NotifyStep::Stop;
@@ -1564,7 +1778,36 @@ async fn send_notify(
     // Copied out of the lock before any send. A notification is not a POST.
     let echo_bytes = issued_echo(echo);
     let mut frames = Vec::new();
-    for (token, observe_value) in &targets {
+    for (token, observe_value, binding) in &targets {
+        if let Some(binding) = binding {
+            let Some(ctx) = oscore else {
+                return NotifyStep::Stop;
+            };
+            let mut options = document_options(document);
+            options.observe = *observe_value;
+            let Some(pieces) =
+                plan_oscore_pieces(token.len(), &options, &payload, &echo_bytes, false)
+            else {
+                return NotifyStep::Stop;
+            };
+            let frame_ids = (0..pieces.len())
+                .map(|_| (TYPE_NON, alloc_non_id(ids)))
+                .collect::<Vec<_>>();
+            let Some(sealed) = seal_oscore_frames(
+                ctx,
+                token,
+                CODE_CONTENT,
+                &frame_ids,
+                &pieces,
+                &echo_bytes,
+                binding,
+                false,
+            ) else {
+                return NotifyStep::Stop;
+            };
+            frames.extend(sealed);
+            continue;
+        }
         let mut options = document_options(document);
         options.observe = *observe_value;
         options.echo = echo_bytes.clone();
@@ -1622,6 +1865,8 @@ async fn drive_stream<P>(
     buffer: &mut [u8],
     ack_observe: Option<u32>,
     echo: &Mutex<EchoSlot>,
+    binding: Option<OscoreRequest>,
+    oscore: Option<&Mutex<OscoreContext>>,
 ) where
     P: SessionProtocol,
 {
@@ -1653,6 +1898,8 @@ async fn drive_stream<P>(
                 &frame,
                 ack_observe,
                 echo,
+                binding.as_ref(),
+                oscore,
             )
             .await
             {
@@ -1677,6 +1924,8 @@ async fn drive_stream<P>(
                     &document,
                     ack_observe,
                     echo,
+                    binding.as_ref(),
+                    oscore,
                 )
                 .await
                 {
@@ -1782,6 +2031,8 @@ async fn send_frame(
     frame: &[u8],
     ack_observe: Option<u32>,
     echo: &Mutex<EchoSlot>,
+    binding: Option<&OscoreRequest>,
+    oscore: Option<&Mutex<OscoreContext>>,
 ) -> bool {
     let Some(payload) = frame_payload(frame, wsu2) else {
         return false;
@@ -1796,7 +2047,65 @@ async fn send_frame(
         options.observe = ack_observe;
     }
     options.echo = issued_echo(echo);
-    let Ok(mut pieces) = split_body(token.len(), options, &payload, false) else {
+    if let Some(binding) = binding {
+        let Some(ctx) = oscore else {
+            return false;
+        };
+        let echo_bytes = options.echo.clone();
+        let Some(pieces) =
+            plan_oscore_pieces(token.len(), &options, &payload, &echo_bytes, *first)
+        else {
+            return false;
+        };
+        let mut cursor = *last_id;
+        let mut ids = Vec::with_capacity(pieces.len());
+        for index in 0..pieces.len() {
+            if index == 0 && *first {
+                ids.push((TYPE_ACK, request_id));
+            } else {
+                cursor = next_message_id(cursor);
+                ids.push((TYPE_CON, cursor));
+            }
+        }
+        let Some(sealed) = seal_oscore_frames(
+            ctx,
+            token,
+            CODE_CONTENT,
+            &ids,
+            &pieces,
+            &echo_bytes,
+            binding,
+            *first,
+        ) else {
+            return false;
+        };
+        for bytes in &sealed {
+            if socket.send_to(bytes, peer).await.is_err() {
+                return false;
+            }
+        }
+        if *first {
+            cache.store_all(request_id, sealed.clone());
+            *first = false;
+        }
+        *last_id = cursor;
+        *sent_any = true;
+        if let Some((id, bytes)) = ids.iter().zip(sealed.iter()).rev().find_map(
+            |(&(ty, id), bytes)| (ty == TYPE_CON).then(|| (id, bytes.clone())),
+        ) {
+            let draw = production_draw();
+            let pause = retransmit_delay(ACK_TIMEOUT, draw, 0).unwrap_or(ACK_TIMEOUT);
+            *pending = Some(PendingPush {
+                id,
+                bytes,
+                retransmits_sent: 0,
+                draw,
+                deadline: Instant::now() + pause,
+            });
+        }
+        return true;
+    }
+    let Ok(mut pieces) = split_body(token.len(), options.clone(), &payload, false) else {
         return false;
     };
     echo_on_first_frame_only(&mut pieces);
@@ -1896,6 +2205,7 @@ async fn reply_unary<P>(
     document: &[u8],
     observe: Option<u32>,
     echo: &Mutex<EchoSlot>,
+    oscore: Option<&Mutex<OscoreContext>>,
 ) -> Option<Vec<Vec<u8>>>
 where
     P: JsonRpcProtocol,
@@ -1916,6 +2226,32 @@ where
         }
     };
     options.echo = issued_echo(echo);
+    if let Some(binding) = &packet.oscore_request {
+        let ctx = oscore?;
+        let echo_bytes = options.echo.clone();
+        let pieces =
+            plan_oscore_pieces(packet.token.len(), &options, &payload, &echo_bytes, true)?;
+        let mut last_id = packet.message_id;
+        let mut ids = Vec::with_capacity(pieces.len());
+        for index in 0..pieces.len() {
+            if index == 0 {
+                ids.push((TYPE_ACK, packet.message_id));
+            } else {
+                last_id = next_message_id(last_id);
+                ids.push((TYPE_CON, last_id));
+            }
+        }
+        return seal_oscore_frames(
+            ctx,
+            &packet.token,
+            CODE_CHANGED,
+            &ids,
+            &pieces,
+            &echo_bytes,
+            binding,
+            true,
+        );
+    }
     let mut pieces = split_body(packet.token.len(), options, &payload, false).ok()?;
     echo_on_first_frame_only(&mut pieces);
     let mut out = Vec::with_capacity(pieces.len());
@@ -2044,13 +2380,14 @@ mod tests {
     use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
     use super::{
-        ACK_TIMEOUT, CoapClientTransport, DRAW_SCALE, MAX_LATENCY, MAX_RETRANSMIT,
+        ACK_TIMEOUT, CoapClientTransport, DRAW_SCALE, MAX_LATENCY, MAX_RETRANSMIT, OscoreContext,
         WebSocketCoapClientTransport, exchange_lifetime, retransmit_delay, serve_coap,
-        serve_ws_coap,
+        serve_coap_oscore, serve_ws_coap,
     };
     use crate::coap::{
-        CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, TYPE_ACK, TYPE_CON, TYPE_NON,
-        TYPE_RST, WireOptions, decode, encode, encode_with,
+        Block, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, OscoreOption,
+        OscoreRequest, Packet, TYPE_ACK, TYPE_CON, TYPE_NON, TYPE_RST, WireOptions, decode,
+        decode_plaintext, encode, encode_with,
     };
     use crate::wsu2;
 
@@ -2110,6 +2447,53 @@ mod tests {
     }
 
     impl SessionProtocol for ObserveProbe {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let echoed = Bytes::from(input.to_vec());
+            Box::pin(async move { Ok(Some(echoed)) })
+        }
+    }
+
+    /// Counts handler calls and keeps the notify sender.
+    struct CountedObserve {
+        hits: Arc<AtomicUsize>,
+        tx: std::sync::Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    }
+
+    impl CountedObserve {
+        fn new(hits: Arc<AtomicUsize>) -> Self {
+            Self {
+                hits,
+                tx: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn sender(&self) -> mpsc::Sender<Vec<u8>> {
+            self.tx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .expect("bind_notify")
+        }
+    }
+
+    impl JsonRpcProtocol for CountedObserve {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            let echo = input.to_vec();
+            Box::pin(async move { Some(Bytes::from(echo)) })
+        }
+
+        fn bind_notify(&self, _context: &TransportContext, sender: mpsc::Sender<Vec<u8>>) {
+            *self.tx.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
+        }
+    }
+
+    impl SessionProtocol for CountedObserve {
         fn on_message<'a>(
             &'a self,
             input: &'a [u8],
@@ -3007,6 +3391,7 @@ mod tests {
             rx,
             Arc::new(std::sync::Mutex::new(super::ObserveState::default())),
             Arc::new(std::sync::Mutex::new(super::EchoSlot::default())),
+            None,
         );
         for document in documents {
             tx.send(document).await.unwrap();
@@ -4104,6 +4489,598 @@ mod tests {
         assert_eq!(reply.echo.as_deref(), Some(issued.as_slice()));
         assert!(reply.request_tag.is_none());
         assert_eq!(server.echo_matched(), Some(false));
+        server.shutdown().await;
+    }
+
+    const OSCORE_SECRET: &[u8] = &[
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10,
+    ];
+    const OSCORE_SALT: &[u8] = &[0x9e, 0x7c, 0xa9, 0x22, 0x23, 0x78, 0x63, 0x40];
+    const OSCORE_SECRET_HEX: &str = "0102030405060708090a0b0c0d0e0f10";
+    const OSCORE_SENDER_KEY_HEX: &str = "f0910ed7295e6ad4b54fc793154302ff";
+    const PING_DOC: &[u8] = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+
+    fn server_c1() -> OscoreContext {
+        OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[0x01], &[]).unwrap()
+    }
+
+    fn client_c1() -> OscoreContext {
+        OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[], &[0x01]).unwrap()
+    }
+
+    fn request_of(sealed: &crate::oscore::Sealed) -> OscoreRequest {
+        OscoreRequest {
+            kid: sealed.header.kid.clone().expect("kid"),
+            piv: sealed.header.piv.clone().expect("piv"),
+        }
+    }
+
+    fn oscore_con(
+        message_id: u16,
+        token: &[u8],
+        header: &OscoreOption,
+        ciphertext: &[u8],
+        echo: Option<Vec<u8>>,
+        request_tag: Option<Vec<u8>>,
+        block1: Option<Block>,
+    ) -> Vec<u8> {
+        let options = WireOptions {
+            oscore: Some(header.clone()),
+            echo,
+            request_tag,
+            block1,
+            ..WireOptions::default()
+        };
+        encode_with(
+            TYPE_CON,
+            CODE_POST,
+            message_id,
+            token,
+            &options,
+            ciphertext,
+        )
+        .unwrap()
+    }
+
+    fn with_message_id(packet: &[u8], message_id: u16) -> Vec<u8> {
+        let mut out = packet.to_vec();
+        let id = message_id.to_be_bytes();
+        out[2] = id[0];
+        out[3] = id[1];
+        out
+    }
+
+    fn kid_context_packet(message_id: u16, token: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x40 | (token.len() as u8), CODE_POST];
+        out.extend_from_slice(&message_id.to_be_bytes());
+        out.extend_from_slice(token);
+        out.push(0x91);
+        out.push(0x10);
+        out.push(0xff);
+        out.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        out
+    }
+
+    fn opened_plaintext(
+        client: &OscoreContext,
+        request: &OscoreRequest,
+        packet: &Packet,
+    ) -> (Vec<u8>, Packet) {
+        let option = packet.oscore.clone().expect("option 9");
+        let plain = client
+            .open_response(&option, &packet.payload, request)
+            .unwrap();
+        let inner = decode_plaintext(
+            &plain,
+            packet.ty,
+            packet.message_id,
+            &packet.token,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        (plain, inner)
+    }
+
+    async fn recv_bytes(socket: &UdpSocket) -> Vec<u8> {
+        let mut buffer = [0_u8; MAX_PACKET];
+        let (size, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        buffer[..size].to_vec()
+    }
+
+    fn assert_reused_nonce(packet: &Packet, token: &[u8], message_id: u16) {
+        assert_eq!(packet.ty, TYPE_ACK);
+        assert_eq!(packet.code, CODE_CHANGED);
+        assert_eq!(packet.token, token);
+        assert_eq!(packet.message_id, message_id);
+        let option = packet.oscore.as_ref().expect("option 9");
+        assert!(option.piv.is_none());
+        assert!(option.kid.is_none());
+        assert!(packet.observe.is_none());
+        assert!(packet.block1.is_none());
+        assert!(packet.block2.is_none());
+        assert!(packet.request_tag.is_none());
+    }
+
+    #[tokio::test]
+    async fn oscore_protected_post_rejects_replay_and_keeps_echo_outer() {
+        let plain_hits = Arc::new(AtomicUsize::new(0));
+        let plain = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&plain_hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let today = encode(TYPE_CON, CODE_POST, 0x0010, &[0xab], b"{}").unwrap();
+        socket.send_to(&today, plain.local_addr()).await.unwrap();
+        let raw = recv_bytes(&socket).await;
+        assert_eq!(
+            raw,
+            [0x61, 0x45, 0x00, 0x10, 0xab, 0xc1, 0x32, 0xff, b'{', b'}']
+        );
+        let today_packet = decode(&raw).unwrap();
+        assert!(today_packet.oscore.is_none());
+        assert_eq!(today_packet.payload, b"{}");
+        assert_eq!(plain_hits.load(Ordering::Relaxed), 1);
+
+        let option9 = oscore_con(
+            0x0011,
+            &[0xab],
+            &OscoreOption {
+                piv: Some(vec![0x01]),
+                kid: Some(vec![]),
+            },
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            None,
+            None,
+            None,
+        );
+        socket.send_to(&option9, plain.local_addr()).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(plain_hits.load(Ordering::Relaxed), 1);
+
+        let unprotected = encode(TYPE_CON, CODE_POST, 0x0012, &[0xac], PING_DOC).unwrap();
+        let unprotected_reply = exchange(&socket, plain.local_addr(), &unprotected).await;
+        assert_eq!(unprotected_reply.code, CODE_CONTENT);
+        assert!(unprotected_reply.oscore.is_none());
+        assert_eq!(unprotected_reply.payload, PING_DOC);
+        assert_eq!(plain_hits.load(Ordering::Relaxed), 2);
+        plain.shutdown().await;
+
+        let ws_hits = Arc::new(AtomicUsize::new(0));
+        let ws = serve_ws_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&ws_hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let ws_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ws_body = wsu2::encode_document(b"{}").unwrap();
+        let ws_option9 = oscore_con(
+            0x0020,
+            &[0x71],
+            &OscoreOption {
+                piv: Some(vec![0x01]),
+                kid: Some(vec![]),
+            },
+            &ws_body,
+            None,
+            None,
+            None,
+        );
+        ws_socket
+            .send_to(&ws_option9, ws.local_addr())
+            .await
+            .unwrap();
+        assert!(silence(&ws_socket).await.is_empty());
+        assert_eq!(ws_hits.load(Ordering::Relaxed), 0);
+        let ws_ok = encode(TYPE_CON, CODE_POST, 0x0021, &[0x72], &ws_body).unwrap();
+        let ws_reply = exchange(&ws_socket, ws.local_addr(), &ws_ok).await;
+        assert_eq!(ws_reply.code, CODE_CONTENT);
+        assert!(ws_reply.oscore.is_none());
+        assert_eq!(ws_hits.load(Ordering::Relaxed), 1);
+        ws.shutdown().await;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let probe = Arc::new(CountedObserve::new(Arc::clone(&hits)));
+        let server = serve_coap_oscore(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&probe),
+            server_c1(),
+        )
+        .await
+        .unwrap();
+        let armed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        let mut client = client_c1();
+
+        let bare = encode(TYPE_CON, CODE_POST, 0x0100, &[0xa0], PING_DOC).unwrap();
+        armed.send_to(&bare, dest).await.unwrap();
+        assert!(silence(&armed).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let foreign = oscore_con(
+            0x0101,
+            &[0xa0],
+            &OscoreOption {
+                piv: Some(vec![0x05]),
+                kid: Some(vec![0x02]),
+            },
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            None,
+            None,
+            None,
+        );
+        let naked = oscore_con(
+            0x0102,
+            &[0xa0],
+            &OscoreOption {
+                piv: Some(vec![0x05]),
+                kid: None,
+            },
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            None,
+            None,
+            None,
+        );
+        for packet in [kid_context_packet(0x0103, &[0xa0]), foreign, naked] {
+            armed.send_to(&packet, dest).await.unwrap();
+            assert!(silence(&armed).await.is_empty());
+            assert_eq!(hits.load(Ordering::Relaxed), 0);
+        }
+
+        client.set_sender_sequence(5);
+        let sealed5 = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request5 = request_of(&sealed5);
+        assert_eq!(request5.piv, vec![0x05]);
+        let blocked = oscore_con(
+            0x0104,
+            &[0xa1],
+            &sealed5.header,
+            &sealed5.ciphertext,
+            None,
+            None,
+            Some(Block {
+                num: 0,
+                more: false,
+                szx: 4,
+            }),
+        );
+        armed.send_to(&blocked, dest).await.unwrap();
+        assert!(silence(&armed).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let good5 = oscore_con(
+            0x0105,
+            &[0xa1],
+            &sealed5.header,
+            &sealed5.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let reply5 = exchange(&armed, dest, &good5).await;
+        assert_reused_nonce(&reply5, &[0xa1], 0x0105);
+        assert!(reply5.echo.is_none());
+        let (plain5, inner5) = opened_plaintext(&client, &request5, &reply5);
+        assert_eq!(inner5.payload, PING_DOC);
+        assert_eq!(inner5.payload, unprotected_reply.payload);
+        assert!(inner5.oscore.is_none());
+        assert!(inner5.echo.is_none());
+        assert!(!plain5.windows(OSCORE_SECRET.len()).any(|window| window == OSCORE_SECRET));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let sealed6 = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request6 = request_of(&sealed6);
+        let mut damaged = sealed6.ciphertext.clone();
+        damaged[0] ^= 0xff;
+        let bad6 = oscore_con(
+            0x0106,
+            &[0xa1],
+            &sealed6.header,
+            &damaged,
+            None,
+            None,
+            None,
+        );
+        armed.send_to(&bad6, dest).await.unwrap();
+        assert!(silence(&armed).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        let good6 = oscore_con(
+            0x0106,
+            &[0xa1],
+            &sealed6.header,
+            &sealed6.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let reply6 = exchange(&armed, dest, &good6).await;
+        assert_reused_nonce(&reply6, &[0xa1], 0x0106);
+        assert_eq!(
+            opened_plaintext(&client, &request6, &reply6).1.payload,
+            PING_DOC
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let replay6 = with_message_id(&good6, 0x0107);
+        armed.send_to(&replay6, dest).await.unwrap();
+        assert!(silence(&armed).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let sealed7 = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request7 = request_of(&sealed7);
+        let good7 = oscore_con(
+            0x0108,
+            &[0xa1],
+            &sealed7.header,
+            &sealed7.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let reply7 = exchange(&armed, dest, &good7).await;
+        assert_reused_nonce(&reply7, &[0xa1], 0x0108);
+        assert_eq!(
+            opened_plaintext(&client, &request7, &reply7).1.payload,
+            PING_DOC
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        let issued = b"echo-slot-9".to_vec();
+        server.issue_echo(&issued).unwrap();
+        let refusal = server.issue_echo(&[0x5a; 41]).unwrap_err().to_string();
+        assert_eq!(refusal, "CoAP Echo must be 1 to 40 bytes");
+        assert!(!refusal.contains("echo-slot-9"));
+        assert!(!refusal.contains("5A"));
+        assert!(!refusal.contains("5a"));
+        assert!(!refusal.contains(OSCORE_SECRET_HEX));
+        assert!(!refusal.contains(OSCORE_SENDER_KEY_HEX));
+
+        let sealed_echo = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request_echo = request_of(&sealed_echo);
+        let echo_post = oscore_con(
+            0x0109,
+            &[0xa2],
+            &sealed_echo.header,
+            &sealed_echo.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let echo_reply = exchange(&armed, dest, &echo_post).await;
+        assert_reused_nonce(&echo_reply, &[0xa2], 0x0109);
+        assert_eq!(echo_reply.echo.as_deref(), Some(issued.as_slice()));
+        let (echo_plain, echo_inner) = opened_plaintext(&client, &request_echo, &echo_reply);
+        assert_eq!(echo_inner.payload, PING_DOC);
+        assert!(echo_inner.echo.is_none());
+        assert!(!echo_plain.windows(issued.len()).any(|window| window == issued));
+        assert_eq!(server.echo_matched(), Some(false));
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+
+        let watch = br#"{"jsonrpc":"2.0","method":"watch","id":1}"#;
+        let watch_options = WireOptions {
+            observe: Some(0),
+            ..WireOptions::default()
+        };
+        let sealed_reg = client.seal_request(CODE_POST, &watch_options, watch).unwrap();
+        let request_reg = request_of(&sealed_reg);
+        let register = oscore_con(
+            0x010a,
+            &[0xa3, 0xa4],
+            &sealed_reg.header,
+            &sealed_reg.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let reg_reply = exchange(&armed, dest, &register).await;
+        assert_reused_nonce(&reg_reply, &[0xa3, 0xa4], 0x010a);
+        assert_eq!(reg_reply.echo.as_deref(), Some(issued.as_slice()));
+        let (reg_plain, reg_inner) = opened_plaintext(&client, &request_reg, &reg_reply);
+        assert_eq!(reg_inner.payload, watch);
+        assert_eq!(reg_inner.observe, Some(0));
+        assert!(reg_inner.echo.is_none());
+        assert!(!reg_plain.windows(issued.len()).any(|window| window == issued));
+        assert_eq!(server.echo_matched(), Some(false));
+        let matched_before_note = server.echo_matched();
+
+        let large = notify_document("note", 4_000);
+        assert!(large.len() > MAX_PACKET);
+        probe.sender().send(large.clone()).await.unwrap();
+        let notes = collect_notify(&armed).await;
+        assert!(notes.len() > 1);
+        let mut rows = Vec::new();
+        for packet in &notes {
+            assert_eq!(packet.ty, TYPE_NON);
+            assert_eq!(packet.code, CODE_CONTENT);
+            assert_eq!(packet.token, [0xa3, 0xa4]);
+            assert!(packet.observe.is_none());
+            assert!(packet.block1.is_none());
+            assert!(packet.block2.is_none());
+            assert!(packet.request_tag.is_none());
+            let option = packet.oscore.as_ref().expect("option 9");
+            assert!(option.kid.is_none());
+            assert!(option.piv.as_ref().is_some_and(|piv| !piv.is_empty()));
+            let (plain, inner) = opened_plaintext(&client, &request_reg, packet);
+            assert!(!plain.windows(issued.len()).any(|window| window == issued));
+            assert!(inner.echo.is_none());
+            assert_eq!(inner.observe, Some(0));
+            rows.push((packet.echo.clone(), inner));
+        }
+        assert_eq!(
+            rows.iter().filter(|(echo, _)| echo.is_some()).count(),
+            1
+        );
+        rows.sort_by_key(|(_, inner)| inner.block2.as_ref().expect("inner block2").num);
+        assert_eq!(rows[0].0.as_deref(), Some(issued.as_slice()));
+        assert!(rows[1..].iter().all(|(echo, _)| echo.is_none()));
+        let mut joined = Vec::new();
+        for (index, (_, inner)) in rows.iter().enumerate() {
+            let block = inner.block2.as_ref().expect("inner block2");
+            assert_eq!(block.num, u32::try_from(index).unwrap());
+            assert_eq!(block.more, index + 1 != rows.len());
+            joined.extend_from_slice(&inner.payload);
+        }
+        assert_eq!(joined, large);
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
+        assert_eq!(server.echo_matched(), matched_before_note);
+
+        let sealed_stay = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request_stay = request_of(&sealed_stay);
+        let stay = oscore_con(
+            0x010b,
+            &[0xa5],
+            &sealed_stay.header,
+            &sealed_stay.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let stay_reply = exchange(&armed, dest, &stay).await;
+        assert_reused_nonce(&stay_reply, &[0xa5], 0x010b);
+        assert_eq!(stay_reply.echo.as_deref(), Some(issued.as_slice()));
+        let (stay_plain, stay_inner) = opened_plaintext(&client, &request_stay, &stay_reply);
+        assert_eq!(stay_inner.payload, PING_DOC);
+        assert!(!stay_plain.windows(issued.len()).any(|window| window == issued));
+        assert_eq!(server.echo_matched(), Some(false));
+
+        let left = b"left-";
+        let right = b"right";
+        let tag = b"tg".to_vec();
+        let block_token = [0xb1_u8];
+        let first_block = WireOptions {
+            block1: Some(Block {
+                num: 0,
+                more: true,
+                szx: 4,
+            }),
+            ..WireOptions::default()
+        };
+        let second_block = WireOptions {
+            block1: Some(Block {
+                num: 1,
+                more: false,
+                szx: 4,
+            }),
+            ..WireOptions::default()
+        };
+        let sealed_left = client.seal_request(CODE_POST, &first_block, left).unwrap();
+        let left_bytes = oscore_con(
+            0x010c,
+            &block_token,
+            &sealed_left.header,
+            &sealed_left.ciphertext,
+            None,
+            Some(tag.clone()),
+            None,
+        );
+        let left_reply = exchange(&armed, dest, &left_bytes).await;
+        assert_eq!(left_reply.ty, TYPE_ACK);
+        assert_eq!(left_reply.code, CODE_EMPTY);
+        assert!(left_reply.oscore.is_none());
+        assert!(left_reply.payload.is_empty());
+        assert_eq!(left_reply.token, block_token);
+        let hits_before_tail = hits.load(Ordering::Relaxed);
+        let sealed_right = client
+            .seal_request(CODE_POST, &second_block, right)
+            .unwrap();
+        let request_right = request_of(&sealed_right);
+        let right_bytes = oscore_con(
+            0x010d,
+            &block_token,
+            &sealed_right.header,
+            &sealed_right.ciphertext,
+            None,
+            Some(tag),
+            None,
+        );
+        let right_reply = exchange(&armed, dest, &right_bytes).await;
+        assert_reused_nonce(&right_reply, &block_token, 0x010d);
+        assert_eq!(
+            opened_plaintext(&client, &request_right, &right_reply)
+                .1
+                .payload,
+            b"left-right"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), hits_before_tail + 1);
+
+        let sealed_outer = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let outer_block = oscore_con(
+            0x010e,
+            &[0xb2],
+            &sealed_outer.header,
+            &sealed_outer.ciphertext,
+            None,
+            None,
+            Some(Block {
+                num: 0,
+                more: true,
+                szx: 6,
+            }),
+        );
+        let hits_before_outer = hits.load(Ordering::Relaxed);
+        armed.send_to(&outer_block, dest).await.unwrap();
+        assert!(silence(&armed).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), hits_before_outer);
+
+        let sealed_match = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request_match = request_of(&sealed_match);
+        let matched = oscore_con(
+            0x010f,
+            &[0xa6],
+            &sealed_match.header,
+            &sealed_match.ciphertext,
+            Some(issued.clone()),
+            None,
+            None,
+        );
+        let matched_reply = exchange(&armed, dest, &matched).await;
+        assert_reused_nonce(&matched_reply, &[0xa6], 0x010f);
+        assert!(matched_reply.echo.is_none());
+        assert_eq!(
+            opened_plaintext(&client, &request_match, &matched_reply)
+                .1
+                .payload,
+            PING_DOC
+        );
+        assert_eq!(server.echo_matched(), Some(true));
+
+        let mut thrown = server_c1();
+        let truncated = thrown
+            .open_request(
+                &OscoreOption::parse(&[0x09, 0x14]).unwrap(),
+                &[0x61, 0x2f, 0x10, 0x92],
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(truncated, "OSCORE decryption failed");
+        assert!(!truncated.contains(OSCORE_SECRET_HEX));
+        assert!(!truncated.contains(OSCORE_SENDER_KEY_HEX));
+        assert!(!truncated.contains("echo-slot-9"));
         server.shutdown().await;
     }
 }

@@ -1,11 +1,16 @@
 //! CoAP header subset. Version 1, a token, options, and an optional payload marker.
 //!
-//! Known options are Observe, Uri-Path, Content-Format, Block1, Block2,
-//! Echo, and Request-Tag.
+//! Known options are OSCORE, Observe, Uri-Path, Content-Format, Block1,
+//! Block2, Echo, and Request-Tag.
+//! OSCORE is option 9. A second option 9, a reserved flag, a Partial IV
+//! longer than 5 bytes, a kid context, a truncated value, or option 9
+//! without a payload rejects the packet. An empty value is the response
+//! that reuses the request nonce.
 //! An even unknown option is skipped. An odd unknown option is rejected.
 //! Echo is option 252 and is 1 to 40 bytes. Request-Tag is option 292 and
 //! is 0 to 8 bytes. A length outside that bound rejects the packet. A repeated
-//! option keeps the first value. A missing Request-Tag and an empty one differ.
+//! option other than OSCORE keeps the first value. A missing Request-Tag and
+//! an empty one differ.
 //! This parser does not read DTLS records. An enabled session decrypts with
 //! the `dtls` crate first, and these bytes are then the CoAP header. A nibble
 //! 15 that is not the byte `0xff` is
@@ -18,6 +23,8 @@ use json_rpc_transport::TransportError;
 pub(crate) const MAX_PACKET: usize = 1152;
 pub(crate) const CODE_EMPTY: u8 = 0;
 pub(crate) const CODE_POST: u8 = 2;
+/// Outer code of a unary OSCORE response: 2.04 Changed.
+pub(crate) const CODE_CHANGED: u8 = 0x44;
 pub(crate) const CODE_CONTENT: u8 = 69;
 pub(crate) const TYPE_CON: u8 = 0;
 pub(crate) const TYPE_NON: u8 = 1;
@@ -26,6 +33,7 @@ pub(crate) const TYPE_RST: u8 = 3;
 
 const VERSION: u8 = 1;
 const MARKER: u8 = 0xff;
+const OSCORE: u16 = 9;
 const OBSERVE: u16 = 6;
 const URI_PATH: u16 = 11;
 const CONTENT_FORMAT: u16 = 12;
@@ -38,6 +46,83 @@ pub(crate) const ECHO_MAX_LEN: usize = 40;
 pub(crate) const REQUEST_TAG_MAX_LEN: usize = 8;
 const JSON_FORMAT: u32 = 50;
 const MAX_BLOCK_PARTS: usize = 16_384;
+
+/// OSCORE option 9. `piv` is absent when `n` is 0. `kid` is absent when the
+/// kid flag is clear; `Some` of an empty vector is a present empty kid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OscoreOption {
+    pub piv: Option<Vec<u8>>,
+    pub kid: Option<Vec<u8>>,
+}
+
+/// Kid and Partial IV of an OSCORE request, kept for the response AAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OscoreRequest {
+    pub kid: Vec<u8>,
+    pub piv: Vec<u8>,
+}
+
+impl OscoreOption {
+    /// Reads one option value. An empty value is every flag clear.
+    pub(crate) fn parse(value: &[u8]) -> Result<Self, TransportError> {
+        if value.is_empty() {
+            return Ok(Self {
+                piv: None,
+                kid: None,
+            });
+        }
+        if value.len() > 255 {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        let flags = value[0];
+        if flags & 0b1110_0000 != 0 || flags & 0b0001_0000 != 0 {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        let n = usize::from(flags & 0b0000_0111);
+        if n > 5 || value.len() < 1 + n {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        let piv = if n == 0 {
+            None
+        } else {
+            Some(value[1..1 + n].to_vec())
+        };
+        let kid_flag = flags & 0b0000_1000 != 0;
+        if !kid_flag && value.len() != 1 + n {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        let kid = if kid_flag {
+            Some(value[1 + n..].to_vec())
+        } else {
+            None
+        };
+        Ok(Self { piv, kid })
+    }
+
+    /// Writes the value. All flags clear is an empty value, not a zero flag byte.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let n = self.piv.as_ref().map(|piv| piv.len()).unwrap_or(0);
+        if n == 0 && self.kid.is_none() {
+            return Vec::new();
+        }
+        let mut flags = u8::try_from(n).unwrap_or(0);
+        let mut out = Vec::with_capacity(1 + n + self.kid.as_ref().map(|kid| kid.len()).unwrap_or(0));
+        if let Some(kid) = &self.kid {
+            flags |= 0b0000_1000;
+            out.push(flags);
+            if let Some(piv) = &self.piv {
+                out.extend_from_slice(piv);
+            }
+            out.extend_from_slice(kid);
+            return out;
+        }
+        out.push(flags);
+        if let Some(piv) = &self.piv {
+            out.extend_from_slice(piv);
+        }
+        out
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Block {
@@ -58,6 +143,8 @@ pub(crate) struct WireOptions {
     /// Opaque Request-Tag. `None` is absence. `Some` of an empty vector is
     /// a present empty tag, and that is a different state.
     pub request_tag: Option<Vec<u8>>,
+    /// OSCORE option 9. `None` is absence. A set value may be empty.
+    pub oscore: Option<OscoreOption>,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +163,9 @@ pub(crate) struct Packet {
     pub block2: Option<Block>,
     pub echo: Option<Vec<u8>>,
     pub request_tag: Option<Vec<u8>>,
+    pub oscore: Option<OscoreOption>,
+    /// Set after a successful request decryption. Absent on the wire decode.
+    pub oscore_request: Option<OscoreRequest>,
 }
 
 #[derive(Debug, Default)]
@@ -268,6 +358,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
     let mut block2 = None;
     let mut echo = None;
     let mut request_tag = None;
+    let mut oscore = None;
     let mut payload = Vec::new();
     while !rest.is_empty() {
         if rest[0] == MARKER {
@@ -312,6 +403,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
                 }
                 request_tag = Some(value.to_vec());
             }
+            OSCORE => {
+                if oscore.is_some() || length > 255 {
+                    return Err(TransportError::new("CoAP option truncated"));
+                }
+                oscore = Some(OscoreOption::parse(value)?);
+            }
             OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | ECHO | REQUEST_TAG => {}
             _ if number % 2 == 1 => {
                 return Err(TransportError::new(format!(
@@ -320,6 +417,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
             }
             _ => {}
         }
+    }
+    if oscore.is_some() && payload.is_empty() {
+        return Err(TransportError::new("CoAP option truncated"));
     }
     Ok(Packet {
         ty,
@@ -335,7 +435,71 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
         block2,
         echo,
         request_tag,
+        oscore,
+        oscore_request: None,
     })
+}
+
+/// Class E plaintext: code, inner options, and the payload marker when present.
+///
+/// Echo, Request-Tag, and OSCORE stay outside this buffer.
+pub(crate) fn class_e_plaintext(
+    code: u8,
+    options: &WireOptions,
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let inner = WireOptions {
+        observe: options.observe,
+        uri_path: options.uri_path.clone(),
+        content_format_json: options.content_format_json,
+        block1: options.block1.clone(),
+        block2: options.block2.clone(),
+        echo: None,
+        request_tag: None,
+        oscore: None,
+    };
+    let mut out = Vec::with_capacity(1 + payload.len() + 8);
+    out.push(code);
+    write_options(&mut out, &inner)?;
+    if !payload.is_empty() {
+        out.push(MARKER);
+        out.extend_from_slice(payload);
+    }
+    Ok(out)
+}
+
+/// Rebuilds a CoAP packet from an OSCORE plaintext.
+///
+/// The outer token, message id, and type stay. Outer Echo and Request-Tag
+/// replace anything the plaintext carried. The request binding is attached
+/// for the response.
+pub(crate) fn decode_plaintext(
+    plaintext: &[u8],
+    ty: u8,
+    message_id: u16,
+    token: &[u8],
+    echo: Option<Vec<u8>>,
+    request_tag: Option<Vec<u8>>,
+    request: Option<OscoreRequest>,
+) -> Result<Packet, TransportError> {
+    if plaintext.is_empty() {
+        return Err(TransportError::new("OSCORE plaintext is empty"));
+    }
+    if token.len() > 8 {
+        return Err(TransportError::new("CoAP token must be at most 8 bytes"));
+    }
+    let mut synthetic = Vec::with_capacity(4 + token.len() + plaintext.len());
+    synthetic.push((VERSION << 6) | ((ty & 0x03) << 4) | (token.len() as u8));
+    synthetic.push(plaintext[0]);
+    synthetic.extend_from_slice(&message_id.to_be_bytes());
+    synthetic.extend_from_slice(token);
+    synthetic.extend_from_slice(&plaintext[1..]);
+    let mut packet = decode(&synthetic)?;
+    packet.echo = echo;
+    packet.request_tag = request_tag;
+    packet.oscore = None;
+    packet.oscore_request = request;
+    Ok(packet)
 }
 
 fn encoded_len(
@@ -351,6 +515,13 @@ fn write_options(out: &mut Vec<u8>, options: &WireOptions) -> Result<(), Transpo
     let mut previous = 0_u16;
     if let Some(value) = options.observe {
         previous = write_option(out, previous, OBSERVE, &uint_bytes(value))?;
+    }
+    if let Some(oscore) = &options.oscore {
+        let value = oscore.encode();
+        if value.len() > 255 {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        previous = write_option(out, previous, OSCORE, &value)?;
     }
     if let Some(path) = &options.uri_path {
         previous = write_option(out, previous, URI_PATH, path)?;

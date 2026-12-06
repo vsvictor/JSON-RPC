@@ -25,6 +25,10 @@ futures-util = { version = "0.3", optional = true, default-features = false, fea
 rumqttc = { version = "0.25", optional = true, default-features = false, features = ["use-rustls-no-provider", "url"] }
 lapin = { version = "4.12", optional = true, default-features = false, features = ["tokio", "rustls", "rustls--ring", "rustls-native-certs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+aes = "0.8"
+ccm = "0.5"
+hkdf = "0.13"
+sha2 = "0.11"
 
 [dev-dependencies]
 bytes = "1"

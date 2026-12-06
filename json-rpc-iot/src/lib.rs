@@ -13,6 +13,7 @@ mod broker_server;
 mod coap;
 mod coap_dtls;
 mod coap_udp;
+mod oscore;
 mod id;
 mod limit;
 mod route;
@@ -29,7 +30,8 @@ pub use amqp::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
 pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
 pub use coap_dtls::CoapDtlsSession;
 pub use coap_udp::{
-    CoapClientTransport, RunningCoap, WebSocketCoapClientTransport, serve_coap, serve_ws_coap,
+    CoapClientTransport, OscoreContext, RunningCoap, WebSocketCoapClientTransport, serve_coap,
+    serve_coap_oscore, serve_ws_coap,
 };
 pub use mqtt::{MqttClientTransport, MqttConfig, WebSocketMqttClientTransport};
 
