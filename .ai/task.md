@@ -2,7 +2,94 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 6 плану `.ai/plane_other.md` прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4 і 5 плану прийняті. Кроки 7–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 7 плану не відкритий.
+Відкритий пункт — крок 7 плану `.ai/plane_other.md`. Кроки 1, 2, 2.1, 3, 3.1, 4, 5 і 6 плану прийняті. Кроки 8–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 7 плану `.ai/plane_other.md`. AMQP 1.0
+
+План: `.ai/plane_other.md`, крок 7. Нумерація цього кроку не є кроком 7 черги. Кроки 1–14, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5 і 6 плану не переробляти. Кроки 8–16 плану не відкривати.
+
+Норма — OASIS Advanced Message Queuing Protocol (AMQP) Version 1.0, OASIS Standard, 29 October 2012, і той самий текст як ISO/IEC 19464:2014. Це не RFC. Чернетки тут немає. Клітинка лишається «частково»: повного AMQP 1.0 цей крок не закриває. Дата читання `2026-12-02` лишається. Слова «відповідає» і «зареєстровано» цей крок не пише.
+
+### Суть
+
+`json-rpc-iot/src/amqp.rs` лишається клієнтом AMQP 0-9-1 через lapin 4.12. `AmqpClientTransport::connect`, `connect_with_config`, `WebSocketAmqpClientTransport::connect` і `connect_with_config` підпис не змінюють і AMQP 1.0 не говорять. `open_broker` лишається на `lapin::Connection`: черга запиту `json-rpc.requests`, ексклюзивна reply-черга, prefetch 64, publish в exchange `""`. `serve_amqp` і `broker_server.rs` не змінюються.
+
+Новий шлях — модуль `json-rpc-iot/src/amqp1.rs` того самого крейта. Фіча `amqp1 = []` у `json-rpc-iot/Cargo.toml`. Залежності вона не тягне. У `default` її немає. Фічі `amqp`, `mqtt` і `srt` не змінюються. Окремої фічі `full` цей крок не створює. `amqp1` не вмикає `amqp` і lapin не зліплює.
+
+Фасад `json-rpc`, `json-rpc-runtime`, CLI і FFI цієї фічі не отримують. Нового ребра графа немає. Нового члена workspace немає. Нового імені носія немає. Крейтів лишається 20. `publish` лишається `false`. `Cargo.lock` не змінюється. `python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+Функції зібрані лише з `--features amqp1`. Сокета вони не відкривають. lapin вони не кличуть.
+
+- `encode_amqp1_header() -> [u8; 8]`
+- `encode_amqp1_open(container_id) -> Result<Vec<u8>, TransportError>`
+- `encode_amqp1_begin(channel, incoming_window, outgoing_window) -> Result<Vec<u8>, TransportError>`
+- `encode_amqp1_attach(channel, name, handle, role) -> Result<Vec<u8>, TransportError>`
+
+`Amqp1Role` має `Sender` і `Receiver`. `Default` немає. `AmqpConfig` поля версії не отримує. CLI, FFI і фасад прапорця 1.0 не отримують. Нової змінної оточення немає. `JSON_RPC_AMQP_URL` лишається: порожнє і пробіли дають `None`, URL у лог не пишеться.
+
+### Дріт
+
+Заголовок протоколу — вісім байтів `41 4d 51 50 00 01 00 00`. Це `AMQP`, ідентифікатор протоколу 0, major 1, minor 0, revision 0. Ідентифікатор 3 (SASL) цей крок не пише.
+
+Кадр — OASIS Part 2 §2.3. Розмір uint32 big-endian, уся довжина кадру. `doff` дорівнює 2. Тип дорівнює 0. Канал — uint16 big-endian. Розширеного заголовка немає. Тіло — described type: конструктор `0x00`, smallulong `0x53` і код перформатива.
+
+Коди: open `0x10`, begin `0x11`, attach `0x12`. Список — list8 `0xc0`. Байт розміру списку рахує байт count і елементи, не код і не себе. Хвостові поля зі значенням за замовчуванням опущені. list32 і str32 цей крок не пише.
+
+Рядок — str8-utf8 `0xa1`, один байт довжини, байти UTF-8. Null — `0x40`. Uint 0 — `0x43`. Uint 1..=255 — smalluint `0x52` і один байт. Uint від 256 — `0x70` і чотири байти big-endian. Boolean false — `0x42`. Boolean true — `0x41`.
+
+Open несе лише container-id. `max-frame-size` не пишеться: за специфікацією відсутнє поле є `4294967295`. Значення нижче за 512 цей крок не пише. Свідок, container-id `rpc`, канал у заголовку кадру не має, бо open іде до каналу:
+
+`00 00 00 13 02 00 00 00 00 53 10 c0 06 01 a1 03 72 70 63`
+
+Begin: remote-channel є null, бо далі йдуть обов’язкові поля. `next-outgoing-id` є 0. Вікна — аргументи викликача. Стан сесії не зберігається. Свідок, канал 0, обидва вікна 1:
+
+`00 00 00 14 02 00 00 00 00 53 11 c0 07 04 40 43 52 01 52 01`
+
+Той самий begin на каналі 1 має байти 6 і 7 рівні `00 01`. Решта кадру та сама.
+
+Attach: name, handle і role. Sender на дроті є boolean false `0x42`. Receiver є boolean true `0x41`. Source і target опущені. Свідок, канал 0, name `rpc`, handle 0, Sender:
+
+`00 00 00 15 02 00 00 00 00 53 12 c0 08 03 a1 03 72 70 63 43 42`
+
+Той самий attach із Receiver закінчується `43 41` замість `43 42`.
+
+Порожній container-id дає `AMQP container id is empty`. Байт `0x00` у container-id дає `AMQP container id is rejected`. Порожнє ім’я лінка дає `AMQP link name is empty`. Байт `0x00` в імені лінка дає `AMQP link name is rejected`. Рядок довший за 255 байтів і список, що не вміщається в list8, дають `AMQP frame is too long`. URL, пароль і байти секрету в текст помилки не входять. `debug_redacts_the_url_and_the_password` лишається зеленим.
+
+### Межа
+
+`ws-amqp` на типовому шляху лишається 0-9-1. У тілі лишається один кадр `WSU2`. Кодер 1.0 цей конверт не пише. `mqtt.rs` цей крок не змінює.
+
+Обидва `#[ignore]` лишаються на своїх місцях. `json-rpc-iot/src/amqp.rs` тест `second_client_delivers_seq_frames_and_echo_ok` лишається під `#[ignore]` і читає `JSON_RPC_TEST_AMQP_URL`. Той самий тест у `mqtt.rs` лишається під `#[ignore]`. Живий RabbitMQ зеленим не називається. Образ `rabbitmq:3.13.7` не змінюється. Порт 5672 цей крок не відкриває.
+
+Дірка, яку клітинка називає і цей крок не закриває: transfer, flow, disposition, detach, end, close, SASL, source, target, unsettled, транзакції, list32, str32 і живий брокер AMQP 1.0.
+
+`docs/README.md` тридцять імен не змінює. Речення про одинадцять імен `WSU2` не змінюється. `docs/TRANSPORTS.md` порядок не змінює. `amqp` і `ws-amqp` лишаються `OrderedDuplex`. `http1`, `http3`, `coap` і `ws-coap` не чіпати. Клітинку MQTT 5.0 не піднімати.
+
+### `RFCS.md`
+
+Рядок зведення `amqp`, `ws-amqp` більше не каже «OASIS AMQP 1.0 — інший протокол» як єдиний вердикт цього шляху. Він каже: окремого RFC немає; клієнт за замовчуванням говорить AMQP 0-9-1, prefetch 64, черга `json-rpc.requests`; фіча `amqp1` «частково»: заголовок `AMQP` 0 1 0 0, кадри open, begin і attach. Дірка — речення з межі вище. `ws-amqp` на типовому шляху лишається 0-9-1 і одним кадром `WSU2`.
+
+Секція `## amqp` більше не каже «OASIS AMQP 1.0 — інший протокол, не профіль» для цього шляху. Вона тримає lapin 4.12, 0-9-1, `amqps://` через rustls, feature `amqp` для зліпленої бібліотеки, prefetch 64 і той самий вердикт «частково» з тією самою діркою. Секція `## ws-amqp` лишає один кадр `WSU2` і «RFC 6455 — не профіль». Речення про типовий шлях 0-9-1 дописується. Інші клітинки не піднімати.
+
+Коментар на початку `json-rpc-iot/src/lib.rs` може назвати фічу `amqp1`. Речення, що зліплений клієнт є AMQP 0-9-1, лишається.
+
+### Свідок
+
+Приймання читає байти. Брокер не потрібен. Команди окремі, без `--exact` і без кількох імен після `--`:
+
+`python3 tools/check-architecture.py`
+
+`cargo test --offline -p json-rpc-iot --features amqp1 amqp1_ -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot debug_redacts_the_url_and_the_password -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot connect_reports_the_missing_feature -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot trait_reconnect_and_close_report_the_missing_feature -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot --features amqp ws_amqp_open_is_one_wsu2_frame_and_a_push_reaches_the_observer -- --test-threads=1`
+
+Тести `amqp1_` зібрані з `--features amqp1` і без фічі `amqp`. Фільтр `amqp1_` без `--features amqp1`, який на lib дає `0 passed`, прийманням не є. Рядок `tests/brokers.rs` із `0 passed` відмовою не є, коли рядок lib зелений. Два `#[ignore]` не запускати. Попередні попередження iot без фіч `mqtt` і `amqp` не чистити.
 
 ## Крок 6 плану `.ai/plane_other.md`. MQTT 5.0
 
