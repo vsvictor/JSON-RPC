@@ -1,6 +1,8 @@
 //! IoT transport family.
 //!
-//! MQTT 3.1.1 and AMQP 0-9-1 clients. The WebSocket variants carry one `WSU2`
+//! MQTT 3.1.1 and AMQP 0-9-1 clients. The linked MQTT client stays 3.1.1.
+//! The caller path encodes CONNECT level 5 with Session Expiry Interval `0x11`
+//! and reads a CONNACK reason code. The WebSocket variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
 //! per CoAP message. `WSU2` is private to this crate.
@@ -34,7 +36,10 @@ pub use coap_udp::{
     CoapClientTransport, OscoreContext, RunningCoap, serve_coap, serve_coap_oscore,
 };
 pub use coap_ws::{WebSocketCoapClientTransport, serve_ws_coap};
-pub use mqtt::{MqttClientTransport, MqttConfig, WebSocketMqttClientTransport};
+pub use mqtt::{
+    MqttClientTransport, MqttConfig, MqttConnectVersion, WebSocketMqttClientTransport,
+    decode_connack_v5, encode_connect_frame,
+};
 
 /// `connect` text when this crate is built without feature `mqtt`.
 pub const MQTT_NOT_LINKED: &str =

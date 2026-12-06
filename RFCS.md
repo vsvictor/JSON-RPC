@@ -39,7 +39,7 @@ quinn-proto = { path = "vendor/quinn-proto" }
 | `rtp`, `ws-rtp` | власний кодек | RFC 3551, RFC 8866 | Payload type 96 динамічний. SDP чи іншого зіставлення типу немає. |
 | `rudp`, `ws-rudp` | власний заголовок | — | Заголовок `RUDP` власний. RFC 908 і RFC 1151 описують інший протокол, Reliable Data Protocol. |
 | `srt`, `ws-srt` | libsrt | — | Окремого RFC немає. Дріт будує libsrt за протоколом Haivision. |
-| `mqtt`, `ws-mqtt` | `rumqttc` 0.25 | — | Окремого RFC немає. Клієнт говорить OASIS MQTT 3.1.1, QoS 1, не retained. MQTT 5.0 цей носій не говорить. |
+| `mqtt`, `ws-mqtt` | `rumqttc` 0.25 | — | Окремого RFC немає. Клієнт за замовчуванням говорить OASIS MQTT 3.1.1, QoS 1, не retained. Корінь відповіді `json-rpc/replies/` лишається. Шлях викликача частково: CONNECT несе ім’я MQTT і рівень 5, властивість Session Expiry Interval `0x11` і читання reason code CONNACK. `ws-mqtt` на типовому шляху лишається 3.1.1 і одним кадром `WSU2`. Дірка: решта каталогу властивостей, AUTH, will, request/response information, subscription identifier, shared subscriptions, topic alias, flow control, багатобайтовий remaining length, Clean Start 0, збереження стану сесії і живий брокер MQTT 5. |
 | `amqp`, `ws-amqp` | `lapin` 4.12 | — | Окремого RFC немає. Клієнт говорить AMQP 0-9-1. OASIS AMQP 1.0 — інший протокол. |
 | `ws-coap` | власний CoAP | RFC 8323 | частково: бінарний кадр RFC 6455, субпротокол coap, шлях /.well-known/coap, перше повідомлення CSM 00 e1 без опцій. Наступний бінарний кадр — одне повідомлення CoAP з Len=0, без версії, типу і message id. WSU2 відхиляється. База Max-Message-Size 1152. Дірка: CSM з опціями, коди 7.02 Ping, 7.03 Pong, 7.04 Release, 7.05 Abort, BERT (SZX 7), coap+tcp, coaps+tcp і слухач coaps+ws. |
 | `udplite`, `ws-udplite` | ядро | RFC 3828 | межа ядра на Linux і Android, на інших платформах імені немає. |
@@ -277,7 +277,7 @@ ALPN `json-rpc-tls`. RFC 7301 дозволяє приватне ім’я. У р
 
 ### `rumqttc` 0.25
 
-Окремого RFC немає. Норма бібліотеки на цьому шляху — OASIS MQTT Version 3.1.1. QoS 1, не retained. OASIS MQTT 5.0 — не профіль. `mqtts://` іде через rustls, RFC 8446 на межі клієнта. Без feature `mqtt` бібліотека не зліплена.
+Окремого RFC немає. Норма зліпленої бібліотеки на цьому шляху — OASIS MQTT Version 3.1.1. QoS 1, не retained. `mqtts://` іде через rustls, RFC 8446 на межі клієнта. Без feature `mqtt` бібліотека не зліплена. Шлях викликача частково: CONNECT несе ім’я MQTT і рівень 5, властивість Session Expiry Interval `0x11` і читання reason code CONNACK. Дірка: решта каталогу властивостей, AUTH, will, request/response information, subscription identifier, shared subscriptions, topic alias, flow control, багатобайтовий remaining length, Clean Start 0, збереження стану сесії і живий брокер MQTT 5.
 
 ### Добудова
 
@@ -291,7 +291,7 @@ ALPN `json-rpc-tls`. RFC 7301 дозволяє приватне ім’я. У р
 
 ### Добудова
 
-У payload лежить один кадр `WSU2`. RFC 6455 — не профіль. Брокер може нести MQTT поверх WebSocket окремо; цей носій кладе `WSU2` в тіло повідомлення MQTT.
+У payload лежить один кадр `WSU2`. RFC 6455 — не профіль. Брокер може нести MQTT поверх WebSocket окремо; цей носій кладе `WSU2` в тіло повідомлення MQTT. Типовий шлях лишається OASIS MQTT 3.1.1.
 
 ## `amqp`
 

@@ -1,4 +1,5 @@
 //! MQTT 3.1.1 client. QoS 1, not retained. `ws-mqtt` puts one `WSU2` frame in `payload`.
+//! [`encode_connect_frame`] writes the CONNECT the caller named. It does not open a socket.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -426,6 +427,103 @@ pub(crate) fn validate(config: &MqttConfig) -> Result<(), TransportError> {
         return Err(TransportError::new("MQTT CA requires mqtts://"));
     }
     Ok(())
+}
+
+/// CONNECT protocol level. There is no [`Default`]: the caller names the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MqttConnectVersion {
+    /// OASIS MQTT 3.1.1. The frame has no property section.
+    V311,
+    /// OASIS MQTT 5.0. The frame carries Session Expiry Interval `0x11`.
+    V5 {
+        /// Four-byte interval. `0` and `0xFFFFFFFF` are written as those bytes.
+        session_expiry_secs: u32,
+    },
+}
+
+/// Write one CONNECT frame.
+///
+/// Level 3.1.1 is `0x04` and has no properties. Level 5 is `0x05` and carries
+/// exactly Session Expiry Interval. Will, username, and password stay clear.
+/// Clean Start / Clean Session is bit 1. The function does not open a socket
+/// and does not write a `WSU2` envelope.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT client id is empty` when `client_id` is empty,
+/// `MQTT client id is rejected` when it contains a zero byte, and
+/// `MQTT connect frame is too long` when the remaining length does not fit
+/// in one byte `0..=127`.
+pub fn encode_connect_frame(
+    version: MqttConnectVersion,
+    client_id: &str,
+    keep_alive_secs: u16,
+) -> Result<Vec<u8>, TransportError> {
+    if client_id.is_empty() {
+        return Err(TransportError::new("MQTT client id is empty"));
+    }
+    if client_id.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT client id is rejected"));
+    }
+    let Ok(id_len) = u16::try_from(client_id.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    let mut variable = Vec::with_capacity(18 + client_id.len());
+    variable.extend_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T']);
+    match version {
+        MqttConnectVersion::V311 => variable.push(0x04),
+        MqttConnectVersion::V5 { .. } => variable.push(0x05),
+    }
+    variable.push(0x02);
+    variable.extend_from_slice(&keep_alive_secs.to_be_bytes());
+    if let MqttConnectVersion::V5 { session_expiry_secs } = version {
+        variable.push(5);
+        variable.push(0x11);
+        variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
+    }
+    variable.extend_from_slice(&id_len.to_be_bytes());
+    variable.extend_from_slice(client_id.as_bytes());
+    let Ok(remaining) = u8::try_from(variable.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    if remaining > 127 {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    }
+    let mut frame = Vec::with_capacity(2 + variable.len());
+    frame.push(0x10);
+    frame.push(remaining);
+    frame.extend(variable);
+    Ok(frame)
+}
+
+/// Read the reason code from one MQTT 5.0 CONNACK.
+///
+/// A non-zero reason code is returned as `Ok`. It is not a JSON-RPC document.
+/// The property block is skipped. The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT CONNACK is rejected` when the buffer is empty,
+/// the header is not `0x20`, the remaining length is not one byte `0..=127`,
+/// acknowledgement flags use a reserved bit, or the property length does not
+/// consume the rest of the packet. A 3.1.1 CONNACK is rejected.
+pub fn decode_connack_v5(bytes: &[u8]) -> Result<u8, TransportError> {
+    let rejected = || TransportError::new("MQTT CONNACK is rejected");
+    if bytes.first() != Some(&0x20) || bytes.len() < 5 {
+        return Err(rejected());
+    }
+    let remaining = usize::from(bytes[1]);
+    if bytes[1] > 127 || remaining + 2 != bytes.len() || remaining < 3 {
+        return Err(rejected());
+    }
+    if bytes[2] & !0x01 != 0 {
+        return Err(rejected());
+    }
+    let property_len = usize::from(bytes[4]);
+    if property_len > 127 || property_len + 3 != remaining {
+        return Err(rejected());
+    }
+    Ok(bytes[3])
 }
 
 /// `rumqttc` rejects a URL that omits `client_id`. Callers replace that id.
@@ -878,6 +976,116 @@ mod tests {
         let error = TransportError::new("invalid MQTT broker URL");
         assert!(!error.to_string().contains("s3cret"));
         let _ = config;
+    }
+
+    #[test]
+    fn mqtt5_connect_frame_matches_the_vectors() {
+        let expiry_60 = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 60,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(
+            expiry_60,
+            [
+                0x10, 0x17, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        let expiry_zero = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 0,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(
+            expiry_zero,
+            [
+                0x10, 0x17, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        let expiry_forever = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: u32::MAX,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(
+            expiry_forever,
+            [
+                0x10, 0x17, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x05, 0x11,
+                0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        let v311 = encode_connect_frame(MqttConnectVersion::V311, "rpc-a", 15).unwrap();
+        assert_eq!(
+            v311,
+            [
+                0x10, 0x11, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x0f, 0x00, 0x05,
+                0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        assert_eq!(v311[8], 0x04);
+        assert_eq!(&v311[12..], b"\x00\x05rpc-a");
+    }
+
+    #[test]
+    fn mqtt5_connack_returns_the_reason_code() {
+        assert_eq!(
+            decode_connack_v5(&[0x20, 0x03, 0x00, 0x00, 0x00]).unwrap(),
+            0x00
+        );
+        assert_eq!(
+            decode_connack_v5(&[0x20, 0x03, 0x01, 0x00, 0x00]).unwrap(),
+            0x00
+        );
+        assert_eq!(
+            decode_connack_v5(&[0x20, 0x03, 0x00, 0x84, 0x00]).unwrap(),
+            0x84
+        );
+        assert_eq!(
+            decode_connack_v5(&[0x20, 0x08, 0x01, 0x84, 0x05, 0x11, 0xff, 0xff, 0xff, 0xff])
+                .unwrap(),
+            0x84
+        );
+        for bytes in [
+            &[0x20, 0x02, 0x00, 0x00][..],
+            &[0x20, 0x03, 0x02, 0x00, 0x00][..],
+            &[0x20, 0x04, 0x00, 0x00, 0x02, 0x11][..],
+            &[],
+        ] {
+            let error = decode_connack_v5(bytes).unwrap_err();
+            assert_eq!(error.to_string(), "MQTT CONNACK is rejected");
+        }
+    }
+
+    #[test]
+    fn mqtt5_client_id_and_overlong_frame_are_rejected() {
+        let empty = encode_connect_frame(MqttConnectVersion::V311, "", 15).unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT client id is empty");
+        let nul = encode_connect_frame(MqttConnectVersion::V5 { session_expiry_secs: 1 }, "a\0b", 15)
+            .unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT client id is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        let long_id = "a".repeat(128);
+        let long = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 60,
+            },
+            &long_id,
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(long.to_string(), "MQTT connect frame is too long");
+        assert!(!long.to_string().contains(&long_id));
     }
 
     #[tokio::test]
