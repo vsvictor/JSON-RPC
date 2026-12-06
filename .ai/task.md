@@ -2,7 +2,88 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 16 плану `.ai/plane_other.md` прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15 і 15.1 плану прийняті. Наступного кроку плану немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Наступного кроку плану немає.
+Черга має відкритий крок 1 плану після `.ai/plane_other.md`. Крок збирає libsrt на Windows. Кроки 2–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 1 плану після `.ai/plane_other.md`. Збірка libsrt на Windows
+
+План після `.ai/plane_other.md` у дереві файлом не записаний. Контракт цього розділу є повним завданням. Нумерація кроку 1 локальна: це не крок 1 черги і не крок 17 плану `.ai/plane_other.md`. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` не переробляти. Кроки 2–9 плану після `.ai/plane_other.md` не відкривати. Історичне речення кроку 16 «Наступного кроку плану немає.» лишається в тому розділі.
+
+### Суть
+
+Єдиний файл продукту — `.github/workflows/windows.yml`. У ньому з’являється друга job. Її ключ під `jobs:` — `libsrt`. Вона збирає libsrt на `windows-latest`. Перша job `check` лишається байт у байт.
+
+`name: windows`, `on.push` і `on.pull_request` лишаються. Окремий workflow-файл не з’являється. `continue-on-error` не ставиться.
+
+### Перша job
+
+Текст job `check` лишається таким:
+
+```yaml
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Architecture and locked tests
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 tools/check-architecture.py
+          else
+            py -3 tools/check-architecture.py
+          fi
+          cargo test --locked
+```
+
+Виклик лишається `cargo test --locked`. Прапорця `--features` там немає. Фіча `full` у цю job не входить.
+
+### Друга job
+
+Ключ `libsrt`. `runs-on: windows-latest`. Ціль Rust — типова ціль образу, `x86_64-pc-windows-msvc`. Прапорця `--target` немає. Трійка `gnu` не ставиться. Другий компілятор не ставиться. `CC` і `CXX` не задаються. Образний MSVC лишається компілятором C++.
+
+Кроки:
+
+- `uses: actions/checkout@v4`
+- `uses: dtolnay/rust-toolchain@stable` без `with.targets` і без другого таргета
+- один крок збірки. Його `shell` — `bash --noprofile --norc -eo pipefail {0}`
+
+У кроці збірки спочатку `cmake --version`. Код виходу 0 означає, що cmake уже на PATH, і крок нічого не встановлює. Інший код виходу означає, що cmake на PATH немає: крок ставить пакет CMake через Chocolatey командою `choco install cmake -y` і далі, якщо `cmake` усе ще відсутній у PATH, додає `C:\Program Files\CMake\bin` на початок PATH цього кроку. Після цього `cmake --version` має дати код 0. Інакше крок падає. MinGW, MSYS2, GCC, Clang і другий Rust-таргет цей крок не ставить.
+
+Потім рівно цей рядок:
+
+`cargo build --locked -p json-rpc-datagram --features srt`
+
+Без `--offline`, без `--features full`, без `srt-bonding`, без `--test`, без `live_transmit`.
+
+Фіча `srt` у `json-rpc-datagram` є `["dep:libsrt-sys"]`. Optional-залежність `libsrt-sys` тягне пакет `tstrans-srt-sys` `0.8` з `features = ["mbedtls"]`. Збірка також збирає mbedtls через `tstrans-mbedtls-src` і лінкує `bcrypt`. `vendor/tstrans-srt-sys/build.rs` це вже робить для цілі, у імені якої є `msvc`: прапор `/EHsc` і статична бібліотека `srt_static`. Цей файл крок не змінює. Ціль `gnu` цей шлях пропускає, тож job її не обирає.
+
+CMake дерева libsrt вимагає версію не нижче 3.5 (`cmake_minimum_required` у `vendor/tstrans-srt-sys/vendor/srt/CMakeLists.txt`). Окрему стару версію CMake крок не закріплює.
+
+### Що лишається
+
+`default = []` лишається в `json-rpc`, `json-rpc-runtime`, `json-rpc-cli` і `json-rpc-ffi`. `full` лишається `["mqtt", "amqp", "srt"]` у цих чотирьох і в `default` не входить. MPL у типовий бінарник не входить. `publish` лишається `false`. Версія workspace лишається `0.1.0`.
+
+`ci.yml` лишає `cargo test --locked` без `--features`. `brokers.yml` лишає `cargo test --locked -p json-rpc-iot --features mqtt,amqp --test brokers`. `fuzz.yml` не змінюється. `srt-live-transmit.yml` лишається job на `ubuntu-latest`: `srt-tools` і `cargo test --locked -p json-rpc-datagram --features srt --test live_transmit`. Ця ubuntu-job job `libsrt` не замінюється.
+
+Два `#[ignore]` лишаються: `second_client_delivers_seq_frames_and_echo_ok` у `json-rpc-iot/src/mqtt.rs` і той самий тест у `json-rpc-iot/src/amqp.rs`.
+
+`NOTICE` лишається. Перший рядок `vendor/tstrans-srt-sys/vendor/srt/LICENSE` лишається `Mozilla Public License Version 2.0`. Поле `license` у `vendor/tstrans-srt-sys/Cargo.toml` лишається `MIT OR Apache-2.0`.
+
+### Свідок
+
+Свідок збірки — журнал GitHub Actions job `libsrt` після того, як цей yaml стоїть на `main`. Кодер цей журнал до прийняття не вигадує і файл у `tools/` під нього не пише. Читання yaml на macOS проходженням Windows не є. Локальна збірка на macOS проходженням Windows не є.
+
+Результат цитує повний `.github/workflows/windows.yml` після правки. У цитаті є job `check` і job `libsrt`. Рядок cargo job `libsrt` у цитаті дорівнює `cargo build --locked -p json-rpc-datagram --features srt`. Результат не називає крок проходженням Windows.
+
+`python3 tools/check-architecture.py` лишається без правок і друкує `Architecture boundaries verified for 20 workspace crates.` Цей рядок доводить, що скрипт не змінений. Проходженням Windows він не є.
+
+`git diff` проти черги цього кроку містить лише `.github/workflows/windows.yml`.
+
+### Що не чіпати
+
+`Cargo.toml`, `Cargo.lock`, `vendor/`, `build.rs`, Rust, `NOTICE`, `RFCS.md`, `docs/iana-application.md`, `docs/crates-publication.md`, `tools/phase-13-abi.txt`, `tools/phase-13-linux.txt`, `tools/phase-13-fuzz.txt`, `tools/plane-other-13-armv7.txt`, `ci.yml`, `brokers.yml`, `fuzz.yml`, `srt-live-transmit.yml`.
+
+Рядки дроту, ALPN і `/.well-known/json-rpc` лишаються. Слово «відповідає» цей крок не пише. Слово «зареєстровано» цей крок не пише. Дата читання `2026-12-02` лишається. Новий крейт не з’являється. Крейтів лишається 20. `publish = true` не ставиться. Перенесення `full` у `default` цей крок не робить. Журнал пристрою `armeabi-v7a` цей крок не пише.
 
 ## Крок 16 плану `.ai/plane_other.md`. Декларація MPL
 
