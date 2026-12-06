@@ -87,6 +87,102 @@ pub fn encode_amqp1_attach(
     frame(channel, 0x12, 3, &elements)
 }
 
+/// Flow. `next-incoming-id` is null and `next-outgoing-id` is 0.
+///
+/// Handle, delivery-count, link-credit, available, drain, echo, and properties
+/// stay absent. This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_flow(
+    channel: u16,
+    incoming_window: u32,
+    outgoing_window: u32,
+) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    elements.push(0x40);
+    push_uint(&mut elements, incoming_window);
+    push_uint(&mut elements, 0);
+    push_uint(&mut elements, outgoing_window);
+    frame(channel, 0x13, 4, &elements)
+}
+
+/// Transfer with only the handle. No payload follows the performative.
+///
+/// This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_transfer(channel: u16, handle: u32) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    push_uint(&mut elements, handle);
+    frame(channel, 0x14, 1, &elements)
+}
+
+/// Disposition with role and first. Last, settled, state, and batchable stay absent.
+///
+/// This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_disposition(
+    channel: u16,
+    role: Amqp1Role,
+    first: u32,
+) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    elements.push(match role {
+        Amqp1Role::Sender => 0x42,
+        Amqp1Role::Receiver => 0x41,
+    });
+    push_uint(&mut elements, first);
+    frame(channel, 0x15, 2, &elements)
+}
+
+/// Detach with only the handle. Closed and error stay absent.
+///
+/// This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_detach(channel: u16, handle: u32) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    push_uint(&mut elements, handle);
+    frame(channel, 0x16, 1, &elements)
+}
+
+/// End with no error. The list is empty list8, not the empty-list code `0x45`.
+///
+/// This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_end(channel: u16) -> Result<Vec<u8>, TransportError> {
+    frame(channel, 0x17, 0, &[])
+}
+
+/// Close with no error. The list is empty list8, not the empty-list code `0x45`.
+///
+/// This function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit
+/// in list8.
+pub fn encode_amqp1_close(channel: u16) -> Result<Vec<u8>, TransportError> {
+    frame(channel, 0x18, 0, &[])
+}
+
 fn reject_text(text: &str, empty: &str, nul: &str) -> Result<(), TransportError> {
     if text.is_empty() {
         return Err(TransportError::new(empty));
@@ -177,6 +273,64 @@ mod tests {
         );
         let receiver = encode_amqp1_attach(0, "rpc", 0, Amqp1Role::Receiver).unwrap();
         assert_eq!(receiver[receiver.len() - 2..], [0x43, 0x41]);
+    }
+
+    #[test]
+    fn amqp1_flow_transfer_disposition_detach_end_and_close_match_the_vectors() {
+        let flow = encode_amqp1_flow(0, 1, 1).unwrap();
+        assert_eq!(
+            flow,
+            [
+                0x00, 0x00, 0x00, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x13, 0xc0, 0x07, 0x04,
+                0x40, 0x52, 0x01, 0x43, 0x52, 0x01,
+            ]
+        );
+        let mut on_channel_one = flow;
+        on_channel_one[6] = 0x00;
+        on_channel_one[7] = 0x01;
+        assert_eq!(encode_amqp1_flow(1, 1, 1).unwrap(), on_channel_one);
+        assert_eq!(
+            encode_amqp1_transfer(0, 0).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x14, 0xc0, 0x02, 0x01,
+                0x43,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_disposition(0, Amqp1Role::Sender, 0).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x15, 0xc0, 0x03, 0x02,
+                0x42, 0x43,
+            ]
+        );
+        let receiver = encode_amqp1_disposition(0, Amqp1Role::Receiver, 0).unwrap();
+        assert_eq!(receiver[receiver.len() - 2..], [0x41, 0x43]);
+        assert_eq!(
+            encode_amqp1_disposition(0, Amqp1Role::Sender, 256).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x15, 0xc0, 0x07, 0x02,
+                0x42, 0x70, 0x00, 0x00, 0x01, 0x00,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_detach(0, 0).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x16, 0xc0, 0x02, 0x01,
+                0x43,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_end(0).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x0e, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x17, 0xc0, 0x01, 0x00,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_close(0).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x0e, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x18, 0xc0, 0x01, 0x00,
+            ]
+        );
     }
 
     #[test]

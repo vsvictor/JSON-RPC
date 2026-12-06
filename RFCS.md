@@ -40,7 +40,7 @@ quinn-proto = { path = "vendor/quinn-proto" }
 | `rudp`, `ws-rudp` | власний заголовок | — | Заголовок `RUDP` власний. RFC 908 і RFC 1151 описують інший протокол, Reliable Data Protocol. |
 | `srt`, `ws-srt` | libsrt | — | Окремого RFC немає. Дріт будує libsrt за протоколом Haivision. |
 | `mqtt`, `ws-mqtt` | `rumqttc` 0.25 | — | Окремого RFC немає. Клієнт за замовчуванням говорить OASIS MQTT 3.1.1, QoS 1, не retained. Корінь відповіді `json-rpc/replies/` лишається. Шлях викликача частково: CONNECT несе ім’я MQTT і рівень 5, властивість Session Expiry Interval `0x11` і читання reason code CONNACK. `ws-mqtt` на типовому шляху лишається 3.1.1 і одним кадром `WSU2`. Дірка: решта каталогу властивостей, AUTH, will, request/response information, subscription identifier, shared subscriptions, topic alias, flow control, збереження стану сесії і живий брокер MQTT 5. |
-| `amqp`, `ws-amqp` | `lapin` 4.12 | — | Окремого RFC немає. Клієнт за замовчуванням говорить AMQP 0-9-1, prefetch 64, черга `json-rpc.requests`. Фіча `amqp1` частково: заголовок `AMQP` 0 1 0 0, кадри open, begin і attach. `ws-amqp` на типовому шляху лишається 0-9-1 і одним кадром `WSU2`. Дірка: transfer, flow, disposition, detach, end, close, SASL, source, target, unsettled, транзакції, list32, str32 і живий брокер AMQP 1.0. |
+| `amqp`, `ws-amqp` | `lapin` 4.12 | — | Окремого RFC немає. Клієнт за замовчуванням говорить AMQP 0-9-1, prefetch 64, черга `json-rpc.requests`. Фіча `amqp1` частково: заголовок `AMQP` 0 1 0 0, кадри open, begin, attach, flow, transfer, disposition, detach, end і close. `ws-amqp` на типовому шляху лишається 0-9-1 і одним кадром `WSU2`. Дірка: тіло кадру після перформатива transfer, SASL, source, target, unsettled, транзакції, list32, str32 і живий брокер AMQP 1.0. |
 | `ws-coap` | власний CoAP | RFC 8323 | частково: бінарний кадр RFC 6455, субпротокол coap, шлях /.well-known/coap, перше повідомлення CSM 00 e1 без опцій. Наступний бінарний кадр — одне повідомлення CoAP з Len=0, без версії, типу і message id. WSU2 відхиляється. База Max-Message-Size 1152. Дірка: CSM з опціями, коди 7.02 Ping, 7.03 Pong, 7.04 Release, 7.05 Abort, BERT (SZX 7), coap+tcp, coaps+tcp і слухач coaps+ws. |
 | `udplite`, `ws-udplite` | ядро | RFC 3828 | межа ядра на Linux і Android, на інших платформах імені немає. |
 | `dccp`, `ws-dccp` | ядро | RFC 4340 | межа ядра на Linux і Android, на інших платформах імені немає. |
@@ -297,7 +297,7 @@ ALPN `json-rpc-tls`. RFC 7301 дозволяє приватне ім’я. У р
 
 ### `lapin` 4.12
 
-Окремого RFC немає. Норма зліпленої бібліотеки — AMQP 0-9-1 через lapin 4.12. `amqps://` іде через rustls, RFC 8446 на межі клієнта. Без feature `amqp` бібліотека не зліплена. Prefetch за замовчуванням 64. Фіча `amqp1` частково: заголовок `AMQP` 0 1 0 0, кадри open, begin і attach. Дірка: transfer, flow, disposition, detach, end, close, SASL, source, target, unsettled, транзакції, list32, str32 і живий брокер AMQP 1.0.
+Окремого RFC немає. Норма зліпленої бібліотеки — AMQP 0-9-1 через lapin 4.12. `amqps://` іде через rustls, RFC 8446 на межі клієнта. Без feature `amqp` бібліотека не зліплена. Prefetch за замовчуванням 64. Фіча `amqp1` частково: заголовок `AMQP` 0 1 0 0, кадри open, begin, attach, flow, transfer, disposition, detach, end і close. Дірка: тіло кадру після перформатива transfer, SASL, source, target, unsettled, транзакції, list32, str32 і живий брокер AMQP 1.0.
 
 ### Добудова
 
