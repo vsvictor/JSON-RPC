@@ -2,11 +2,68 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга має відкрите позачергове завдання: фікстура MQTT. Крок 3 плану після `.ai/plane_other.md` прийнятий. Кроки 1 і 2 цього плану прийняті. Кроки 4–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Черга має відкрите позачергове доопрацювання: журнал фікстури MQTT без пароля. Незакомічений diff із `chown` не є виконанням. Крок 3 плану після `.ai/plane_other.md` прийнятий. Кроки 1 і 2 цього плану прийняті. Кроки 4–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Позачергово. Журнал фікстури MQTT без пароля
+
+Відкрито. Це доопрацювання фікстури MQTT. Це не крок 4 плану після `.ai/plane_other.md` і не крок 5 того плану. Кроки 4–9 цього плану не відкривати. Кроки 1, 2 і 3 цього плану не переробляти. `json-rpc-tcp/src/profile.rs` це завдання не лагодить.
+
+Рев’ю незакоміченого diff — [NEEDS REFACTORING], 5/10, у `.ai/result.md`. Диф ставить `chown 1883:1883` у команду `mosquitto` і додає `user mosquitto` без банера процесу і без рядка відмови. Контракт фікстури цей вибір забороняє, доки журнал процесу його не назве. `docker compose ps` без формату друкує колонку `COMMAND`. У цій команді пароль фікстури стоїть відкритим текстом.
+
+### Суть
+
+Вгадана правка парольного файлу знімається. Додрук падіння лишається і пароль не друкує. Пін образу в цьому пункті не змінюється. Наступна правка фікстури йде за банером і рядком журналу прогону після пуша цього продукту.
+
+### Що змінюється
+
+Лише три файли.
+
+`json-rpc-iot/tests/brokers/compose.yaml`. Команда повертається рівно до:
+
+`mosquitto_passwd -b -c /tmp/json-rpc-mqtt.pw json-rpc-mqtt json-rpc-mqtt-fixture && exec mosquitto -c /mosquitto/config/mosquitto.conf`
+
+`chown` у команді відсутній.
+
+`json-rpc-iot/tests/brokers/mosquitto.conf`. Рядка `user mosquitto` немає. Файл лишається чотирма рядками:
+
+`listener 1883`
+
+`allow_anonymous false`
+
+`password_file /tmp/json-rpc-mqtt.pw`
+
+`persistence false`
+
+`.github/workflows/brokers.yml`. Крок тестів стає:
+
+```yaml
+        run: |
+          code=0
+          cargo test --locked -p json-rpc-iot --features mqtt,amqp --test brokers || code=$?
+          if [ "$code" -ne 0 ]; then
+            docker compose -f json-rpc-iot/tests/brokers/compose.yaml ps --format 'table {{.Name}}\t{{.Image}}\t{{.Service}}\t{{.Status}}\t{{.Ports}}'
+            docker compose -f json-rpc-iot/tests/brokers/compose.yaml logs mosquitto
+            exit "$code"
+          fi
+```
+
+`continue-on-error` не ставиться. Пароль і повний URL з паролем у цьому додруку відсутні. Рядок `image:` у `want` лишається рівним рядку `image:` у `compose.yaml`. Обидва лишаються `eclipse-mosquitto:2.1.4-alpine`. `image: rabbitmq:3.13.7` і порт `56721` лишаються.
+
+### Що лишається
+
+Rust продукту не змінюється. `json-rpc-iot/src/mqtt.rs`, `json-rpc-iot/src/broker_server.rs` і `json-rpc-iot/tests/brokers.rs` не змінюються. Чотири паніки MQTT лишаються брамою подальшого кроку. Цей пункт чотирьох `ok` не вимагає. Два `#[ignore]` лишаються. Обліковий запис лишається `json-rpc-mqtt` / `json-rpc-mqtt-fixture`. `allow_anonymous false` лишається. Порт хаба лишається `127.0.0.1:18831`. `JSON_RPC_TEST_MQTT_URL` лишається `mqtt://json-rpc-mqtt:json-rpc-mqtt-fixture@127.0.0.1:18831`.
+
+### Свідок
+
+Свідок — прогін GitHub workflow `brokers` після пуша цього продукту. У результаті: банер версії процесу mosquitto і рядок журналу, який називає відмову. Вивід `ps` цього прогону пароль фікстури не містить. Зелений `test result` цей пункт не вимагає. Локальний macOS цим прогоном не є. Проходженням MQTT 5, UDP-Lite, DCCP, SRT, SCTP і зеленим `windows` job `check` цей прогін не є.
+
+### Що не чіпати
+
+Rust, `Cargo.toml`, `Cargo.lock`, `vendor/`, `NOTICE`, `RFCS.md`, `docs/`, `windows.yml`, `ci.yml`, `fuzz.yml`, `srt-live-transmit.yml`, `json-rpc-tcp`, `tools/phase-13-abi.txt`. Пін `eclipse-mosquitto:2.1.4-alpine` у цьому пункті не змінюється. `chown` не повертається, доки процитований рядок журналу не є `Unable to open pwfile`. Клітинки RFC не піднімаються. Слово «відповідає» це завдання не пише. Дата читання `2026-12-02` лишається. Крейтів лишається 20. Кроки 4–9 плану після `.ai/plane_other.md` не відкривати.
 
 ## Позачергово. Фікстура MQTT у `brokers.yml`
 
-Відкрито. Це не крок 4 плану після `.ai/plane_other.md` і не крок 5 того плану. Кроки 4–9 цього плану не відкривати. Кроки 1, 2 і 3 цього плану не переробляти. `json-rpc-tcp/src/profile.rs` це завдання не лагодить.
+Не є поточним пунктом, доки журнал процесу з попереднього розділу не процитовано. Незакомічений diff із `chown 1883:1883` і `user mosquitto` не приймається і як виконання не комітиться. Це не крок 4 плану після `.ai/plane_other.md` і не крок 5 того плану. Кроки 4–9 цього плану не відкривати. Кроки 1, 2 і 3 цього плану не переробляти. `json-rpc-tcp/src/profile.rs` це завдання не лагодить.
 
 Прогін `47665499085` на коміті `10defc4ac23322eff42b548cdcce19da89daded9` і прогін `47665523105` на коміті `695217cdedcf4f9d85236592f897efc82e900238` червоні однаково. У списку workflow `brokers.yml` успішних прогонів нуль. AMQP у `47665499085` зелений: чотири тести `witness::amqp_witness` пройшли. Чотири тести MQTT впали за 7,74 с усього бінарника, одразу після AMQP, без очікування 5 с на кожен:
 
