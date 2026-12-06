@@ -1,0 +1,20 @@
+Хост: macOS.
+Ціль: armv7-linux-androideabi. Це ABI armeabi-v7a.
+
+Лінкер лише для цього виклику, через оточення, без файлу в дереві:
+CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=/Users/victor/Library/Android/sdk/ndk/30.0.15729638/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi30-clang
+CC_armv7_linux_androideabi=/Users/victor/Library/Android/sdk/ndk/30.0.15729638/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi30-clang
+AR_armv7_linux_androideabi=/Users/victor/Library/Android/sdk/ndk/30.0.15729638/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar
+
+Виклик:
+cargo build --offline --locked --target armv7-linux-androideabi -p json-rpc-ffi
+
+Код виходу: 0
+
+file target/armv7-linux-androideabi/debug/libjson_rpc_ffi.so:
+ELF 32-bit LSB shared object, ARM, EABI5 version 1 (SYSV), dynamically linked, with debug_info, not stripped
+
+Це крос-збірка, не журнал пристрою.
+Проходження UDP-Lite, DCCP, SRT і SCTP ця збірка не є.
+Прогін зеленим CI не є.
+Успішна крос-збірка зеленим пристроєм armeabi-v7a не є.
