@@ -2,11 +2,48 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга має відкритий крок 4 плану після `.ai/plane_other.md`: RFC 9368 §2.1 і §5. Доопрацювання журналу фікстури MQTT чекає під ним. Незакомічений diff із `chown` не є виконанням. Крок 3 плану після `.ai/plane_other.md` прийнятий. Кроки 1 і 2 цього плану прийняті. Кроки 5–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Черга має відкритий крок 4.1 плану після `.ai/plane_other.md`: Available Versions бере Fully Deployed. Крок 4 не прийнятий. Доопрацювання журналу фікстури MQTT чекає нижче. Незакомічений diff із `chown` не є виконанням. Крок 3 плану після `.ai/plane_other.md` прийнятий. Кроки 1 і 2 цього плану прийняті. Кроки 5–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 4.1 плану після `.ai/plane_other.md`. Available Versions бере Fully Deployed
+
+Відкрито. Це доопрацювання кроку 4. Крок 4 не прийнятий. Кроки 5–9 цього плану не відкривати. Журнал фікстури MQTT і його diff із `chown` цим пунктом не чіпаються. `json-rpc-tcp/src/profile.rs` не лагодиться.
+
+Вісім свідків кроку 4 пройшли по одному, без `--exact`: кожен `1 passed`. `first_client_initial_uses_version_1_salt`, `version_information_round_trip` і `provisional_709a50c4_is_not_a_supported_version` теж `1 passed`. Прогін — `cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml --lib`.
+
+Дірка лишається в серверному параметрі. `TransportParameters::new` у `vendor/quinn-proto/src/transport_parameters.rs` кладе `version_information` через `VersionInformation::for_endpoint` і список `supported_versions`. `endpoint.rs` замінює це на `from_deployed` лише коли `offers_v2` хибний. `offers_v2` читає `supported_versions.contains(0x6b3343cf)`.
+
+Після `supported_versions([QUIC_VERSION_1, QUIC_VERSION_2])` і наступного `fully_deployed_versions([QUIC_VERSION_1])` три множини розведені, а `offers_v2` лишається істинним. Сервер далі шле Available Versions із `for_endpoint`, і там є `0x6b3343cf`. Контракт кроку додавання 2 каже: Fully Deployed не містить `0x6b3343cf`, тож Available Versions сервера його не містить.
+
+Свідок `fleet_add_and_remove_version_2_in_three_steps` цього не бачить. Він кличе `VersionInformation::from_deployed` сам і будує конфіг, у якому `supported_versions` версії 2 не містить. Пакет Version Negotiation у цьому свідку Offered читає. Це лишається зеленим.
+
+### Суть
+
+Серверний Available Versions є множиною Fully Deployed і тоді, коли `supported_versions` містить `0x6b3343cf`. Рівні три множини лишають уже зелені байти сумісного шляху.
+
+### Що змінюється
+
+`vendor/quinn-proto`. `RFCS.md` не змінюється: слово «частково» і речення зелених векторів уже стоять. Слово «відповідає» не пишеться.
+
+Брама `!offers_v2` не вирішує, звідки брати Available Versions. Після `supported_versions`, який вирівняв три множини, подальший `fully_deployed_versions` змінює список, який сервер кладе в параметр, коли `send_version_information` істинний.
+
+Новий свідок іде тим самим шляхом, що й серверний `TransportParameters`, не прямим викликом `from_deployed` з тесту. Послідовність:
+
+- `supported_versions([QUIC_VERSION_1, QUIC_VERSION_2])`, потім `fully_deployed_versions([QUIC_VERSION_1])`, `send_version_information` істинний. Available Versions не містить `0x6b3343cf`. Offered його містить, тож пакет Version Negotiation на невідому версію `0x0000000b` теж його містить.
+- Далі `fully_deployed_versions([QUIC_VERSION_1, QUIC_VERSION_2])`. Available Versions містить `0x6b3343cf`.
+
+Коли три множини рівні, байти сумісного шляху не змінюються. `version_information_round_trip` і `first_client_initial_uses_version_1_salt` лишаються зеленими. Перший Initial клієнта, який пропонує v2, лишається v1. `0x709a50c4` лишається відхиленим. Типове `send_version_information: false` латки лишається.
+
+### Свідок
+
+Прогін нового імені і восьми імен кроку 4: `cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml --lib`. `--exact` не ставиться: з ним фільтр збігається з нулем тестів. Кілька імен одним викликом падають як unexpected argument, тож імена йдуть окремими прогонами.
+
+### Що не чіпати
+
+`json-rpc-quic`, `json-rpc-tcp`, фікстура MQTT, `.github/workflows/brokers.yml`, `RFCS.md`, `Cargo.toml`, `Cargo.lock`, workflow, `tools/phase-13-abi.txt`. Вісім свідків кроку 4 не послаблюються і не замінюються викликом `from_deployed` з тесту. Кроки 5–9 не відкривати. Діалект `"4.0"`. Крейтів лишається 20.
 
 ## Крок 4 плану після `.ai/plane_other.md`. RFC 9368 §2.1 і §5
 
-Відкрито. Нумерація локальна: це не крок 4 черги і не крок 4 плану `.ai/plane_other.md`. Кроки 1, 2 і 3 цього плану прийняті і не переробляються. Кроки 5–9 цього плану не відкривати. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` не переробляти. Доопрацювання журналу фікстури MQTT лишається в черзі нижче і цим кроком не виконується. `json-rpc-tcp/src/profile.rs` цей крок не лагодить.
+Не прийнятий. Доопрацювання — крок 4.1 вище. Нумерація локальна: це не крок 4 черги і не крок 4 плану `.ai/plane_other.md`. Кроки 1, 2 і 3 цього плану прийняті і не переробляються. Кроки 5–9 цього плану не відкривати. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` не переробляти. Доопрацювання журналу фікстури MQTT лишається в черзі нижче і цим кроком не виконується. `json-rpc-tcp/src/profile.rs` цей крок не лагодить.
 
 Дірка, яку крок 2 плану `.ai/plane_other.md` залишив у клітинці: несумісне узгодження RFC 9368 §2.1 і розгортання флоту RFC 9368 §5. Сумісний шлях §2.3 уже зелений і не переписується.
 
