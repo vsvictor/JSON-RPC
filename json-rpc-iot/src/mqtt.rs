@@ -435,8 +435,15 @@ pub enum MqttConnectVersion {
     /// OASIS MQTT 3.1.1. The frame has no property section.
     V311,
     /// OASIS MQTT 5.0. The frame carries Session Expiry Interval `0x11`.
+    /// Connect flags stay `0x02`: Clean Start is set, and bit 0 stays clear.
     V5 {
         /// Four-byte interval. `0` and `0xFFFFFFFF` are written as those bytes.
+        session_expiry_secs: u32,
+    },
+    /// OASIS MQTT 5.0 with Clean Start clear. Connect flags are `0x00`.
+    /// The rest of the frame matches [`Self::V5`].
+    V5CleanStart0 {
+        /// Four-byte Session Expiry Interval, property `0x11`.
         session_expiry_secs: u32,
     },
 }
@@ -445,15 +452,19 @@ pub enum MqttConnectVersion {
 ///
 /// Level 3.1.1 is `0x04` and has no properties. Level 5 is `0x05` and carries
 /// exactly Session Expiry Interval. Will, username, and password stay clear.
-/// Clean Start / Clean Session is bit 1. The function does not open a socket
-/// and does not write a `WSU2` envelope.
+/// Bit 0 of the connect flags stays clear. [`MqttConnectVersion::V5`] sets
+/// Clean Start (bit 1). [`MqttConnectVersion::V5CleanStart0`] leaves that bit
+/// clear. Remaining length is an MQTT variable byte integer of at most four
+/// bytes; a length of `0..=127` is still one byte. The function does not open
+/// a socket and does not write a `WSU2` envelope.
 ///
 /// # Errors
 ///
 /// [`TransportError`] `MQTT client id is empty` when `client_id` is empty,
 /// `MQTT client id is rejected` when it contains a zero byte, and
-/// `MQTT connect frame is too long` when the remaining length does not fit
-/// in one byte `0..=127`.
+/// `MQTT connect frame is too long` when the client id length does not fit
+/// in a `u16` or the remaining length does not fit in four bytes. The error
+/// text does not include the client id.
 pub fn encode_connect_frame(
     version: MqttConnectVersion,
     client_id: &str,
@@ -468,32 +479,49 @@ pub fn encode_connect_frame(
     let Ok(id_len) = u16::try_from(client_id.len()) else {
         return Err(TransportError::new("MQTT connect frame is too long"));
     };
+    let (level, flags, expiry) = match version {
+        MqttConnectVersion::V311 => (0x04, 0x02, None),
+        MqttConnectVersion::V5 { session_expiry_secs } => (0x05, 0x02, Some(session_expiry_secs)),
+        MqttConnectVersion::V5CleanStart0 { session_expiry_secs } => {
+            (0x05, 0x00, Some(session_expiry_secs))
+        }
+    };
     let mut variable = Vec::with_capacity(18 + client_id.len());
     variable.extend_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T']);
-    match version {
-        MqttConnectVersion::V311 => variable.push(0x04),
-        MqttConnectVersion::V5 { .. } => variable.push(0x05),
-    }
-    variable.push(0x02);
+    variable.push(level);
+    variable.push(flags);
     variable.extend_from_slice(&keep_alive_secs.to_be_bytes());
-    if let MqttConnectVersion::V5 { session_expiry_secs } = version {
+    if let Some(session_expiry_secs) = expiry {
         variable.push(5);
         variable.push(0x11);
         variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
     }
     variable.extend_from_slice(&id_len.to_be_bytes());
     variable.extend_from_slice(client_id.as_bytes());
-    let Ok(remaining) = u8::try_from(variable.len()) else {
-        return Err(TransportError::new("MQTT connect frame is too long"));
-    };
-    if remaining > 127 {
-        return Err(TransportError::new("MQTT connect frame is too long"));
-    }
-    let mut frame = Vec::with_capacity(2 + variable.len());
+    let mut frame = Vec::with_capacity(5 + variable.len());
     frame.push(0x10);
-    frame.push(remaining);
+    push_remaining_length(&mut frame, variable.len())?;
     frame.extend(variable);
     Ok(frame)
+}
+
+/// MQTT remaining length, at most four bytes. Values `0..=127` stay one byte.
+fn push_remaining_length(frame: &mut Vec<u8>, mut remaining: usize) -> Result<(), TransportError> {
+    // 128^4 - 1 is the largest value four variable bytes can hold.
+    if remaining > 268_435_455 {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    }
+    loop {
+        let mut encoded = (remaining % 128) as u8;
+        remaining /= 128;
+        if remaining > 0 {
+            encoded |= 0x80;
+        }
+        frame.push(encoded);
+        if remaining == 0 {
+            return Ok(());
+        }
+    }
 }
 
 /// Read the reason code from one MQTT 5.0 CONNACK.
@@ -1035,6 +1063,36 @@ mod tests {
         );
         assert_eq!(v311[8], 0x04);
         assert_eq!(&v311[12..], b"\x00\x05rpc-a");
+        let clean_start_0 = encode_connect_frame(
+            MqttConnectVersion::V5CleanStart0 {
+                session_expiry_secs: 60,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(
+            clean_start_0,
+            [
+                0x10, 0x17, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x00, 0x00, 0x0f, 0x05, 0x11,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        let long_id = "a".repeat(128);
+        let long = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 60,
+            },
+            &long_id,
+            15,
+        )
+        .unwrap();
+        let mut expected = vec![
+            0x10, 0x92, 0x01, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x05, 0x02, 0x00, 0x0f, 0x05,
+            0x11, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x80,
+        ];
+        expected.extend(std::iter::repeat_n(b'a', 128));
+        assert_eq!(long, expected);
     }
 
     #[test]
@@ -1075,7 +1133,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(nul.to_string(), "MQTT client id is rejected");
         assert!(!nul.to_string().contains('\0'));
-        let long_id = "a".repeat(128);
+        let long_id = "a".repeat(usize::from(u16::MAX) + 1);
         let long = encode_connect_frame(
             MqttConnectVersion::V5 {
                 session_expiry_secs: 60,
