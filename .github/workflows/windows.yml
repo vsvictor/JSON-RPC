@@ -19,3 +19,22 @@ jobs:
             py -3 tools/check-architecture.py
           fi
           cargo test --locked
+
+  libsrt:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build libsrt
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          cmake_status=0
+          cmake --version || cmake_status=$?
+          if [ "$cmake_status" -ne 0 ]; then
+            choco install cmake -y
+            if ! command -v cmake >/dev/null 2>&1; then
+              export PATH="$(cygpath --unix 'C:\Program Files\CMake\bin'):${PATH}"
+            fi
+          fi
+          cmake --version
+          cargo build --locked -p json-rpc-datagram --features srt
