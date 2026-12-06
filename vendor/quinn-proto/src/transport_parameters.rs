@@ -715,6 +715,55 @@ impl VersionInformation {
         }
     }
 
+    /// Available Versions a server sends.
+    ///
+    /// The list is Fully Deployed. When version 2 is offered and Fully Deployed still
+    /// covers the compatible advertisement, the bytes stay those of `for_endpoint`,
+    /// so an equal triple does not move the compatible path.
+    pub(crate) fn server_available(
+        offers_v2: bool,
+        wire_version: u32,
+        supported: &[u32],
+        fully_deployed: &[u32],
+    ) -> Option<Self> {
+        if offers_v2 {
+            let compatible = Self::for_endpoint(true, supported);
+            if compatible
+                .available_versions()
+                .iter()
+                .all(|version| fully_deployed.contains(version))
+            {
+                return Some(compatible);
+            }
+        }
+        Self::from_deployed(wire_version, fully_deployed)
+    }
+
+    /// Server Available Versions are Fully Deployed. Absent when `chosen` is not in that set,
+    /// so a version still being introduced is not advertised as deployed.
+    pub(crate) fn from_deployed(chosen: u32, fully_deployed: &[u32]) -> Option<Self> {
+        if !fully_deployed.contains(&chosen) {
+            return None;
+        }
+        let mut available = [0; VERSION_LIST_CAP];
+        let mut len = 0;
+        for version in fully_deployed {
+            if len == VERSION_LIST_CAP {
+                break;
+            }
+            if available[..len].contains(version) {
+                continue;
+            }
+            available[len] = *version;
+            len += 1;
+        }
+        Some(Self {
+            chosen,
+            available,
+            available_len: len as u8,
+        })
+    }
+
     pub(crate) fn contains(self, version: u32) -> bool {
         self.available[..self.available_len as usize].contains(&version)
     }
