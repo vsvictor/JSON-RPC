@@ -10,7 +10,7 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use frame::StreamMetaVec;
 
-use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
@@ -255,11 +255,6 @@ pub struct Connection {
     original_initial_keys: Option<Keys>,
     /// Available versions this client wrote into its first `version_information`.
     sent_available: Vec<u32>,
-    /// Set once a Version Negotiation packet has started a second first flight.
-    incompatible_second_flight: bool,
-    /// `version_information` this endpoint passed into its own TLS session.
-    #[cfg(test)]
-    sent_version_information: Option<crate::transport_parameters::VersionInformation>,
 }
 
 /// Initial receive keys of the original version, once negotiation has moved `version`.
@@ -278,40 +273,6 @@ fn original_initial_override<'a>(
     } else {
         None
     }
-}
-
-/// Provisional version 2. Never chosen and never announced.
-const PROVISIONAL_VERSION_2: u32 = 0x709a_50c4;
-
-/// First entry of `preference` that the peer also listed.
-/// Reserved `0x?a?a?a?a` and [`PROVISIONAL_VERSION_2`] are not chosen.
-pub(crate) fn select_mutual_version(preference: &[u32], offered: &[u32]) -> Option<u32> {
-    preference.iter().copied().find(|version| {
-        *version != PROVISIONAL_VERSION_2
-            && !crate::transport_parameters::is_reserved_version(*version)
-            && offered.contains(version)
-    })
-}
-
-/// True when Fully Deployed is empty, or when the client would pick a different version
-/// from Fully Deployed plus `chosen`.
-pub(crate) fn downgrade_rejected(preference: &[u32], fully_deployed: &[u32], chosen: u32) -> bool {
-    if fully_deployed.is_empty() {
-        return true;
-    }
-    let mut check = Vec::with_capacity(fully_deployed.len() + 1);
-    check.extend_from_slice(fully_deployed);
-    if !check.contains(&chosen) {
-        check.push(chosen);
-    }
-    select_mutual_version(preference, &check) != Some(chosen)
-}
-
-fn version_list(payload: &[u8]) -> Vec<u32> {
-    payload
-        .chunks(4)
-        .filter_map(|chunk| <[u8; 4]>::try_from(chunk).ok().map(u32::from_be_bytes))
-        .collect()
 }
 
 impl Connection {
@@ -434,9 +395,6 @@ impl Connection {
             original_version: version,
             original_initial_keys: None,
             sent_available: Vec::new(),
-            incompatible_second_flight: false,
-            #[cfg(test)]
-            sent_version_information: None,
         };
         if path_validated {
             this.on_path_validated();
@@ -2985,14 +2943,22 @@ impl Connection {
                 self.process_payload(now, remote, number.unwrap(), packet)?;
                 Ok(())
             }
-            Header::VersionNegotiate {
-                dst_cid,
-                src_cid,
-                ..
-            } => {
-                // End the handshake-state borrow before this arm restarts the flight.
-                let _ = state;
-                self.on_version_negotiation(now, dst_cid, src_cid, &packet.payload)
+            Header::VersionNegotiate { .. } => {
+                if self.total_authed_packets > 1 {
+                    return Ok(());
+                }
+                let supported = packet
+                    .payload
+                    .chunks(4)
+                    .any(|x| match <[u8; 4]>::try_from(x) {
+                        Ok(version) => self.version == u32::from_be_bytes(version),
+                        Err(_) => false,
+                    });
+                if supported {
+                    return Ok(());
+                }
+                debug!("remote doesn't support our version");
+                Err(ConnectionError::VersionMismatch)
             }
             Header::Short { .. } => unreachable!(
                 "short packets received during handshake are discarded in handle_packet"
@@ -4033,134 +3999,7 @@ impl Connection {
         self.spaces[SpaceId::Initial].crypto = Some(keys);
     }
 
-    /// RFC 9368 §2.1. A server does not answer and does not start a connection.
-    /// A client ignores a bad packet, a packet that still lists Original Version,
-    /// and any further packet after the second flight has started.
-    fn on_version_negotiation(
-        &mut self,
-        now: Instant,
-        dst_cid: ConnectionId,
-        src_cid: ConnectionId,
-        payload: &[u8],
-    ) -> Result<(), ConnectionError> {
-        if self.total_authed_packets > 1 || self.side.is_server() || self.incompatible_second_flight
-        {
-            return Ok(());
-        }
-        if dst_cid != self.handshake_cid || src_cid != self.initial_dst_cid {
-            debug!("ignoring version negotiation with unexpected connection ids");
-            return Ok(());
-        }
-        let offered = version_list(payload);
-        if offered.contains(&self.original_version) {
-            debug!("ignoring version negotiation that contains the original version");
-            return Ok(());
-        }
-        let Some(chosen) =
-            select_mutual_version(&self.endpoint_config.acceptable_versions, &offered)
-        else {
-            debug!("remote doesn't support our version");
-            return Err(ConnectionError::VersionMismatch);
-        };
-        self.begin_incompatible_flight(now, chosen)
-    }
-
-    /// New first flight on `chosen`. Original Version stays the very first flight's version.
-    /// The new DCID is a different connection attempt, and `offers_v2` is not applied here.
-    fn begin_incompatible_flight(
-        &mut self,
-        now: Instant,
-        chosen: u32,
-    ) -> Result<(), ConnectionError> {
-        if !self.side.is_client() || self.highest_space != SpaceId::Initial {
-            return Ok(());
-        }
-        let (crypto_config, server_name) = match &self.side {
-            ConnectionSide::Client {
-                crypto,
-                server_name,
-                ..
-            } => (Arc::clone(crypto), server_name.clone()),
-            ConnectionSide::Server { .. } => return Ok(()),
-        };
-
-        let sent = mem::take(&mut self.spaces[SpaceId::Initial].sent_packets);
-        for packet in sent.into_values() {
-            self.remove_in_flight(&packet);
-        }
-        self.spaces[SpaceId::Initial] = PacketSpace::new(now);
-        self.highest_space = SpaceId::Initial;
-        self.pto_count = 0;
-        self.zero_rtt_enabled = false;
-        self.zero_rtt_crypto = None;
-        self.accepted_0rtt = false;
-        if let ConnectionSide::Client { token, .. } = &mut self.side {
-            *token = Bytes::new();
-        }
-
-        let len = self.initial_dst_cid.len().max(8);
-        let mut raw = vec![0u8; len];
-        self.rng.fill_bytes(&mut raw);
-        if ConnectionId::new(&raw) == self.initial_dst_cid {
-            raw[0] ^= 0xff;
-        }
-        let cid = ConnectionId::new(&raw);
-        self.initial_dst_cid = cid;
-        self.rem_handshake_cid = cid;
-        self.orig_rem_cid = cid;
-        self.rem_cids.update_initial_cid(cid);
-        // The second flight speaks `chosen`. It does not overwrite Original Version.
-        self.version = chosen;
-
-        let cid_gen = crate::RandomConnectionIdGenerator::new(self.local_cid_state.cid_len());
-        let params = TransportParameters::new(
-            &self.config,
-            &self.endpoint_config,
-            &cid_gen,
-            self.handshake_cid,
-            None,
-            &mut self.rng,
-        );
-        let mut session = crypto_config.start_session(chosen, &server_name, &params).map_err(
-            |_| ConnectionError::from(TransportError::PROTOCOL_VIOLATION("second first flight")),
-        )?;
-        session.set_initial_version(chosen);
-        let keys = session.initial_keys(&cid, Side::Client);
-        self.crypto = session;
-        self.spaces[SpaceId::Initial].crypto = Some(keys);
-        if let Some(info) = params.version_information {
-            self.remember_sent_versions(info.available_versions());
-        }
-        self.write_crypto();
-        self.init_0rtt();
-        self.incompatible_second_flight = true;
-        self.set_loss_detection_timer(now);
-        Ok(())
-    }
-
     fn negotiate_version(&mut self, params: &TransportParameters) -> Result<(), TransportError> {
-        // A client that already reacted to Version Negotiation checks Fully Deployed,
-        // plus the chosen version, instead of the v1/v2 announcement gate.
-        if self.side.is_client() && self.incompatible_second_flight {
-            let chosen = params.version_information.map(|info| info.chosen);
-            let deployed = params
-                .version_information
-                .map(|info| info.available_versions())
-                .unwrap_or_default();
-            if chosen != Some(self.version)
-                || downgrade_rejected(
-                    &self.endpoint_config.acceptable_versions,
-                    &deployed,
-                    self.version,
-                )
-            {
-                return Err(TransportError::VERSION_NEGOTIATION_ERROR(
-                    "downgrade check rejected the negotiated version",
-                ));
-            }
-            self.crypto.set_ticket_version(self.version);
-            return Ok(());
-        }
         let Some(info) = params.version_information else {
             return Ok(());
         };
@@ -4249,30 +4088,6 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn versions_for_test(&self) -> (u32, u32) {
         (self.original_version, self.version)
-    }
-
-    /// Records the `version_information` passed into this connection's TLS session.
-    #[cfg(test)]
-    pub(crate) fn note_sent_version_information(
-        &mut self,
-        info: Option<crate::transport_parameters::VersionInformation>,
-    ) {
-        self.sent_version_information = info;
-    }
-
-    /// `version_information` this connection handed to its TLS session.
-    #[cfg(test)]
-    pub(crate) fn sent_version_information_for_test(
-        &self,
-    ) -> Option<crate::transport_parameters::VersionInformation> {
-        self.sent_version_information
-    }
-
-    /// Marks the connection as having already started an incompatible second flight.
-    /// [`Self::negotiate_version_witness`] leaves the flag set.
-    #[cfg(test)]
-    pub(crate) fn note_incompatible_flight_for_test(&mut self) {
-        self.incompatible_second_flight = true;
     }
 
     /// Records [`Self::negotiate_version`] without changing the negotiation.
@@ -5041,8 +4856,6 @@ enum ConnectionSide {
         token: Bytes,
         token_store: Arc<dyn TokenStore>,
         server_name: String,
-        /// Kept so an incompatible Version Negotiation can open another first flight.
-        crypto: Arc<dyn crypto::ClientConfig>,
     },
     Server {
         server_config: Arc<ServerConfig>,
@@ -5079,12 +4892,10 @@ impl From<SideArgs> for ConnectionSide {
             SideArgs::Client {
                 token_store,
                 server_name,
-                crypto,
             } => Self::Client {
                 token: token_store.take(&server_name).unwrap_or_default(),
                 token_store,
                 server_name,
-                crypto,
             },
             SideArgs::Server {
                 server_config,
@@ -5100,7 +4911,6 @@ pub(crate) enum SideArgs {
     Client {
         token_store: Arc<dyn TokenStore>,
         server_name: String,
-        crypto: Arc<dyn crypto::ClientConfig>,
     },
     Server {
         server_config: Arc<ServerConfig>,

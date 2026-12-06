@@ -35,7 +35,7 @@ use crate::{
         EndpointEvent, EndpointEventInner, IssuedCid,
     },
     token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
-    transport_parameters::{PreferredAddress, TransportParameters, VersionInformation},
+    transport_parameters::{PreferredAddress, TransportParameters},
 };
 
 /// The main entry point to the library
@@ -159,7 +159,7 @@ impl Endpoint {
         let event = match PartialDecode::new(
             data,
             &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
-            &self.config.acceptable_versions,
+            &self.config.supported_versions,
             self.config.grease_quic_bit,
         ) {
             Ok((first_decode, remaining)) => DatagramConnectionEvent {
@@ -198,7 +198,7 @@ impl Endpoint {
                     0x0a1a_2a3a => 0x0a1a_2a4a,
                     _ => 0x0a1a_2a3a,
                 });
-                for &version in &self.config.offered_versions {
+                for &version in &self.config.supported_versions {
                     buf.write(version);
                 }
                 return Some(DatagramEvent::Response(Transmit {
@@ -348,7 +348,7 @@ impl Endpoint {
         if remote.port() == 0 || remote.ip().is_unspecified() {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        if !self.config.acceptable_versions.contains(&config.version) {
+        if !self.config.supported_versions.contains(&config.version) {
             return Err(ConnectError::UnsupportedVersion);
         }
 
@@ -383,7 +383,8 @@ impl Endpoint {
             None,
             &mut self.rng,
         );
-        let mut tls = Arc::clone(&config.crypto)
+        let mut tls = config
+            .crypto
             .start_session(tls_version, server_name, &params)
             .inspect_err(|_| {
                 // Remove just issued connection id
@@ -409,7 +410,6 @@ impl Endpoint {
             SideArgs::Client {
                 token_store: config.token_store,
                 server_name: server_name.into(),
-                crypto: config.crypto,
             },
         );
         if let Some(info) = params.version_information {
@@ -690,17 +690,6 @@ impl Endpoint {
         } else {
             version
         };
-        // `offers_v2` does not choose the list. Fully Deployed does, including when
-        // `supported_versions` still contains version 2. An equal triple keeps the
-        // compatible bytes inside `server_available`.
-        if server_config.transport.send_version_information {
-            params.version_information = VersionInformation::server_available(
-                offers_v2,
-                version,
-                &self.config.supported_versions,
-                &self.config.fully_deployed_versions,
-            );
-        }
         let mut tls = server_config.crypto.clone().start_session(tls_version, &params);
         if tls_version != version {
             tls.set_initial_version(version);
@@ -722,8 +711,6 @@ impl Endpoint {
                 path_validated: remote_address_validated,
             },
         );
-        #[cfg(test)]
-        conn.note_sent_version_information(params.version_information);
         self.index.insert_initial(dst_cid, ch);
 
         match conn.handle_first_packet(

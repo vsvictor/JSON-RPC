@@ -43,12 +43,6 @@ pub struct EndpointConfig {
     pub(crate) connection_id_generator_factory:
         Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>,
     pub(crate) supported_versions: Vec<u32>,
-    /// Versions this instance accepts on a first flight (RFC 9368 §5).
-    pub(crate) acceptable_versions: Vec<u32>,
-    /// Versions this instance lists in a Version Negotiation packet.
-    pub(crate) offered_versions: Vec<u32>,
-    /// Versions a server puts in Available Versions of `version_information`.
-    pub(crate) fully_deployed_versions: Vec<u32>,
     pub(crate) grease_quic_bit: bool,
     /// Minimum interval between outgoing stateless reset packets
     pub(crate) min_reset_interval: Duration,
@@ -66,9 +60,6 @@ impl EndpointConfig {
             max_udp_payload_size: (1500u32 - 28).into(), // Ethernet MTU minus IP + UDP headers
             connection_id_generator_factory: Arc::new(cid_factory),
             supported_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
-            acceptable_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
-            offered_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
-            fully_deployed_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
@@ -128,32 +119,8 @@ impl EndpointConfig {
     }
 
     /// Override supported QUIC versions
-    ///
-    /// Acceptable, Offered, and Fully Deployed start equal to this list. A later
-    /// call can split them for RFC 9368 §5. `offers_v2` still reads this list.
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
-        self.acceptable_versions.clone_from(&supported_versions);
-        self.offered_versions.clone_from(&supported_versions);
-        self.fully_deployed_versions.clone_from(&supported_versions);
         self.supported_versions = supported_versions;
-        self
-    }
-
-    /// Versions this instance will parse on a first flight.
-    pub fn acceptable_versions(&mut self, versions: Vec<u32>) -> &mut Self {
-        self.acceptable_versions = versions;
-        self
-    }
-
-    /// Versions listed in a Version Negotiation packet, besides one reserved grease value.
-    pub fn offered_versions(&mut self, versions: Vec<u32>) -> &mut Self {
-        self.offered_versions = versions;
-        self
-    }
-
-    /// Versions placed in Available Versions when this server sends `version_information`.
-    pub fn fully_deployed_versions(&mut self, versions: Vec<u32>) -> &mut Self {
-        self.fully_deployed_versions = versions;
         self
     }
 
@@ -201,9 +168,6 @@ impl fmt::Debug for EndpointConfig {
             .field("max_udp_payload_size", &self.max_udp_payload_size)
             // cid_generator_factory not debug
             .field("supported_versions", &self.supported_versions)
-            .field("acceptable_versions", &self.acceptable_versions)
-            .field("offered_versions", &self.offered_versions)
-            .field("fully_deployed_versions", &self.fully_deployed_versions)
             .field("grease_quic_bit", &self.grease_quic_bit)
             .field("rng_seed", &self.rng_seed)
             .finish_non_exhaustive()
