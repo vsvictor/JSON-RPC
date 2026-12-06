@@ -2,7 +2,39 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Відкритий пункт — крок 2 плану `.ai/plane_other.md`. Крок 1 плану прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Кроки 3–16 плану не відкриті.
+Відкритий пункт — крок 2.1. Рев’ю кроку 2: [NEEDS REFACTORING], 6/10. Один блокер, один major. Крок 1 плану прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Кроки 3–16 плану не відкриті.
+
+## Крок 2.1. Чужий Retry до автентифікації і квиток конструктора
+
+Рев’ю кроку 2: [NEEDS REFACTORING], 6/10. Один блокер, один major. Minor і окремого патча поза цими двома немає. Решта здачі кроку 2 лишається. Її не переписувати. Кроки 1–14, фази A–Y, X, X.1 і крок 1 плану не переробляти. Кроки 3–16 плану не відкривати.
+
+Здача кроку 2 лишається незакоміченою. Цей пункт лягає на неї.
+
+### Блокер
+
+`vendor/quinn-proto/src/connection/mod.rs`, `handle_packet`. Retry на дроті не захищений: `Header::is_protected` для `Retry` повертає false, `decrypt_packet_body` повертає `Ok(None)`. `handle_packet` до розбору версії кличе `on_packet_authenticated`. Лічильник `total_authed_packets` зростає, `permit_idle_reset` стає true, idle перезапускається. Відсікання чужої версії стоїть пізніше, у гілці `Header::Retry` функцій `process_decrypted_packet`. Наступний Retry версії оригіналу бачить `total_authed_packets > 1` і відкидається разом із перевіркою тега.
+
+Контракт RFC 9369 §4.1: клієнт ігнорує Retry іншої версії. Ігнорування не займає слот автентифікованого пакета. Initial, який несе токен, лишається на версії оригіналу.
+
+Відсікти чужий Retry у `handle_packet` після перевірки чужого remote під час рукостискання і до `decrypt_packet`. Умова — клієнт і `version != original_version`. Ранній вихід лічильник, `permit_idle_reset` і idle не чіпає. Версію з’єднання не змінює і `adopt_negotiated_version` не кличе. Серверний Retry цим виходом не ковтається: порушення протоколу для Retry від клієнта лишається.
+
+У гілці `Header::Retry` перевірку `version != original_version` прибрати. Поріг `total_authed_packets > 1` і `is_valid_retry` лишаються для Retry оригінальної версії.
+
+Свідок `retry_of_another_version_is_ignored_and_the_token_initial_stays_v1` після чужого Retry лишається на тому самому `conn`. Другий `Endpoint::new` і другий `connect` прибрати. Далі на цьому `conn` зібрати Retry з версією `initial.version`, валідним `retry_tag` і перевірити `versions_for_test() == (QUIC_VERSION_1, QUIC_VERSION_1)` та байти `[1..5]` наступного Initial `0x00000001`.
+
+### Major
+
+`vendor/quinn-proto/src/crypto/rustls.rs`. `QuicClientConfig::with_initial` і `TryFrom<Arc<rustls::ClientConfig>>` кладуть новий `VersionedSessionStore` у поле `tickets` і лишають `inner.resumption` сховищем викликача. `start_session` кличе `set_active` на полі `tickets`, а rustls читає квиток з `inner.resumption`. На цих двох конструкторах активна версія на взятий квиток не впливає.
+
+`new`, `with_platform_verifier` і owned `TryFrom<rustls::ClientConfig>` сховище в `resumption` уже ставлять. Їх не переписувати. `ClientConfig` у rustls 0.23 є `Clone`. Обидва конструктори ставлять у `resumption` те саме сховище, яке тримає поле `tickets`. Вихідний `Arc` викликача не змінюється. `TryFrom<Arc<_>>` іде через owned `TryFrom`.
+
+Свідок `ticket_of_another_quic_version_is_not_taken` будує клієнта через `with_initial` і через `TryFrom<Arc<_>>`. Квиток пишеться у сховище, яке стоїть у `inner.resumption`, під однією версією і береться під іншою. `take_tls13_ticket` повертає `None`. Квиток лишається для версії, яка його записала. 0-RTT з нього не ставиться. Прямий `VersionedSessionStore::new()`, який повз ці конструктори не пройшов, major не закриває.
+
+### Поза пунктом
+
+`json-rpc-quic`, профіль `zero_rtt`, підписи `TokenLog` і `TokenStore`, `RFCS.md`, `Cargo.toml` і `Cargo.lock` не змінюються. Вектори A.1–A.5, шість уже зелених свідків і решта правил §4.1, §5 і розбору RFC 9368 лишаються як у здачі. Клітинка лишається «частково».
+
+`git diff` проти `a419874` і далі містить здачу кроку 2. Нові редагування цього пункту — `handle_packet`, гілка `Header::Retry`, два конструктори і два названі свідки.
 
 ## Крок 2 плану `.ai/plane_other.md`. RFC 9369 і RFC 9368
 
