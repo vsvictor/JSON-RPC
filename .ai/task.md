@@ -2,7 +2,52 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 15 і крок 15.1 плану `.ai/plane_other.md` прийняті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану прийняті. Крок 16 плану не відкритий. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 16 плану не відкритий.
+Черга має відкритий крок 16 плану `.ai/plane_other.md`. Кроки 15 і 15.1 плану прийняті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13 і 14 плану прийняті. Наступного кроку плану немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Наступного кроку плану немає.
+
+## Крок 16 плану `.ai/plane_other.md`. Декларація MPL
+
+План: `.ai/plane_other.md`, крок 16. Нумерація цього кроку не є кроком 16 черги. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15 і 15.1 плану не переробляти. Наступного кроку плану немає.
+
+### Суть
+
+Єдиний новий файл — `NOTICE` у корені репозиторію, поруч із каталогом `vendor/`. Файл називає MPL-2.0 для дерева libsrt. Текст файлу, включно з порожнім рядком у кінці, такий:
+
+```
+vendor/tstrans-srt-sys/vendor/srt is covered by the Mozilla Public License Version 2.0.
+The license text is vendor/tstrans-srt-sys/vendor/srt/LICENSE.
+This notice does not change that license and does not relicense those files.
+The license field of vendor/tstrans-srt-sys/Cargo.toml stays "MIT OR Apache-2.0".
+Files under vendor/quinn-proto stay under the licenses in that directory: LICENSE-MIT and LICENSE-APACHE.
+```
+
+Файл не ставить копірайт Victor Djurlyak на дерево libsrt. Файл не називає workspace ліцензією MPL. Файл не називає дерево libsrt ліцензією MIT. Файл не згадує `tstrans-mbedtls-src`: тих джерел у цьому дереві немає.
+
+### Що лишається
+
+Файли `vendor/tstrans-srt-sys/vendor/srt` лишаються MPL-2.0. Перший рядок `vendor/tstrans-srt-sys/vendor/srt/LICENSE` лишається `Mozilla Public License Version 2.0`.
+
+Поле `license` у `vendor/tstrans-srt-sys/Cargo.toml` лишається `MIT OR Apache-2.0`. Зміна цього поля без права на код є хибною декларацією. `vendor/tstrans-srt-sys/README.md` лишає речення, що крейт є `MIT OR Apache-2.0`, а зібране джерело libsrt є MPL-2.0.
+
+Файли Quinn лишаються під ліцензією Quinn. Перший рядок `vendor/quinn-proto/LICENSE-MIT` лишається `Copyright (c) 2018 The quinn Developers`. `vendor/quinn-proto/LICENSE-APACHE` лишається Apache License 2.0.
+
+Корінь `LICENSE-MIT` лишає `Copyright (c) 2026 Victor Djurlyak`. Корінь `LICENSE-APACHE` лишається. `publish` лишається `false`. Версія workspace лишається `0.1.0`. Обидва path-патчі лишаються. `docs/crates-publication.md` лишається. `cargo publish` не викликається.
+
+### Що не чіпати
+
+`vendor/`, `Cargo.toml`, `Cargo.lock`, Rust, workflow, `tools/`, `RFCS.md`, `docs/`. Новий крейт не з’являється. Крейтів лишається 20. Рядки дроту, ALPN і `/.well-known/json-rpc` лишаються. Слово «відповідає» цей крок не пише. Слово «зареєстровано» цей крок не пише. Дата читання `2026-12-02` лишається.
+
+`tools/phase-13-abi.txt`, `tools/phase-13-linux.txt`, `tools/phase-13-fuzz.txt`, `tools/plane-other-13-armv7.txt`.
+
+### Свідки, які має назвати результат
+
+- `NOTICE` дорівнює п’яти реченням вище.
+- `git diff` проти черги цього кроку містить лише `NOTICE`.
+- `python3 tools/check-architecture.py` друкує 20 крейтів.
+- Перший рядок `vendor/tstrans-srt-sys/vendor/srt/LICENSE` лишається `Mozilla Public License Version 2.0`.
+- Поле `license` у `vendor/tstrans-srt-sys/Cargo.toml` лишається `MIT OR Apache-2.0`.
+- Корінь `Cargo.toml` лишає `publish = false` і `version = "0.1.0"`.
+
+Локальний macOS зеленим CI не є. `NOTICE` переліцензуванням не є. Прогін `windows.yml`, `brokers.yml`, `fuzz.yml` і `srt-live-transmit.yml` здачею цього кроку не є.
 
 ## Крок 15.1 плану `.ai/plane_other.md`. Цитата `license`
 
