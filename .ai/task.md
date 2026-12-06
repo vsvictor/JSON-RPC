@@ -2,7 +2,78 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 1 плану після `.ai/plane_other.md` прийнятий. Кроки 2–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Черга має відкритий крок 2 плану після `.ai/plane_other.md`. Крок ставить `full` у `default` чотирьох крейтів. Крок 1 цього плану прийнятий. Кроки 3–9 цього плану не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 2 плану після `.ai/plane_other.md`. Фіча `full` у `default`
+
+Нумерація кроку 2 локальна: це не крок 2 черги і не крок плану `.ai/plane_other.md`. Кроки 1–14 черги, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` не переробляти. Крок 1 плану після `.ai/plane_other.md` не переробляти. Кроки 3–9 цього плану не відкривати. Історичне речення кроку 1 «Кроки 2–9 цього плану не відкривати.» лишається в тому розділі.
+
+### Суть
+
+`default` чотирьох крейтів стає `["full"]`. Рядок `full` лишається `["mqtt", "amqp", "srt"]`. Типова збірка цих крейтів вмикає `mqtt`, `amqp` і `srt`. `--no-default-features` на тому самому крейті лишає ці фічі вимкненими.
+
+Крейти рівно ці:
+
+- `json-rpc`
+- `json-rpc-runtime`
+- `json-rpc-cli`
+- `json-rpc-ffi`
+
+У кожному рядок `default` стає рівно `default = ["full"]`. Список `["mqtt", "amqp", "srt"]` у `default` не пишеться: інакше прапорець `full` лишається вимкненим. `srt-bonding` у `default` і в `full` не входить. `amqp1` у `default` і в `full` не входить.
+
+Рядки `mqtt`, `amqp`, `srt` і `srt-bonding` не переписуються. Залежності path не отримують `default-features = false`. Коментарі лишаються.
+
+`json-rpc-iot`, `json-rpc-backend`, `json-rpc-datagram`, `json-rpc-websockets`, `json-rpc-quic` і `json-rpc-server` ключ `full` не отримують і `default = ["full"]` не отримують. `json-rpc-iot` лишає `amqp1 = []`. `json-rpc-server` лишає `default = []`. `json-rpc-backend` має `mqtt` і `amqp` і не має `srt`.
+
+Нової залежності немає. `Cargo.lock` не змінюється. Увімкнений типовий `full` тягне `tstrans-srt-sys` і дерево MPL-2.0 у типовий бінарник цих чотирьох крейтів. `publish` лишається `false`. Версія workspace лишається `0.1.0`.
+
+### Тести
+
+У чотирьох `tests/full_feature.rs` тест вимкненого стану перейменовується на `no_default_features_leaves_mqtt_amqp_srt_and_full_off`. Його `#[cfg(not(feature = "full"))]` і тіла тверджень лишаються. Ім’я більше не каже, що так зібраний типовий бінарник.
+
+Тест `full_turns_on_mqtt_amqp_and_srt` лишається під `#[cfg(feature = "full")]`. У кожному з чотирьох він також вимагає `cfg!(feature = "full")`. У `json-rpc` обидва тести далі вимагають, що `srt-bonding` вимкнена.
+
+### Свідки
+
+`tools/check-architecture.py` для чотирьох крейтів вимагає `full == ["mqtt", "amqp", "srt"]` і `default == ["full"]`. У решти крейтів workspace ключа `full` немає. `amqp1` у `json-rpc-iot` лишається `[]`. `srt-bonding` у `json-rpc` лишається `["srt", "json-rpc-datagram/srt-bonding"]`. Успішний рядок лишається `Architecture boundaries verified for 20 workspace crates.`
+
+Кожен виклик дає 1 passed на названому бінарнику. Рядок `0 passed` з іншого бінарника заліком не є. Прапорця `--exact` немає.
+
+Типова збірка:
+
+- `cargo test --locked -p json-rpc --test full_feature full_turns_on_mqtt_amqp_and_srt`
+- `cargo test --locked -p json-rpc-runtime --test full_feature full_turns_on_mqtt_amqp_and_srt`
+- `cargo test --locked -p json-rpc-cli --test full_feature full_turns_on_mqtt_amqp_and_srt`
+- `cargo test --locked -p json-rpc-ffi --test full_feature full_turns_on_mqtt_amqp_and_srt`
+
+Збірка без типових фіч:
+
+- `cargo test --locked -p json-rpc --no-default-features --test full_feature no_default_features_leaves_mqtt_amqp_srt_and_full_off`
+- `cargo test --locked -p json-rpc-runtime --no-default-features --test full_feature no_default_features_leaves_mqtt_amqp_srt_and_full_off`
+- `cargo test --locked -p json-rpc-cli --no-default-features --test full_feature no_default_features_leaves_mqtt_amqp_srt_and_full_off`
+- `cargo test --locked -p json-rpc-ffi --no-default-features --test full_feature no_default_features_leaves_mqtt_amqp_srt_and_full_off`
+
+`cargo tree -p json-rpc --locked --offline --edges normal` містить `rumqttc`, `lapin` і `tstrans-srt-sys`.
+
+`cargo tree -p json-rpc-runtime --locked --offline --no-default-features --edges normal` цих трьох імен не містить. `json-rpc` залежить від `json-rpc-runtime` без `default-features = false`, тож дерево `cargo tree -p json-rpc --no-default-features` імена лишає: типовий `full` runtime у цьому дереві увімкнений. Цей крок рядок залежності не змінює і відсутність імен у тому дереві не обіцяє.
+
+### Що лишається червоним
+
+`.github/workflows/windows.yml` не змінюється. Job `check` лишає `cargo test --locked` без `--features`. Job `libsrt` лишається. Прогін `47660602236` уже показав: `libsrt` зелена, а `check` падає в `json-rpc-tcp/src/profile.rs` на `std::os::fd::AsRawFd`, `libc::IPPROTO_TCP`, `libc::socklen_t`, `as_raw_fd` і `tcp_mss`. Цей крок той файл не лагодить. Зелений журнал job `check` свідком цього кроку не є. Файл у `tools/` під такий журнал не пишеться.
+
+`ci.yml` не змінюється. Після цього кроку його `cargo test --locked` збирає типовий `full`, включно з libsrt. `brokers.yml` лишає `cargo test --locked -p json-rpc-iot --features mqtt,amqp --test brokers`. `fuzz.yml` і `srt-live-transmit.yml` не змінюються. Жоден workflow не отримує `continue-on-error`.
+
+Два `#[ignore]` лишаються: `second_client_delivers_seq_frames_and_echo_ok` у `json-rpc-iot/src/mqtt.rs` і той самий тест у `json-rpc-iot/src/amqp.rs`.
+
+### Що не чіпати
+
+`json-rpc-tcp`, `vendor/`, `build.rs`, `NOTICE`, `RFCS.md`, `docs/`, `windows.yml`, `tools/phase-13-abi.txt`, `tools/phase-13-linux.txt`, `tools/phase-13-fuzz.txt`, `tools/plane-other-13-armv7.txt`.
+
+Корінь `Cargo.toml`: `version = "0.1.0"`, `publish = false`. Поле `license` у `vendor/tstrans-srt-sys/Cargo.toml` лишається `MIT OR Apache-2.0`. Дерево libsrt лишається MPL-2.0.
+
+Рядки дроту, ALPN і `/.well-known/json-rpc` лишаються. Слово «відповідає» цей крок не пише. Слово «зареєстровано» цей крок не пише. Дата читання `2026-12-02` лишається. Новий крейт не з’являється. Крейтів лишається 20. `publish = true` не ставиться. Журнал пристрою `armeabi-v7a` цей крок не пише.
+
+`git diff` проти черги цього кроку містить лише чотири `Cargo.toml` (`json-rpc`, `json-rpc-runtime`, `json-rpc-cli`, `json-rpc-ffi`), `tools/check-architecture.py` і чотири `tests/full_feature.rs`. `Cargo.lock` у diff немає. Локальний macOS зеленим CI не є.
 
 ## Крок 1 плану після `.ai/plane_other.md`. Збірка libsrt на Windows
 
