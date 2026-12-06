@@ -285,7 +285,8 @@ impl std::error::Error for QuicDatagramError {}
 /// grease range `quinn` already uses. Compatible negotiation sends transport
 /// parameter `0x11`. Idle timeout and path MTU discovery stay as `quinn` built
 /// them. `bbr` installs BBR in place of Cubic or NewReno. ACK frequency is set
-/// only when that switch is on. qlog is attached only when crate feature `qlog`
+/// only when that switch is on. The BBR offload increment is recorded on
+/// `BbrConfig` only when both switches are on. qlog is attached only when crate feature `qlog`
 /// is enabled, and this function does not open a file. A successful default
 /// profile leaves `initial_max_path_id` unset, so parameter `0x3e` is not sent.
 /// `multipath: true` sets `initial_max_path_id` to 1 (path 0 and one extra) and
@@ -326,8 +327,17 @@ pub fn apply_quic_profile(
     }
     // The `bbr` switch selects the controller. A `Bbr` field with the switch
     // off still installs Cubic, and the report names the controller installed.
+    // The ACK-frequency increment is stored on BbrConfig only when both switches
+    // are on. `ack_frequency` alone leaves Cubic and builds no BBR budget.
+    let ack_frequency = profile
+        .ack_frequency
+        .then(quinn::AckFrequencyConfig::default);
     let congestion = if profile.bbr {
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        if let Some(ack) = ack_frequency.as_ref() {
+            bbr.ack_frequency_offload(ack);
+        }
+        transport.congestion_controller_factory(Arc::new(bbr));
         QuicCongestion::Bbr
     } else {
         match profile.congestion {
@@ -345,8 +355,8 @@ pub fn apply_quic_profile(
             }
         }
     };
-    if profile.ack_frequency {
-        transport.ack_frequency_config(Some(quinn::AckFrequencyConfig::default()));
+    if let Some(ack) = ack_frequency {
+        transport.ack_frequency_config(Some(ack));
     }
     #[cfg(feature = "qlog")]
     if profile.qlog {
@@ -870,6 +880,21 @@ mod tests {
         expected.push(QuicExtension::ZeroRtt);
         assert_eq!(report.unsupported(), expected.as_slice());
         let _ = (endpoint, transport);
+    }
+
+    #[test]
+    fn bbr_and_ack_frequency_share_one_profile() {
+        let profile = QuicProfile {
+            bbr: true,
+            ack_frequency: true,
+            ..QuicProfile::default()
+        };
+        let mut endpoint = EndpointConfig::default();
+        let mut transport = TransportConfig::default();
+        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        assert_eq!(report.congestion(), QuicCongestion::Bbr);
+        assert!(format!("{transport:?}").contains("ack_frequency_config: Some"));
+        let _ = endpoint;
     }
 
     #[test]

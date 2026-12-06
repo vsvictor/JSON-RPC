@@ -9,19 +9,21 @@ use crate::congestion::ControllerMetrics;
 use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
 use crate::congestion::bbr::min_max::MinMax;
 use crate::connection::RttEstimator;
-use crate::{Duration, Instant};
+use crate::{AckFrequencyConfig, Duration, Instant};
 
 use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 
 mod bw_estimation;
 mod min_max;
 
-/// Experimental! Use at your own risk.
+/// Congestion controller kept from the quiche BBR sender.
 ///
-/// Aims for reduced buffer bloat and improved performance over high bandwidth-delay product networks.
-/// Based on google's quiche implementation <https://source.chromium.org/chromium/chromium/src/+/master:net/third_party/quiche/src/quic/core/congestion_control/bbr_sender.cc>
-/// of BBR <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control>.
-/// More discussion and links at <https://groups.google.com/g/bbr-dev>.
+/// The automaton is not a full rewrite of
+/// [draft-ietf-ccwg-bbr-07](https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr-07).
+/// That draft is Experimental, published 2026-11-02, and expires 2027-05-06. It is not an RFC.
+/// `window` keeps Startup, the ProbeBw gain cycle, ProbeRtt, and recovery, then raises
+/// the result with the §5.5.8.2 QUIC offload budget. The ACK-frequency increment is part of
+/// that budget only after [`BbrConfig::ack_frequency_offload`].
 #[derive(Debug, Clone)]
 pub struct Bbr {
     config: Arc<BbrConfig>,
@@ -389,6 +391,21 @@ impl Bbr {
             self.is_at_full_bandwidth = true;
         }
     }
+
+    fn quic_offload_budget(&self) -> u64 {
+        let delay_us = self
+            .config
+            .max_ack_delay
+            .map(|delay| u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
+        offload_budget(
+            self.pacing_rate,
+            self.current_mtu,
+            self.config.ack_frequency,
+            self.config.ack_eliciting_threshold,
+            delay_us,
+            self.max_bandwidth.get_estimate(),
+        )
+    }
 }
 
 impl Controller for Bbr {
@@ -483,12 +500,18 @@ impl Controller for Bbr {
     }
 
     fn window(&self) -> u64 {
-        if self.mode == Mode::ProbeRtt {
-            return self.get_probe_rtt_cwnd();
+        let cwnd = if self.mode == Mode::ProbeRtt {
+            self.get_probe_rtt_cwnd()
         } else if self.recovery_state.in_recovery() && self.mode != Mode::Startup {
-            return self.cwnd.min(self.recovery_window);
-        }
-        self.cwnd
+            self.cwnd.min(self.recovery_window)
+        } else {
+            self.cwnd
+        };
+        cwnd.max(quantization_budget(
+            cwnd,
+            self.quic_offload_budget(),
+            self.min_cwnd,
+        ))
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -516,6 +539,12 @@ impl Controller for Bbr {
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    /// draft-ietf-ccwg-bbr-07 §5.5.8.2. False leaves the ACK-frequency increment at 0.
+    ack_frequency: bool,
+    /// Ack-eliciting packet count from draft-ietf-quic-ack-frequency-14 §4.
+    ack_eliciting_threshold: u64,
+    /// Requested Max Ack Delay. `None` makes the delay volume 0.
+    max_ack_delay: Option<Duration>,
 }
 
 impl BbrConfig {
@@ -526,12 +555,24 @@ impl BbrConfig {
         self.initial_window = value;
         self
     }
+
+    /// Record the ACK-frequency increment. The numbers are ignored while this
+    /// was not called, and a missing delay still yields an increment of 0.
+    pub fn ack_frequency_offload(&mut self, config: &AckFrequencyConfig) -> &mut Self {
+        self.ack_frequency = true;
+        self.ack_eliciting_threshold = config.ack_eliciting_threshold.into_inner();
+        self.max_ack_delay = config.max_ack_delay;
+        self
+    }
 }
 
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            ack_frequency: false,
+            ack_eliciting_threshold: 0,
+            max_ack_delay: None,
         }
     }
 }
@@ -634,6 +675,65 @@ fn calculate_min_window(current_mtu: u64) -> u64 {
     4 * current_mtu
 }
 
+/// `C.send_quantum` from draft-ietf-ccwg-bbr-07 §5.5.8.2.
+///
+/// `pacing_rate` is bytes per second. The product with 1 ms is capped at 65536
+/// bytes and then raised to `2 * SMSS`. A zero rate is `2 * SMSS`.
+fn send_quantum(pacing_rate: u64, smss: u64) -> u64 {
+    let floor = 2 * smss;
+    if pacing_rate == 0 {
+        return floor;
+    }
+    (pacing_rate / 1_000).min(65_536).max(floor)
+}
+
+/// Byte volume `min(threshold * SMSS, delay_us * max_bw / 1_000_000)`.
+///
+/// The switch stays off unless this profile recorded ACK frequency. A missing
+/// requested delay makes the delay volume 0, so the increment is 0.
+fn ack_frequency_increment(
+    ack_frequency: bool,
+    ack_eliciting_threshold: u64,
+    requested_max_ack_delay_us: Option<u64>,
+    max_bw: u64,
+    smss: u64,
+) -> u64 {
+    if !ack_frequency {
+        return 0;
+    }
+    let Some(delay_us) = requested_max_ack_delay_us else {
+        return 0;
+    };
+    let threshold_bytes = ack_eliciting_threshold.saturating_mul(smss);
+    let delay_bytes = delay_us.saturating_mul(max_bw) / 1_000_000;
+    threshold_bytes.min(delay_bytes)
+}
+
+/// QUIC offload budget. This stack has no pacing offload, so the budget is
+/// `send_quantum` plus the ACK-frequency increment. The TCP factor `3 * send_quantum`
+/// is not used.
+fn offload_budget(
+    pacing_rate: u64,
+    smss: u64,
+    ack_frequency: bool,
+    ack_eliciting_threshold: u64,
+    requested_max_ack_delay_us: Option<u64>,
+    max_bw: u64,
+) -> u64 {
+    send_quantum(pacing_rate, smss).saturating_add(ack_frequency_increment(
+        ack_frequency,
+        ack_eliciting_threshold,
+        requested_max_ack_delay_us,
+        max_bw,
+        smss,
+    ))
+}
+
+/// `max(inflight, offload_budget)` then `max(..., MinPipeCwnd)`.
+fn quantization_budget(inflight: u64, offload_budget: u64, min_pipe_cwnd: u64) -> u64 {
+    inflight.max(offload_budget).max(min_pipe_cwnd)
+}
+
 // The gain used for the STARTUP, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 // The newly derived CWND gain for STARTUP, 2.
@@ -649,3 +749,54 @@ const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        Bbr, BbrConfig, Controller, ack_frequency_increment, offload_budget, quantization_budget,
+        send_quantum,
+    };
+
+    const SMSS: u64 = 1200;
+
+    #[test]
+    fn bbr_offload_budget_is_send_quantum_plus_the_ack_frequency_increment() {
+        assert_eq!(send_quantum(2_400_000, SMSS), 2400);
+        assert_eq!(send_quantum(0, SMSS), 2 * SMSS);
+        assert_eq!(send_quantum(100_000_000, SMSS), 65_536);
+
+        assert_eq!(
+            offload_budget(2_400_000, SMSS, false, 10, Some(25_000), 1_000_000),
+            2400
+        );
+        assert_eq!(
+            ack_frequency_increment(true, 10, Some(25_000), 1_000_000, SMSS),
+            12_000
+        );
+        assert_eq!(
+            offload_budget(2_400_000, SMSS, true, 10, Some(25_000), 1_000_000),
+            14_400
+        );
+        assert_eq!(
+            offload_budget(2_400_000, SMSS, true, 10, None, 1_000_000),
+            2400
+        );
+    }
+
+    #[test]
+    fn bbr_offload_quantization_floor_enters_the_window() {
+        assert_eq!(quantization_budget(100, 2400, 4 * SMSS), 4800);
+        assert_eq!(quantization_budget(10_000, 2400, 4 * SMSS), 10_000);
+
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), SMSS as u16);
+        bbr.cwnd = 100;
+        bbr.prev_in_flight_count = 100;
+        assert_eq!(Controller::window(&bbr), 4800);
+        bbr.prev_in_flight_count = 10_000;
+        assert_eq!(Controller::window(&bbr), 4800);
+        bbr.cwnd = 10_000;
+        assert_eq!(Controller::window(&bbr), 10_000);
+    }
+}
