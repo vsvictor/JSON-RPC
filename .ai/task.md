@@ -2,7 +2,65 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 10 плану `.ai/plane_other.md` прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8 і 9 плану прийняті. Кроки 11–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 11 плану не відкритий.
+Черга має відкритий крок 11 плану `.ai/plane_other.md`. Крок 10 плану прийнятий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9 і 10 плану прийняті. Кроки 12–16 плану не відкриті. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Крок 12 плану не відкритий.
+
+## Крок 11 плану `.ai/plane_other.md`. BBR
+
+План: `.ai/plane_other.md`, крок 11. Нумерація цього кроку не є кроком 11 черги. Кроки 1–14, фази A–Y, X і X.1 не переробляти. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9 і 10 плану не переробляти. Кроки 12–16 плану не відкривати.
+
+Норма — чернетка `draft-ietf-ccwg-bbr-07`, BBR Congestion Control, Experimental, опублікована 2 листопада 2026, спливає 6 травня 2027. Це не RFC. На datatracker номер `-07` є останнім нумерованим текстом. Редакторська копія на GitHub не є наступним номером. Клітинка лишається «немає RFC». Дата читання `2026-12-02` лишається. Слова «відповідає» і «зареєстровано» цей крок не пише.
+
+Розходження, яке клітинка називає. План просить довести контролер до поведінки названої чернетки. Контролер у `vendor/quinn-proto/src/congestion/bbr/mod.rs` лишається машиною quiche за старим `draft-cardwell-iccrg-bbr-congestion-control`: Startup, цикл ProbeBw, ProbeRtt, відновлення. Повний псевдокод `-07` цей крок не переписує. Дірка лишається: ProbeBW_UP, ProbeBW_REFILL, ProbeBW_DOWN, ProbeBW_CRUISE, `inflight_longterm`, `inflight_shortterm`, Undo і приріст `2 * SMSS` у ProbeBW_UP. Цей крок додає лише бюджет offload QUIC із §5.5.8.2 і підлогу `QuantizationBudget`.
+
+Цей стек не має pacing offload, який ставить пакети в майбутнє. Приріст бюджету за pacing offload цей крок не додає.
+
+### Суть
+
+`QuicProfile::default` лишається `bbr: false` і `ack_frequency: false`. Типовий звіт називає Cubic. `bbr: true` ставить `BbrConfig` і звіт називає `QuicCongestion::Bbr`. Cubic і NewReno цей крок не змінює. Типовий BBR не вмикається.
+
+Коментар над `Bbr` називає `draft-ietf-ccwg-bbr-07` і каже, що автомат не є повним переписом цієї чернетки.
+
+`C.send_quantum` рахується так: `pacing_rate * 1 мс`, потім не більше `65536` байтів, потім не менше `2 * SMSS`. `SMSS` — поточний MTU контролера. `pacing_rate` тут байти за секунду. Якщо `pacing_rate` дорівнює 0, quantum дорівнює `2 * SMSS`.
+
+Бюджет QUIC без ACK frequency: `offload_budget = send_quantum`. Це §5.5.8.2, найпростіший випадок. TCP-множник `3 * send_quantum` цей крок не ставить.
+
+Приріст ACK frequency додається лише коли на тому самому профілі `bbr: true` і `ack_frequency: true`. Інакше приріст дорівнює 0, навіть якщо числа порога і затримки передані в чисту функцію як невикористані. Профіль із самим `ack_frequency: true` лишає Cubic і бюджет BBR не будує. Профіль із самим `bbr: true` будує `BbrConfig` без приросту.
+
+Чернетка пише `min(Ack-Eliciting Threshold, Requested Max Ack Delay * BBR.max_bw)` і змішує кількість пакетів із байтами. Поріг — кількість ack-eliciting пакетів `draft-ietf-quic-ack-frequency-14` §4. Байтовий обсяг порога — `поріг * SMSS`. Затримка — мікросекунди. `max_bw` — байти за секунду. Байтовий обсяг затримки — `затримка_мкс * max_bw / 1_000_000`. Приріст — мінімум цих двох обсягів. Якщо запрошена затримка відсутня (`AckFrequencyConfig::default` має `max_ack_delay: None`), обсяг затримки дорівнює 0 і приріст дорівнює 0.
+
+`QuantizationBudget`: `max(inflight, offload_budget)`, потім `max(..., MinPipeCwnd)`. `MinPipeCwnd` лишається `4 * SMSS`, як уже рахує `calculate_min_window`. Ця підлога входить у вікно, яке контролер уже віддає через `window`. Автомат Startup, цикл gain, ProbeRtt і recovery цей крок не замінює.
+
+`apply_quic_profile` передає поріг і затримку в `BbrConfig` лише коли обидва прапорці `true`. Типовий `AckFrequencyConfig` лишається: поріг 1, `max_ack_delay: None`, reordering 2. Кадри `0xaf` і `0x1f`, параметр `0xff04de1b` і ворота прийому крок 10 цей крок не змінює.
+
+### Свідок поведінки
+
+Без сокета. Ім’я нового тесту в `vendor/quinn-proto` починається з `bbr_offload_`.
+
+`SMSS` 1200. `pacing_rate` `2_400_000` байт/с дає `send_quantum` 2400. Без приросту ACK frequency бюджет дорівнює 2400. З порогом 10, затримкою 25 мс і `max_bw` `1_000_000` байт/с приріст дорівнює `min(12000, 25000)` = 12000, бюджет дорівнює 13200. Та сама пара чисел із вимкненим ACK frequency дає бюджет 2400. Запитана затримка відсутня: приріст 0, бюджет лишається 2400.
+
+`pacing_rate` 0 дає quantum `2 * 1200` = 2400. `pacing_rate` `100_000_000` байт/с дає quantum 65536.
+
+`QuantizationBudget` для inflight 100, бюджету 2400 і `MinPipeCwnd` 4800 дає 4800. Для inflight 10000 дає 10000.
+
+`QuicProfile::default` у `default_profile_offers_version_2_and_the_nine_name_prefix` лишає `bbr: false`, `ack_frequency: false` і звіт Cubic. `bbr_true_names_bbr_in_the_report` лишає звіт `QuicCongestion::Bbr`. Новий тест профілю `bbr_and_ack_frequency_share_one_profile`: обидва прапорці `true`, звіт називає BBR, текст транспорту містить `ack_frequency_config: Some`. Сокета немає.
+
+### Клітинка
+
+`RFCS.md` змінює лише речення BBR. Дата `2026-12-02` лишається. Вердикт лишається «немає RFC». Речення називає `draft-ietf-ccwg-bbr-07`, Experimental, опублікована 2026-11-02, спливає 2027-05-06. Типовий профіль BBR не ставить. Бюджет QUIC дорівнює `send_quantum`. Приріст ACK frequency є лише коли на тому самому профілі увімкнені обидва прапорці. Автомат не є повним `-07`. Клітинку ACK frequency, RFC 10069, RFC 9369, RFC 9368, RFC 8866, MQTT 5.0 і AMQP 1.0 цей крок не піднімає. Рядок «BBR, ACK frequency і qlog лишаються вимкненими» для типового профілю лишається.
+
+### Що не чіпати
+
+Новий крейт, залежність, ім’я носія, прапорець CLI, функція FFI, змінна середовища. `publish` лишається `false`. Крейтів лишається 20. `Cargo.lock` не змінюється. Сокет не біндиться. `json-rpc-server`, `json-rpc-datagram` і `json-rpc-iot` цей крок не змінює. Крок 10 не переробляти: байти параметра лишаються `c0 00 00 00 ff 04 de 1b 02 43 e8`, типи `0xaf` і `0x1f` без прапорця лишаються `"invalid frame ID"`. Крок 9 не переробляти. Крок 12, заявка IANA, типовий BBR і слово «відповідає» не йдуть.
+
+### Свідки, які має назвати результат
+
+- `python3 tools/check-architecture.py`
+- `cargo test --offline -p json-rpc-quic default_profile_offers_version_2_and_the_nine_name_prefix -- --test-threads=1`
+- `cargo test --offline -p json-rpc-quic bbr_true_names_bbr_in_the_report -- --test-threads=1`
+- `cargo test --offline -p json-rpc-quic bbr_and_ack_frequency_share_one_profile -- --test-threads=1`
+- `cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml bbr_offload_ -- --test-threads=1`
+
+`--exact` не використовувати. `cargo test -p quinn-proto` не використовувати: крейт виключений. Рядок `0 passed` іншого бінарника не рахується, коли рядок lib зелений. Локальний macOS не є зеленим CI.
 
 ## Крок 10 плану `.ai/plane_other.md`. ACK frequency
 
