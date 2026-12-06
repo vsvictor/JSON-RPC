@@ -1,0 +1,6 @@
+vendor/tstrans-srt-sys/vendor/srt is covered by the Mozilla Public License Version 2.0.
+The license text is vendor/tstrans-srt-sys/vendor/srt/LICENSE.
+This notice does not change that license and does not relicense those files.
+The license field of vendor/tstrans-srt-sys/Cargo.toml stays "MIT OR Apache-2.0".
+Files under vendor/quinn-proto stay under the licenses in that directory: LICENSE-MIT and LICENSE-APACHE.
+
