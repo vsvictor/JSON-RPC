@@ -2393,6 +2393,8 @@ dependencies = [
  "bytes",
  "ccm",
  "dtls",
+ "futures-core",
+ "futures-sink",
  "futures-util",
  "getrandom 0.2.17",
  "hkdf",
@@ -2405,6 +2407,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+ "tokio-tungstenite",
  "webrtc-util",
 ]
 

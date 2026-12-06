@@ -674,7 +674,7 @@ pub fn connect_coap(host: String, port: u16) -> Result<Arc<BoundClient>, Binding
     })
 }
 
-/// `WSU2` on CoAP.
+/// CoAP over WebSocket. `connect` opens `/.well-known/coap`.
 ///
 /// # Errors
 ///

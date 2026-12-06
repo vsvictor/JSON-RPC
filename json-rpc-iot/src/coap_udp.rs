@@ -1,10 +1,10 @@
-//! CoAP over UDP. `ws-coap` puts one private `WSU2` frame in the payload.
+//! CoAP over UDP.
 //!
 //! Observe, Uri-Path, Content-Format, Block1, Block2, Echo, and Request-Tag
 //! sit on the CoAP header. Echo is one value for the whole socket: the first
 //! frame of a Content response carries it while it is set, and a later Block2
 //! frame of that response does not. Request-Tag stays inside one token's
-//! Block1 assembly and is not a second key. The `WSU2` frame stays the payload. A unary call is one confirmable
+//! Block1 assembly and is not a second key. A unary call is one confirmable
 //! POST and one piggybacked Content (or an empty acknowledgement). A body that
 //! does not fit in 1152 bytes is split into Block1 or Block2 and joined before
 //! the dispatcher sees it. A stream keeps that POST's token. The first frame
@@ -87,11 +87,6 @@ pub struct CoapClientTransport {
     inner: Inner,
 }
 
-/// CoAP client. The payload is one `WSU2` frame.
-pub struct WebSocketCoapClientTransport {
-    inner: Inner,
-}
-
 /// A running CoAP listener.
 pub struct RunningCoap {
     local_addr: SocketAddr,
@@ -107,7 +102,7 @@ pub struct RunningCoap {
 /// `fresh` stays empty until the first decoded POST. The issued bytes are not
 /// written to a log.
 #[derive(Default)]
-struct EchoSlot {
+pub(crate) struct EchoSlot {
     issued: Option<Vec<u8>>,
     fresh: Option<bool>,
 }
@@ -159,6 +154,22 @@ impl RunningCoap {
         slot.fresh
     }
 
+    pub(crate) fn from_parts(
+        local_addr: SocketAddr,
+        stop: CancellationToken,
+        task: JoinHandle<()>,
+        echo: Arc<Mutex<EchoSlot>>,
+    ) -> Self {
+        Self {
+            local_addr,
+            stop,
+            task: Some(task),
+            sessions: SessionSet::new(),
+            deadline: SHUTDOWN_DEADLINE,
+            echo,
+        }
+    }
+
     /// [`Self::shutdown`] with `deadline` instead of the stored one.
     pub async fn shutdown_within(mut self, deadline: Duration) {
         let stop = self.stop.clone();
@@ -203,61 +214,7 @@ impl CoapClientTransport {
     }
 }
 
-impl WebSocketCoapClientTransport {
-    /// Bind an ephemeral UDP socket and connect it to `address`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the bind or connect error.
-    pub async fn connect(address: SocketAddr) -> Result<Self, TransportError> {
-        Ok(Self {
-            inner: Inner::connect(address, true).await?,
-        })
-    }
-
-    /// Empty confirmable ping. The body is not a `WSU2` frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransportError`] when the reply is not an empty acknowledgement
-    /// or an empty Reset.
-    pub async fn ping(&self) -> Result<(), TransportError> {
-        self.inner.ping().await
-    }
-}
-
 impl RpcClientTransport for CoapClientTransport {
-    fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
-        Box::pin(async move { self.inner.send(message).await })
-    }
-
-    fn message_flow(&self) -> MessageFlow {
-        MessageFlow::OrderedDuplex
-    }
-
-    fn supports_transport_ping(&self) -> bool {
-        true
-    }
-
-    fn transport_ping<'a>(&'a self) -> ControlFuture<'a> {
-        Box::pin(async move { self.ping().await })
-    }
-
-    fn open_exchange<'a>(
-        &'a self,
-        message: Bytes,
-        cancel: CancellationToken,
-        buffer: usize,
-    ) -> ExchangeFuture<'a> {
-        self.inner.open_exchange(message, cancel, buffer)
-    }
-
-    fn set_session_observer(&self, observer: SessionObserver) {
-        self.inner.set_observer(observer);
-    }
-}
-
-impl RpcClientTransport for WebSocketCoapClientTransport {
     fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
         Box::pin(async move { self.inner.send(message).await })
     }
@@ -695,7 +652,7 @@ async fn deliver_non(state: &Mutex<DemuxState>, wsu2: bool, packet: Packet) {
 /// One token. `last` is the newest number already given to the observer.
 /// `pending` holds numbers strictly ahead of `last` by `2..=OBSERVE_WINDOW`.
 #[derive(Default)]
-struct ObserveReorder {
+pub(crate) struct ObserveReorder {
     last: Option<u32>,
     pending: HashMap<u32, Bytes>,
 }
@@ -704,7 +661,7 @@ fn ahead(last: u32, next: u32) -> u32 {
     next.wrapping_sub(last) & OBSERVE_MASK
 }
 
-fn reorder_observe(
+pub(crate) fn reorder_observe(
     inbox: &mut HashMap<Vec<u8>, ObserveReorder>,
     token: &[u8],
     observe: u32,
@@ -1069,7 +1026,7 @@ fn next_message_id(id: u16) -> u16 {
     }
 }
 
-fn document_options(document: &[u8]) -> WireOptions {
+pub(crate) fn document_options(document: &[u8]) -> WireOptions {
     WireOptions {
         observe: None,
         uri_path: method_bytes(document),
@@ -1100,7 +1057,7 @@ fn empty_ping_reply(packet: &Packet) -> bool {
         && packet.oscore.is_none()
 }
 
-fn request_is_stream(body: &[u8]) -> bool {
+pub(crate) fn request_is_stream(body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
@@ -1171,24 +1128,6 @@ where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
     listen(address, protocol, false, Some(context)).await
-}
-
-/// Accept `ws-coap` until [`RunningCoap::shutdown`].
-///
-/// The CoAP payload is one `WSU2` frame. The document inside it is what the
-/// session sees. A stream sends one such frame per confirmable packet.
-///
-/// # Errors
-///
-/// Returns the bind error.
-pub async fn serve_ws_coap<P>(
-    address: SocketAddr,
-    protocol: Arc<P>,
-) -> Result<RunningCoap, TransportError>
-where
-    P: JsonRpcProtocol + SessionProtocol + 'static,
-{
-    listen(address, protocol, true, None).await
 }
 
 async fn listen<P>(
@@ -1368,13 +1307,13 @@ where
     }
 }
 
-enum RequestBody {
+pub(crate) enum RequestBody {
     Ready(Vec<u8>),
     Incomplete,
     Drop,
 }
 
-fn note_post_echo(slot: &Mutex<EchoSlot>, request_echo: &Option<Vec<u8>>) {
+pub(crate) fn note_post_echo(slot: &Mutex<EchoSlot>, request_echo: &Option<Vec<u8>>) {
     let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
     let matched = guard
         .issued
@@ -1386,7 +1325,7 @@ fn note_post_echo(slot: &Mutex<EchoSlot>, request_echo: &Option<Vec<u8>>) {
     guard.fresh = Some(matched);
 }
 
-fn issued_echo(slot: &Mutex<EchoSlot>) -> Option<Vec<u8>> {
+pub(crate) fn issued_echo(slot: &Mutex<EchoSlot>) -> Option<Vec<u8>> {
     let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
     guard.issued.clone()
 }
@@ -1394,7 +1333,7 @@ fn issued_echo(slot: &Mutex<EchoSlot>) -> Option<Vec<u8>> {
 /// Echo is not repeatable. [`split_body`](crate::coap::split_body) copies the
 /// option onto every piece so the first frame's size includes it. Later
 /// pieces of that same response drop it.
-fn echo_on_first_frame_only(pieces: &mut [(WireOptions, Vec<u8>)]) {
+pub(crate) fn echo_on_first_frame_only(pieces: &mut [(WireOptions, Vec<u8>)]) {
     for (options, _) in pieces.iter_mut().skip(1) {
         options.echo = None;
     }
@@ -1550,7 +1489,10 @@ fn seal_oscore_frames(
     Some(out)
 }
 
-fn take_request(inbox: &mut HashMap<Vec<u8>, BlockAssembly>, packet: &Packet) -> RequestBody {
+pub(crate) fn take_request(
+    inbox: &mut HashMap<Vec<u8>, BlockAssembly>,
+    packet: &Packet,
+) -> RequestBody {
     let Some(block) = packet.block1.clone() else {
         if packet.payload.len() > MAX_MESSAGE_BYTES {
             return RequestBody::Drop;
@@ -2377,13 +2319,18 @@ mod tests {
         Egress, JsonRpcProtocol, ProtocolFuture, RpcClientTransport, SessionFuture,
         SessionProtocol, TransportContext,
     };
-    use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
+    use tokio::{net::{TcpStream, UdpSocket}, sync::mpsc, time::timeout};
+    use tokio_tungstenite::{
+        client_async_with_config,
+        tungstenite::{client::ClientRequestBuilder, Message},
+    };
 
     use super::{
         ACK_TIMEOUT, CoapClientTransport, DRAW_SCALE, MAX_LATENCY, MAX_RETRANSMIT, OscoreContext,
-        WebSocketCoapClientTransport, exchange_lifetime, retransmit_delay, serve_coap,
-        serve_coap_oscore, serve_ws_coap,
+        exchange_lifetime, retransmit_delay, serve_coap, serve_coap_oscore,
     };
+    use crate::coap_ws::{decode_message, encode_message, read_frame, write_frame, ws_config};
+    use crate::serve_ws_coap;
     use crate::coap::{
         Block, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, OscoreOption,
         OscoreRequest, Packet, TYPE_ACK, TYPE_CON, TYPE_NON, TYPE_RST, WireOptions, decode,
@@ -2788,40 +2735,6 @@ mod tests {
         server.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn ws_coap_stream_observe_ack_stays_wsu2() {
-        let probe = Arc::new(StreamObserve::new());
-        let server = serve_ws_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
-            .await
-            .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let token = [0x51_u8, 0x52];
-        let request = observe_packet(&token, 18, 0, STREAM_BODY, true);
-        let (first, second) = take_stream(&socket, server.local_addr(), &request).await;
-        assert_eq!(first.ty, TYPE_ACK);
-        assert_eq!(first.code, CODE_CONTENT);
-        assert_eq!(first.message_id, 18);
-        assert_eq!(first.token, token);
-        assert_eq!(first.observe, Some(0));
-        match wsu2::decode_frame(&first.payload).unwrap() {
-            wsu2::Frame::Document(body) => assert_eq!(body, br#"{"n":1}"#),
-            wsu2::Frame::Close | wsu2::Frame::Control => {
-                panic!("ws-coap payload is not a document")
-            }
-        }
-        assert_eq!(second.ty, TYPE_CON);
-        assert_eq!(second.code, CODE_CONTENT);
-        assert_eq!(second.token, token);
-        assert_eq!(second.observe, None);
-        match wsu2::decode_frame(&second.payload).unwrap() {
-            wsu2::Frame::Document(body) => assert_eq!(body, br#"{"n":2}"#),
-            wsu2::Frame::Close | wsu2::Frame::Control => {
-                panic!("ws-coap payload is not a document")
-            }
-        }
-        server.shutdown().await;
-    }
-
     async fn take_stream(socket: &UdpSocket, dest: std::net::SocketAddr, request: &[u8]) -> (Packet, Packet) {
         socket.send_to(request, dest).await.unwrap();
         let first = recv_packet(socket).await;
@@ -3087,67 +3000,6 @@ mod tests {
         assert_eq!(response.as_ref(), br#"{"ok":true}"#);
     }
 
-    #[tokio::test]
-    async fn ws_coap_keeps_options_on_the_header() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let server = serve_ws_coap(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(Counted {
-                hits: Arc::clone(&hits),
-            }),
-        )
-        .await
-        .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let document = b"{}";
-        let payload = wsu2::encode_document(document).unwrap();
-        let packet = encode(TYPE_CON, CODE_POST, 4, &[0x01, 0x02], &payload).unwrap();
-        socket.send_to(&packet, server.local_addr()).await.unwrap();
-        let reply = recv_packet(&socket).await;
-        assert_eq!(reply.ty, TYPE_ACK);
-        assert_eq!(reply.code, CODE_CONTENT);
-        assert_eq!(reply.content_format, Some(50));
-        assert!(reply.uri_path.is_none());
-        assert!(reply.observe.is_none());
-        assert!(reply.block2.is_none());
-        assert!(reply.payload.starts_with(b"WSU2"));
-        match wsu2::decode_frame(&reply.payload).unwrap() {
-            wsu2::Frame::Document(body) => assert_eq!(body, document),
-            wsu2::Frame::Close | wsu2::Frame::Control => {
-                panic!("ws-coap payload is not a document")
-            }
-        }
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
-
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client = WebSocketCoapClientTransport::connect(peer.local_addr().unwrap())
-            .await
-            .unwrap();
-        let outbound = Bytes::from_static(br#"{"method":"rpc"}"#);
-        let pending = tokio::spawn(async move { client.send(outbound).await });
-        let mut buffer = [0_u8; MAX_PACKET];
-        let (size, from) = timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
-            .await
-            .unwrap()
-            .unwrap();
-        let request = decode(&buffer[..size]).unwrap();
-        assert_eq!(request.uri_path.as_deref(), Some(b"rpc".as_slice()));
-        assert_eq!(request.content_format, Some(50));
-        assert!(request.payload.starts_with(b"WSU2"));
-        let echo = encode(
-            TYPE_ACK,
-            CODE_CONTENT,
-            request.message_id,
-            &request.token,
-            &request.payload,
-        )
-        .unwrap();
-        peer.send_to(&echo, from).await.unwrap();
-        let response = pending.await.unwrap().unwrap().unwrap();
-        assert_eq!(response.as_ref(), br#"{"method":"rpc"}"#);
-        server.shutdown().await;
-    }
-
     #[test]
     fn production_constants_match_section_4_8() {
         assert_eq!(ACK_TIMEOUT, Duration::from_secs(2));
@@ -3265,41 +3117,6 @@ mod tests {
         assert_eq!(values[0]["params"]["k"], "x".repeat(4_000));
         assert_eq!(values[1]["method"], "tick");
         assert_eq!(values[1]["params"]["n"], 1);
-    }
-
-    #[tokio::test]
-    async fn ws_coap_notification_is_cut_from_the_wsu2_frame() {
-        let large = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "note",
-            "params": {"k": "y".repeat(4_000)}
-        }))
-        .unwrap();
-        let packets = drive_notify(true, vec![large.clone()]).await;
-        assert!(packets.len() > 1);
-        let mut parts = packets;
-        parts.sort_by_key(|packet| packet.block2.as_ref().unwrap().num);
-        assert!(parts[0].payload.starts_with(b"WSU2"));
-        assert_eq!(
-            parts
-                .iter()
-                .filter(|p| p.payload.starts_with(b"WSU2"))
-                .count(),
-            1
-        );
-        let mut joined = Vec::new();
-        for part in &parts {
-            assert_eq!(part.ty, crate::coap::TYPE_NON);
-            assert!(part.block2.is_some());
-            assert_eq!(part.token, parts[0].token);
-            joined.extend_from_slice(&part.payload);
-        }
-        assert!(joined.starts_with(b"WSU2"));
-        let seen = deliver_notify(true, &parts).await;
-        assert_eq!(seen.len(), 1);
-        let value: serde_json::Value = serde_json::from_slice(&seen[0]).unwrap();
-        assert_eq!(value["method"], "note");
-        assert_eq!(value["params"]["k"], "y".repeat(4_000));
     }
 
     #[tokio::test]
@@ -3522,6 +3339,16 @@ mod tests {
     async fn exchange(socket: &UdpSocket, dest: std::net::SocketAddr, bytes: &[u8]) -> Packet {
         socket.send_to(bytes, dest).await.unwrap();
         recv_packet(socket).await
+    }
+
+    async fn next_ws_binary(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>) -> Vec<u8> {
+        loop {
+            match read_frame(ws).await {
+                Some(Ok(Message::Binary(bytes))) => return bytes.to_vec(),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("expected a binary frame, got {other:?}"),
+            }
+        }
     }
 
     async fn silence(socket: &UdpSocket) -> Vec<Packet> {
@@ -3978,50 +3805,6 @@ mod tests {
             drain(&rx),
             vec![Bytes::from(missing), Bytes::from(stored)]
         );
-    }
-
-    #[tokio::test]
-    async fn ws_coap_observe_stays_wsu2() {
-        let probe = Arc::new(ObserveProbe::new());
-        let server = serve_ws_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
-            .await
-            .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let token = [0x0c_u8, 0x0d];
-        let request = br#"{"jsonrpc":"2.0","method":"watch","id":1}"#;
-        let ack = exchange(
-            &socket,
-            server.local_addr(),
-            &observe_packet(&token, 60, 0, request, true),
-        )
-        .await;
-        assert_eq!(ack.ty, TYPE_ACK);
-        assert_eq!(ack.code, CODE_CONTENT);
-        assert_eq!(ack.token, token);
-        assert!(ack.observe.is_some());
-        assert!(ack.payload.starts_with(b"WSU2"));
-
-        let document = br#"{"jsonrpc":"2.0","method":"note","params":{"n":1}}"#;
-        probe.sender().send(document.to_vec()).await.unwrap();
-        let packets = collect_notify(&socket).await;
-        assert_eq!(packets.len(), 1);
-        let packet = &packets[0];
-        assert_eq!(packet.ty, TYPE_NON);
-        assert_eq!(packet.code, CODE_CONTENT);
-        assert_eq!(packet.token, token);
-        assert!(packet.observe.is_some());
-        assert!(packet.block2.is_none());
-        assert!(packet.payload.starts_with(b"WSU2"));
-        match wsu2::decode_frame(&packet.payload).unwrap() {
-            wsu2::Frame::Document(body) => assert_eq!(body, document),
-            wsu2::Frame::Close | wsu2::Frame::Control => {
-                panic!("ws-coap payload is not a document")
-            }
-        }
-        let seen = deliver_notify(true, &packets).await;
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].as_ref(), document);
-        server.shutdown().await;
     }
 
     fn tagged_block(
@@ -4664,30 +4447,52 @@ mod tests {
         )
         .await
         .unwrap();
-        let ws_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let ws_body = wsu2::encode_document(b"{}").unwrap();
-        let ws_option9 = oscore_con(
-            0x0020,
-            &[0x71],
-            &OscoreOption {
-                piv: Some(vec![0x01]),
-                kid: Some(vec![]),
-            },
-            &ws_body,
-            None,
-            None,
-            None,
-        );
-        ws_socket
-            .send_to(&ws_option9, ws.local_addr())
+        let stream = TcpStream::connect(ws.local_addr()).await.unwrap();
+        let uri = format!("ws://{}/.well-known/coap", ws.local_addr())
+            .parse()
+            .unwrap();
+        let request = ClientRequestBuilder::new(uri).with_sub_protocol("coap");
+        let (mut ws_client, _) =
+            client_async_with_config(request, stream, Some(ws_config()))
+                .await
+                .unwrap();
+        let server_csm = next_ws_binary(&mut ws_client).await;
+        assert_eq!(server_csm, [0x00, 0xE1]);
+        write_frame(&mut ws_client, Message::binary(vec![0x00, 0xE1]))
             .await
             .unwrap();
-        assert!(silence(&ws_socket).await.is_empty());
+        let ws_option9 = encode_message(
+            CODE_POST,
+            &[0x71],
+            &WireOptions {
+                oscore: Some(OscoreOption {
+                    piv: Some(vec![0x01]),
+                    kid: Some(vec![]),
+                }),
+                ..WireOptions::default()
+            },
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        )
+        .unwrap();
+        write_frame(&mut ws_client, Message::binary(ws_option9))
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(400), next_ws_binary(&mut ws_client))
+                .await
+                .is_err()
+        );
         assert_eq!(ws_hits.load(Ordering::Relaxed), 0);
-        let ws_ok = encode(TYPE_CON, CODE_POST, 0x0021, &[0x72], &ws_body).unwrap();
-        let ws_reply = exchange(&ws_socket, ws.local_addr(), &ws_ok).await;
+        let ws_ok = encode_message(CODE_POST, &[0x72], &WireOptions::default(), b"{}").unwrap();
+        assert!(!ws_ok.starts_with(b"WSU2"));
+        write_frame(&mut ws_client, Message::binary(ws_ok)).await.unwrap();
+        let ws_raw = next_ws_binary(&mut ws_client).await;
+        let ws_reply = decode_message(&ws_raw).unwrap();
         assert_eq!(ws_reply.code, CODE_CONTENT);
         assert!(ws_reply.oscore.is_none());
+        assert_eq!(ws_reply.payload, b"{}");
+        assert!(!ws_reply.payload.starts_with(b"WSU2"));
+        assert_eq!(ws_raw[0] >> 4, 0);
         assert_eq!(ws_hits.load(Ordering::Relaxed), 1);
         ws.shutdown().await;
 

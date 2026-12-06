@@ -26,9 +26,9 @@
 
 ## Конверт
 
-Дванадцять імен несуть конверт `WSU2`, і це не RFC 6455: `ws-tcp`, `ws-quic`, `ws-sctp`, `ws-srt`, `ws-mqtt`, `ws-amqp`, `ws-coap`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`, `ws-dccp`.
+Одинадцять імен несуть конверт `WSU2`, і це не RFC 6455: `ws-tcp`, `ws-quic`, `ws-sctp`, `ws-srt`, `ws-mqtt`, `ws-amqp`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`, `ws-dccp`.
 
-RFC 6455 є на `ws-http1`, `ws-tls` і `ws-http3`. Ці три імені конверта `WSU2` не несуть.
+RFC 6455 є на `ws-http1`, `ws-tls` і `ws-http3` як JSON. Ці три імені конверта `WSU2` не несуть. `ws-coap` — бінарний кадр із субпротоколом `coap`.
 
 ## QUIC
 

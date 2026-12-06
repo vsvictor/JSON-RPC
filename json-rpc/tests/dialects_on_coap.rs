@@ -2,8 +2,7 @@
 //!
 //! One peer serves echo `"2.0"`, then a `"3.0"` stream, then a `"4.0"` stream.
 //! The `"3.0"` call does not send `rpc.negotiate`. A frame is one JSON
-//! document. `ws-coap` carries that document in one `WSU2` frame. An empty
-//! ping does not open the session.
+//! document. An empty ping does not open the session.
 
 use std::{sync::Arc, time::Duration};
 

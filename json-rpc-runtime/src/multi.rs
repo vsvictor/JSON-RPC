@@ -13,7 +13,8 @@
 //! `Udp`, `Rtp`, `Rudp`, `UdpLite`, `Dccp`, and their `WebSocket*` forms
 //! are unordered. The datagram crate reassembles a 4.0 stream by `seq`.
 //! `Http1` and `Http3` carry a stream as JSON lines in one response body.
-//! `Coap` and `WebSocketCoap` keep one token. Later frames are confirmable.
+//! `Coap` keeps one token, and later frames are confirmable. `WebSocketCoap`
+//! keeps one token.
 
 use std::sync::Arc;
 
@@ -81,7 +82,7 @@ pub enum TransportKind {
     Http3,
     /// CoAP POST. A stream keeps one token. Later frames are confirmable.
     Coap,
-    /// One `WSU2` frame inside a CoAP payload. A stream keeps one token.
+    /// Binary CoAP on WebSocket, subprotocol `coap`. A stream keeps one token.
     WebSocketCoap,
 }
 
