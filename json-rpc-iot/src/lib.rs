@@ -15,7 +15,9 @@
 //! Feature `amqp1` encodes the protocol header and the open, begin, attach,
 //! flow, transfer, disposition, detach, end, and close frames, and one data
 //! section after the transfer list: constructor `0x75`, a uint32 length, and
-//! the bytes. An empty body writes no section. The WebSocket
+//! the bytes. An empty body writes no section. One attach carries source
+//! `0x28` and target `0x29` addresses, str8 or null `0x40`, after name,
+//! handle, role, and two null settle modes. The WebSocket
 //! variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
@@ -48,7 +50,8 @@ mod mqtt;
 pub use amqp::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
 #[cfg(feature = "amqp1")]
 pub use amqp1::{
-    Amqp1Role, encode_amqp1_attach, encode_amqp1_begin, encode_amqp1_close, encode_amqp1_detach,
+    Amqp1Role, encode_amqp1_attach, encode_amqp1_attach_addresses, encode_amqp1_begin,
+    encode_amqp1_close, encode_amqp1_detach,
     encode_amqp1_disposition, encode_amqp1_end, encode_amqp1_flow, encode_amqp1_header,
     encode_amqp1_open, encode_amqp1_transfer, encode_amqp1_transfer_data,
 };

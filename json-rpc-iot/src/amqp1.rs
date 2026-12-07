@@ -87,6 +87,48 @@ pub fn encode_amqp1_attach(
     frame(channel, 0x12, 3, &elements)
 }
 
+/// Attach with source and target addresses after two null settle modes.
+///
+/// The list has seven fields: name, handle, role, snd-settle-mode `0x40`,
+/// rcv-settle-mode `0x40`, source `0x28`, and target `0x29`. A non-empty
+/// address is str8. An empty address is null `0x40` inside that terminus.
+/// Both termini are written. This function does not open a socket and does
+/// not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP link name is empty` when `name` is empty,
+/// `AMQP link name is rejected` when `name` contains a zero byte,
+/// `AMQP attach address is rejected` when `source` or `target` contains a
+/// zero byte, and `AMQP frame is too long` when a string exceeds 255 bytes
+/// or a list does not fit in list8. The error text does not include the
+/// name or the address.
+pub fn encode_amqp1_attach_addresses(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role: Amqp1Role,
+    source: &str,
+    target: &str,
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(name, "AMQP link name is empty", "AMQP link name is rejected")?;
+    if source.as_bytes().contains(&0) || target.as_bytes().contains(&0) {
+        return Err(TransportError::new("AMQP attach address is rejected"));
+    }
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    push_uint(&mut elements, handle);
+    elements.push(match role {
+        Amqp1Role::Sender => 0x42,
+        Amqp1Role::Receiver => 0x41,
+    });
+    elements.push(0x40);
+    elements.push(0x40);
+    push_terminus(&mut elements, 0x28, source)?;
+    push_terminus(&mut elements, 0x29, target)?;
+    frame(channel, 0x12, 7, &elements)
+}
+
 /// Flow. `next-incoming-id` is null and `next-outgoing-id` is 0.
 ///
 /// Handle, delivery-count, link-credit, available, drain, echo, and properties
@@ -242,6 +284,31 @@ fn push_str(out: &mut Vec<u8>, text: &str) -> Result<(), TransportError> {
     out.push(0xa1);
     out.push(text.len() as u8);
     out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn push_terminus(out: &mut Vec<u8>, code: u8, address: &str) -> Result<(), TransportError> {
+    let encoded = if address.is_empty() {
+        1
+    } else if address.len() > 255 {
+        return Err(TransportError::new("AMQP frame is too long"));
+    } else {
+        2 + address.len()
+    };
+    let Some(list_body) = encoded.checked_add(1) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(list_size) = u8::try_from(list_body) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    out.extend_from_slice(&[0x00, 0x53, code, 0xc0, list_size, 0x01]);
+    if address.is_empty() {
+        out.push(0x40);
+        return Ok(());
+    }
+    out.push(0xa1);
+    out.push(address.len() as u8);
+    out.extend_from_slice(address.as_bytes());
     Ok(())
 }
 
@@ -457,5 +524,128 @@ mod tests {
             encode_amqp1_open(&list).unwrap_err().to_string(),
             "AMQP frame is too long"
         );
+    }
+
+    #[test]
+    fn amqp1_attach_address_frame_matches_the_vectors() {
+        let bare = encode_amqp1_attach(0, "rpc", 0, Amqp1Role::Sender).unwrap();
+        assert_eq!(
+            bare,
+            [
+                0x00, 0x00, 0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x08, 0x03,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42,
+            ]
+        );
+        let sender = encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "src", "dst")
+            .unwrap();
+        let golden = [
+            0x00, 0x00, 0x00, 0x2d, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x20, 0x07, 0xa1,
+            0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40, 0x40, 0x00, 0x53, 0x28, 0xc0, 0x06, 0x01, 0xa1,
+            0x03, 0x73, 0x72, 0x63, 0x00, 0x53, 0x29, 0xc0, 0x06, 0x01, 0xa1, 0x03, 0x64, 0x73, 0x74,
+        ];
+        assert_eq!(sender, golden);
+        let mut receiver = golden;
+        receiver[20] = 0x41;
+        assert_eq!(
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Receiver, "src", "dst").unwrap(),
+            receiver
+        );
+        let mut on_channel_one = golden;
+        on_channel_one[6] = 0x00;
+        on_channel_one[7] = 0x01;
+        assert_eq!(
+            encode_amqp1_attach_addresses(1, "rpc", 0, Amqp1Role::Sender, "src", "dst").unwrap(),
+            on_channel_one
+        );
+        assert_eq!(
+            encode_amqp1_attach_addresses(0, "rpc", 1, Amqp1Role::Sender, "src", "dst").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x2e, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x21, 0x07,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x52, 0x01, 0x42, 0x40, 0x40, 0x00, 0x53, 0x28, 0xc0,
+                0x06, 0x01, 0xa1, 0x03, 0x73, 0x72, 0x63, 0x00, 0x53, 0x29, 0xc0, 0x06, 0x01, 0xa1,
+                0x03, 0x64, 0x73, 0x74,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_attach_addresses(0, "rpc", 256, Amqp1Role::Sender, "src", "dst").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x31, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x24, 0x07,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x70, 0x00, 0x00, 0x01, 0x00, 0x42, 0x40, 0x40, 0x00,
+                0x53, 0x28, 0xc0, 0x06, 0x01, 0xa1, 0x03, 0x73, 0x72, 0x63, 0x00, 0x53, 0x29, 0xc0,
+                0x06, 0x01, 0xa1, 0x03, 0x64, 0x73, 0x74,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "", "dst").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x29, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x1c, 0x07,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40, 0x40, 0x00, 0x53, 0x28, 0xc0, 0x02,
+                0x01, 0x40, 0x00, 0x53, 0x29, 0xc0, 0x06, 0x01, 0xa1, 0x03, 0x64, 0x73, 0x74,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "src", "").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x29, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x1c, 0x07,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40, 0x40, 0x00, 0x53, 0x28, 0xc0, 0x06,
+                0x01, 0xa1, 0x03, 0x73, 0x72, 0x63, 0x00, 0x53, 0x29, 0xc0, 0x02, 0x01, 0x40,
+            ]
+        );
+        let both = encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "", "").unwrap();
+        assert_eq!(
+            both,
+            [
+                0x00, 0x00, 0x00, 0x25, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x18, 0x07,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40, 0x40, 0x00, 0x53, 0x28, 0xc0, 0x02,
+                0x01, 0x40, 0x00, 0x53, 0x29, 0xc0, 0x02, 0x01, 0x40,
+            ]
+        );
+        assert_ne!(both, bare);
+    }
+
+    #[test]
+    fn amqp1_attach_address_name_and_overlong_are_rejected() {
+        let empty = encode_amqp1_attach_addresses(0, "", 0, Amqp1Role::Sender, "src", "dst")
+            .unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP link name is empty");
+        let name = "zz\0yy";
+        let nul = encode_amqp1_attach_addresses(0, name, 0, Amqp1Role::Sender, "src", "dst")
+            .unwrap_err();
+        assert_eq!(nul.to_string(), "AMQP link name is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("zz"));
+        assert!(!nul.to_string().contains("yy"));
+        let source = "ab\0cd";
+        let source_nul =
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, source, "dst")
+                .unwrap_err();
+        assert_eq!(source_nul.to_string(), "AMQP attach address is rejected");
+        assert!(!source_nul.to_string().contains('\0'));
+        assert!(!source_nul.to_string().contains("ab"));
+        assert!(!source_nul.to_string().contains("cd"));
+        let target = "ef\0gh";
+        let target_nul =
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "src", target)
+                .unwrap_err();
+        assert_eq!(target_nul.to_string(), "AMQP attach address is rejected");
+        assert!(!target_nul.to_string().contains("ef"));
+        assert!(!target_nul.to_string().contains("gh"));
+        let long = "q".repeat(256);
+        let over = encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, &long, "dst")
+            .unwrap_err();
+        assert_eq!(over.to_string(), "AMQP frame is too long");
+        assert!(!over.to_string().contains(&long));
+        let wide = "q".repeat(253);
+        let terminus = encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, &wide, "dst")
+            .unwrap_err();
+        assert_eq!(terminus.to_string(), "AMQP frame is too long");
+        assert!(!terminus.to_string().contains(&wide));
+        let left = "n".repeat(120);
+        let right = "m".repeat(120);
+        let list = encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, &left, &right)
+            .unwrap_err();
+        assert_eq!(list.to_string(), "AMQP frame is too long");
+        assert!(!list.to_string().contains(&left));
+        assert!(!list.to_string().contains(&right));
     }
 }
