@@ -3,6 +3,7 @@
 //! MQTT 3.1.1 and AMQP 0-9-1 clients. The linked MQTT client stays 3.1.1.
 //! The caller path encodes CONNECT level 5 with Session Expiry Interval `0x11`,
 //! a will (Will Flag, QoS, retain, topic, body, and optional Delay Interval `0x18`),
+//! one AUTH frame (`0xF0`, reason `0x00`, `0x18`, or `0x19`, Authentication Method `0x15`),
 //! and reads a CONNACK reason code. The linked AMQP client stays 0-9-1.
 //! Feature `amqp1` encodes the protocol header and the open, begin, attach,
 //! flow, transfer, disposition, detach, end, and close frames. The WebSocket
@@ -50,7 +51,7 @@ pub use coap_udp::{
 pub use coap_ws::{WebSocketCoapClientTransport, serve_ws_coap};
 pub use mqtt::{
     MqttClientTransport, MqttConfig, MqttConnectVersion, WebSocketMqttClientTransport,
-    decode_connack_v5, encode_connect_frame,
+    decode_auth_frame, decode_connack_v5, encode_auth_frame, encode_connect_frame,
 };
 
 /// `connect` text when this crate is built without feature `mqtt`.

@@ -1,6 +1,7 @@
 //! MQTT 3.1.1 client. QoS 1, not retained. `ws-mqtt` puts one `WSU2` frame in `payload`.
 //! [`encode_connect_frame`] writes the CONNECT the caller named, including an
-//! MQTT 5 will on [`MqttConnectVersion::V5Will`]. It does not open a socket.
+//! MQTT 5 will on [`MqttConnectVersion::V5Will`]. [`encode_auth_frame`] writes
+//! one AUTH frame. Neither function opens a socket.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -650,6 +651,169 @@ pub fn decode_connack_v5(bytes: &[u8]) -> Result<u8, TransportError> {
         return Err(rejected());
     }
     Ok(bytes[3])
+}
+
+/// Write one MQTT 5.0 AUTH frame.
+///
+/// The first byte is `0xF0`. The reason is `0x00`, `0x18`, or `0x19`. The only
+/// property is Authentication Method `0x15` and its UTF-8 string. The property
+/// length is one byte. There is no payload after the properties. The function
+/// does not open a socket and does not send the frame.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT AUTH is rejected` when `reason` is not one of the
+/// three codes, `MQTT AUTH method is empty` when `method` is empty,
+/// `MQTT AUTH method is rejected` when it contains a zero byte, and
+/// `MQTT AUTH frame is too long` when the method does not fit in a `u16` or
+/// the property block is longer than 127 bytes. The error text does not
+/// include the method.
+pub fn encode_auth_frame(reason: u8, method: &str) -> Result<Vec<u8>, TransportError> {
+    if !is_auth_reason(reason) {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    if method.is_empty() {
+        return Err(TransportError::new("MQTT AUTH method is empty"));
+    }
+    if method.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    let Ok(method_len) = u16::try_from(method.len()) else {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    };
+    let block = 1 + 2 + method.len();
+    if block > 127 {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    }
+    let mut variable = Vec::with_capacity(block + 1);
+    variable.push(reason);
+    variable.push(u8::try_from(block).map_err(|_| TransportError::new("MQTT AUTH frame is too long"))?);
+    variable.push(0x15);
+    variable.extend_from_slice(&method_len.to_be_bytes());
+    variable.extend_from_slice(method.as_bytes());
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0xF0);
+    push_auth_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+/// Read the reason code from one MQTT 5.0 AUTH frame.
+///
+/// `0x00`, `0x18`, and `0x19` are returned as `Ok`. A frame with remaining
+/// length zero is rejected. The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT AUTH is empty` when the buffer is empty, the
+/// remaining length is zero, or the property length is zero. `MQTT AUTH frame
+/// is too long` when the property block is longer than 127 bytes.
+/// `MQTT AUTH method is empty` when the method string is empty.
+/// `MQTT AUTH method is rejected` when the method contains a zero byte, is not
+/// UTF-8, or the block is not exactly one Authentication Method `0x15`.
+/// `MQTT AUTH is rejected` when the header, reason, or length does not match
+/// one AUTH frame.
+pub fn decode_auth_frame(bytes: &[u8]) -> Result<u8, TransportError> {
+    if bytes.is_empty() {
+        return Err(TransportError::new("MQTT AUTH is empty"));
+    }
+    if bytes[0] != 0xF0 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let (remaining, length_bytes) = read_auth_remaining_length(&bytes[1..])?;
+    let header = 1 + length_bytes;
+    if bytes.len() < header || bytes.len() - header != remaining {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    if remaining == 0 {
+        return Err(TransportError::new("MQTT AUTH is empty"));
+    }
+    let body = &bytes[header..];
+    if body.len() < 2 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let reason = body[0];
+    let property_len = usize::from(body[1]);
+    if property_len == 0 {
+        return Err(TransportError::new("MQTT AUTH is empty"));
+    }
+    if property_len > 127 {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    }
+    if property_len + 2 != body.len() {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    if !is_auth_reason(reason) {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    read_auth_method(&body[2..])?;
+    Ok(reason)
+}
+
+fn is_auth_reason(reason: u8) -> bool {
+    matches!(reason, 0x00 | 0x18 | 0x19)
+}
+
+fn read_auth_method(properties: &[u8]) -> Result<(), TransportError> {
+    if properties.len() < 3 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    if properties[0] != 0x15 {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    let method_len = usize::from(u16::from_be_bytes([properties[1], properties[2]]));
+    let end = 3 + method_len;
+    if end > properties.len() {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    if end != properties.len() {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    let method = &properties[3..end];
+    if method.is_empty() {
+        return Err(TransportError::new("MQTT AUTH method is empty"));
+    }
+    if method.contains(&0) || std::str::from_utf8(method).is_err() {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    Ok(())
+}
+
+fn push_auth_remaining_length(frame: &mut Vec<u8>, remaining: usize) -> Result<(), TransportError> {
+    if remaining > 268_435_455 {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    }
+    let mut value = remaining;
+    loop {
+        let mut encoded = (value % 128) as u8;
+        value /= 128;
+        if value > 0 {
+            encoded |= 0x80;
+        }
+        frame.push(encoded);
+        if value == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn read_auth_remaining_length(bytes: &[u8]) -> Result<(usize, usize), TransportError> {
+    let mut value: usize = 0;
+    let mut multiplier: usize = 1;
+    for index in 0..4 {
+        let Some(&byte) = bytes.get(index) else {
+            return Err(TransportError::new("MQTT AUTH is rejected"));
+        };
+        value = value.saturating_add(usize::from(byte & 0x7f).saturating_mul(multiplier));
+        if byte & 0x80 == 0 {
+            if value > 268_435_455 {
+                return Err(TransportError::new("MQTT AUTH frame is too long"));
+            }
+            return Ok((value, index + 1));
+        }
+        multiplier = multiplier.saturating_mul(128);
+    }
+    Err(TransportError::new("MQTT AUTH is rejected"))
 }
 
 /// `rumqttc` rejects a URL that omits `client_id`. Callers replace that id.
@@ -1349,6 +1513,134 @@ mod tests {
         let id_err = will_frame(0, false, None, "rpc/will", b"bye", &long_id).unwrap_err();
         assert_eq!(id_err.to_string(), "MQTT connect frame is too long");
         assert!(!id_err.to_string().contains(&long_id));
+    }
+
+    #[test]
+    fn mqtt5_auth_frame_matches_the_vectors() {
+        let continue_auth = encode_auth_frame(0x18, "json-rpc").unwrap();
+        assert_eq!(
+            continue_auth,
+            [
+                0xf0, 0x0d, 0x18, 0x0b, 0x15, 0x00, 0x08, 0x6a, 0x73, 0x6f, 0x6e, 0x2d, 0x72, 0x70,
+                0x63,
+            ]
+        );
+        let success = encode_auth_frame(0x00, "json-rpc").unwrap();
+        assert_eq!(
+            success,
+            [
+                0xf0, 0x0d, 0x00, 0x0b, 0x15, 0x00, 0x08, 0x6a, 0x73, 0x6f, 0x6e, 0x2d, 0x72, 0x70,
+                0x63,
+            ]
+        );
+        let reauthenticate = encode_auth_frame(0x19, "json-rpc").unwrap();
+        assert_eq!(
+            reauthenticate,
+            [
+                0xf0, 0x0d, 0x19, 0x0b, 0x15, 0x00, 0x08, 0x6a, 0x73, 0x6f, 0x6e, 0x2d, 0x72, 0x70,
+                0x63,
+            ]
+        );
+        assert_eq!(decode_auth_frame(&continue_auth).unwrap(), 0x18);
+        assert_eq!(decode_auth_frame(&success).unwrap(), 0x00);
+        assert_eq!(decode_auth_frame(&reauthenticate).unwrap(), 0x19);
+
+        let method = "a".repeat(124);
+        let long = encode_auth_frame(0x18, &method).unwrap();
+        assert_eq!(&long[..8], &[0xf0, 0x81, 0x01, 0x18, 0x7f, 0x15, 0x00, 0x7c]);
+        assert_eq!(&long[8..], method.as_bytes());
+        assert_eq!(decode_auth_frame(&long).unwrap(), 0x18);
+    }
+
+    #[test]
+    fn mqtt5_auth_method_and_truncated_frame_are_rejected() {
+        assert_eq!(
+            decode_auth_frame(&[]).unwrap_err().to_string(),
+            "MQTT AUTH is empty"
+        );
+        assert_eq!(
+            decode_auth_frame(&[0xf0, 0x00]).unwrap_err().to_string(),
+            "MQTT AUTH is empty"
+        );
+        assert_eq!(
+            decode_auth_frame(&[0xf0, 0x02, 0x00, 0x00])
+                .unwrap_err()
+                .to_string(),
+            "MQTT AUTH is empty"
+        );
+        assert_eq!(
+            decode_auth_frame(&[0xf0, 0x02, 0x18, 0x00])
+                .unwrap_err()
+                .to_string(),
+            "MQTT AUTH is empty"
+        );
+
+        let other_reason = encode_auth_frame(0x01, "json-rpc").unwrap_err();
+        assert_eq!(other_reason.to_string(), "MQTT AUTH is rejected");
+        let mut bad_header = encode_auth_frame(0x18, "json-rpc").unwrap();
+        bad_header[0] = 0xf1;
+        assert_eq!(
+            decode_auth_frame(&bad_header).unwrap_err().to_string(),
+            "MQTT AUTH is rejected"
+        );
+
+        let empty = encode_auth_frame(0x18, "").unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT AUTH method is empty");
+        assert_eq!(
+            decode_auth_frame(&[0xf0, 0x05, 0x18, 0x03, 0x15, 0x00, 0x00])
+                .unwrap_err()
+                .to_string(),
+            "MQTT AUTH method is empty"
+        );
+
+        let method = "zz\0yy";
+        let nul = encode_auth_frame(0x18, method).unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT AUTH method is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("zz"));
+        assert!(!nul.to_string().contains("yy"));
+
+        let second = decode_auth_frame(&[
+            0xf0, 0x0c, 0x18, 0x0a, 0x15, 0x00, 0x02, 0x61, 0x62, 0x15, 0x00, 0x02, 0x63, 0x64,
+        ])
+        .unwrap_err();
+        assert_eq!(second.to_string(), "MQTT AUTH method is rejected");
+        assert!(!second.to_string().contains("ab"));
+        assert!(!second.to_string().contains("cd"));
+
+        let data = decode_auth_frame(&[0xf0, 0x06, 0x18, 0x04, 0x16, 0x00, 0x01, 0x61]).unwrap_err();
+        assert_eq!(data.to_string(), "MQTT AUTH method is rejected");
+        assert!(!data.to_string().contains('a'));
+
+        let long_method = "a".repeat(usize::from(u16::MAX) + 1);
+        let too_long = encode_auth_frame(0x18, &long_method).unwrap_err();
+        assert_eq!(too_long.to_string(), "MQTT AUTH frame is too long");
+        assert!(!too_long.to_string().contains(&long_method));
+        let block = "a".repeat(125);
+        let block_err = encode_auth_frame(0x18, &block).unwrap_err();
+        assert_eq!(block_err.to_string(), "MQTT AUTH frame is too long");
+        assert!(!block_err.to_string().contains(&block));
+
+        let golden = encode_auth_frame(0x18, "json-rpc").unwrap();
+        assert_eq!(
+            decode_auth_frame(&golden[..golden.len() - 1])
+                .unwrap_err()
+                .to_string(),
+            "MQTT AUTH is rejected"
+        );
+        let mut extra = golden.clone();
+        extra.push(0x00);
+        assert_eq!(
+            decode_auth_frame(&extra).unwrap_err().to_string(),
+            "MQTT AUTH is rejected"
+        );
+        let mut padded = golden;
+        padded[1] = 0x0e;
+        padded.push(0x00);
+        assert_eq!(
+            decode_auth_frame(&padded).unwrap_err().to_string(),
+            "MQTT AUTH is rejected"
+        );
     }
 
     #[tokio::test]
