@@ -872,6 +872,72 @@ fn probe_bw_ceiling(
     }
 }
 
+/// Label stored in an Undo record. This is not written into [`Mode`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum UndoLabel {
+    Startup,
+    ProbeBwUp,
+}
+
+/// One Undo record. A label `None` is the draft's None.
+/// A bound `None` is Infinity, not `0` and not `u64::MAX`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct UndoState {
+    label: Option<UndoLabel>,
+    bw_shortterm: Option<u64>,
+    inflight_shortterm: Option<u64>,
+    inflight_longterm: Option<u64>,
+}
+
+/// `inflight_shortterm` from draft-ietf-ccwg-bbr-07 §2.9.2.
+///
+/// The bound is returned as passed. `None` stays absent. `Some(0)` stays zero.
+/// `Some(u64::MAX)` stays that number.
+fn inflight_shortterm(bound: Option<u64>) -> Option<u64> {
+    bound
+}
+
+/// Copy the four fields. This does not zero them and does not write `u64::MAX`.
+fn save_undo(
+    label: Option<UndoLabel>,
+    bw_shortterm: Option<u64>,
+    inflight_shortterm: Option<u64>,
+    inflight_longterm: Option<u64>,
+) -> UndoState {
+    UndoState {
+        label,
+        bw_shortterm,
+        inflight_shortterm,
+        inflight_longterm,
+    }
+}
+
+/// Saved label, then `max` of each bound with Infinity.
+///
+/// Any `None` stays `None`. Two `Some` values keep the larger number.
+/// This does not write [`Mode`].
+fn restore_undo(
+    saved: UndoState,
+    bw_shortterm: Option<u64>,
+    inflight_shortterm: Option<u64>,
+    inflight_longterm: Option<u64>,
+) -> UndoState {
+    UndoState {
+        label: saved.label,
+        bw_shortterm: max_bound(saved.bw_shortterm, bw_shortterm),
+        inflight_shortterm: max_bound(saved.inflight_shortterm, inflight_shortterm),
+        inflight_longterm: max_bound(saved.inflight_longterm, inflight_longterm),
+    }
+}
+
+/// `None` is Infinity and wins over every number, including `0` and `u64::MAX`.
+fn max_bound(saved: Option<u64>, current: Option<u64>) -> Option<u64> {
+    match (saved, current) {
+        (Some(saved), Some(current)) => Some(saved.max(current)),
+        _ => None,
+    }
+}
+
 // The gain used for the STARTUP, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 // The newly derived CWND gain for STARTUP, 2.
@@ -893,10 +959,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Bbr, BbrConfig, Controller, InflightLongterm, ProbeBwPhase, ProbeBwStep,
-        ack_frequency_increment, advance_probe_bw, offload_budget, probe_bw_ceiling,
-        probe_bw_gains, probe_inflight_longterm_upward, quantization_budget,
-        raise_inflight_longterm_slope, send_quantum,
+        Bbr, BbrConfig, Controller, InflightLongterm, ProbeBwPhase, ProbeBwStep, UndoLabel,
+        UndoState, ack_frequency_increment, advance_probe_bw, inflight_shortterm, offload_budget,
+        probe_bw_ceiling, probe_bw_gains, probe_inflight_longterm_upward, quantization_budget,
+        raise_inflight_longterm_slope, restore_undo, save_undo, send_quantum,
     };
 
     const SMSS: u64 = 1200;
@@ -1073,5 +1139,73 @@ mod tests {
             assert_eq!(probe_bw_ceiling(phase, 100, 2400, 4800, SMSS), 4800);
         }
         assert_eq!(probe_bw_ceiling(ProbeBwPhase::Up, 100, 2400, 4800, SMSS), 7200);
+    }
+
+    #[test]
+    fn bbr_inflight_shortterm_keeps_the_bound() {
+        assert_eq!(inflight_shortterm(None), None);
+        assert_eq!(inflight_shortterm(Some(0)), Some(0));
+        assert_eq!(inflight_shortterm(Some(4_000)), Some(4_000));
+        assert_eq!(inflight_shortterm(Some(u64::MAX)), Some(u64::MAX));
+    }
+
+    #[test]
+    fn bbr_undo_keeps_a_missing_bound_and_takes_the_larger_number() {
+        let startup = save_undo(
+            Some(UndoLabel::Startup),
+            Some(1_000),
+            Some(4_000),
+            Some(8_000),
+        );
+        assert_eq!(
+            restore_undo(startup, Some(700), Some(2_000), Some(3_000)),
+            UndoState {
+                label: Some(UndoLabel::Startup),
+                bw_shortterm: Some(1_000),
+                inflight_shortterm: Some(4_000),
+                inflight_longterm: Some(8_000),
+            }
+        );
+
+        let refill = save_undo(Some(UndoLabel::ProbeBwUp), Some(1_000), Some(4_000), None);
+        assert_eq!(
+            restore_undo(refill, Some(5_000), Some(9_000), Some(8_000)),
+            UndoState {
+                label: Some(UndoLabel::ProbeBwUp),
+                bw_shortterm: Some(5_000),
+                inflight_shortterm: Some(9_000),
+                inflight_longterm: None,
+            }
+        );
+
+        let absent = save_undo(None, None, None, None);
+        assert_eq!(absent.bw_shortterm, None);
+        assert_ne!(absent.bw_shortterm, Some(0));
+        assert_ne!(absent.bw_shortterm, Some(u64::MAX));
+        assert_eq!(
+            restore_undo(absent, Some(1), Some(1), Some(1)),
+            UndoState {
+                label: None,
+                bw_shortterm: None,
+                inflight_shortterm: None,
+                inflight_longterm: None,
+            }
+        );
+
+        let zeros = save_undo(None, Some(0), Some(0), Some(0));
+        assert_eq!(restore_undo(zeros, Some(0), Some(0), Some(0)), zeros);
+
+        let wide = save_undo(None, Some(u64::MAX), Some(1), Some(1));
+        let restored = restore_undo(wide, Some(1), Some(u64::MAX), Some(u64::MAX));
+        assert_eq!(
+            restored,
+            UndoState {
+                label: None,
+                bw_shortterm: Some(u64::MAX),
+                inflight_shortterm: Some(u64::MAX),
+                inflight_longterm: Some(u64::MAX),
+            }
+        );
+        assert!(restored.inflight_longterm.is_some());
     }
 }
