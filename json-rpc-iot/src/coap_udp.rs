@@ -1340,6 +1340,7 @@ pub(crate) fn echo_on_first_frame_only(pieces: &mut [(WireOptions, Vec<u8>)]) {
 }
 
 /// Decrypts one OSCORE request. Outer Block and a missing option 9 are dropped.
+/// Echo inside the plaintext drops the request. Outer Echo stays on the packet.
 /// The window lock is not held past this function, and never across `.await`.
 fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
     if packet.block1.is_some() || packet.block2.is_some() {
@@ -1350,6 +1351,9 @@ fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
         let mut guard = ctx.lock().unwrap_or_else(|error| error.into_inner());
         guard.open_request(option, &packet.payload).ok()?
     };
+    if plaintext_carries_echo(&opened.plaintext) {
+        return None;
+    }
     decode_plaintext(
         &opened.plaintext,
         packet.ty,
@@ -1360,6 +1364,21 @@ fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
         Some(opened.request),
     )
     .ok()
+}
+
+/// Echo carried in an OSCORE plaintext. The outer frame is not consulted.
+fn plaintext_carries_echo(plaintext: &[u8]) -> bool {
+    if plaintext.is_empty() {
+        return false;
+    }
+    let mut synthetic = Vec::with_capacity(4 + plaintext.len());
+    synthetic.push(0x40);
+    synthetic.push(plaintext[0]);
+    synthetic.extend_from_slice(&0_u16.to_be_bytes());
+    synthetic.extend_from_slice(&plaintext[1..]);
+    decode(&synthetic)
+        .ok()
+        .is_some_and(|packet| packet.echo.is_some())
 }
 
 /// Splits a protected body so each outer datagram stays within 1152 bytes.
@@ -1429,11 +1448,13 @@ fn oscore_frame_fits(
         OscoreOption {
             piv: None,
             kid: None,
+            kid_context: None,
         }
     } else {
         OscoreOption {
             piv: Some(vec![0; 5]),
             kid: None,
+            kid_context: None,
         }
     };
     let mut outer = WireOptions {
@@ -4394,6 +4415,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn id_context_serve_drops_foreign_context_and_inner_echo() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap_oscore(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+            OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[0x01], &[]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        let c6_text = "44022f8eef9bbf7a396c6f63616c686f73746b19140837cbf3210017a2d3ff72cd7273fd331ac45cffbe55c3";
+        let c6: Vec<u8> = (0..c6_text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&c6_text[index..index + 2], 16).unwrap())
+            .collect();
+        socket.send_to(&c6, dest).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let inner = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            0,
+            &[],
+            &WireOptions {
+                echo: Some(vec![0x11]),
+                ..WireOptions::default()
+            },
+            PING_DOC,
+        )
+        .unwrap();
+        let mut plaintext = Vec::with_capacity(inner.len() - 3);
+        plaintext.push(inner[1]);
+        plaintext.extend_from_slice(&inner[4..]);
+        assert_eq!(plaintext[0], CODE_POST);
+        assert!(super::plaintext_carries_echo(&plaintext));
+        let mut client = OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[], &[0x01]).unwrap();
+        let sealed = client.seal_request_plaintext(&plaintext).unwrap();
+        assert!(sealed.header.kid_context.is_none());
+        let mut checker = OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[0x01], &[]).unwrap();
+        let opened = checker
+            .open_request(&sealed.header, &sealed.ciphertext)
+            .unwrap();
+        assert_eq!(opened.plaintext, plaintext);
+        assert!(super::plaintext_carries_echo(&opened.plaintext));
+        let frame = oscore_con(
+            0x2201,
+            &[0xb2],
+            &sealed.header,
+            &sealed.ciphertext,
+            None,
+            None,
+            None,
+        );
+        socket.send_to(&frame, dest).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn oscore_protected_post_rejects_replay_and_keeps_echo_outer() {
         let plain_hits = Arc::new(AtomicUsize::new(0));
         let plain = serve_coap(
@@ -4423,6 +4508,7 @@ mod tests {
             &OscoreOption {
                 piv: Some(vec![0x01]),
                 kid: Some(vec![]),
+                kid_context: None,
             },
             &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
             None,
@@ -4471,6 +4557,7 @@ mod tests {
                 oscore: Some(OscoreOption {
                     piv: Some(vec![0x01]),
                     kid: Some(vec![]),
+                    kid_context: None,
                 }),
                 ..WireOptions::default()
             },
@@ -4523,6 +4610,7 @@ mod tests {
             &OscoreOption {
                 piv: Some(vec![0x05]),
                 kid: Some(vec![0x02]),
+                kid_context: None,
             },
             &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
             None,
@@ -4535,6 +4623,7 @@ mod tests {
             &OscoreOption {
                 piv: Some(vec![0x05]),
                 kid: None,
+                kid_context: None,
             },
             &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
             None,

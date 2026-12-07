@@ -1,8 +1,11 @@
 //! OSCORE for one `serve_coap_oscore` socket. RFC 8613, AES-CCM-16-64-128.
 //!
 //! The caller supplies the Master Secret, Master Salt, Sender ID, and
-//! Recipient ID. ID Context is CBOR nil. The replay window records request
-//! Partial IV numbers only, and only after AEAD succeeds.
+//! Recipient ID. [`OscoreContext::new`] leaves the ID Context absent, so
+//! HKDF info uses one CBOR nil byte. [`OscoreContext::with_id_context`]
+//! stores one context and writes it as a CBOR byte string. The replay
+//! window records request Partial IV numbers only, and only after AEAD
+//! succeeds.
 
 use aes::Aes128;
 use ccm::aead::generic_array::GenericArray;
@@ -31,6 +34,8 @@ pub struct OscoreContext {
     common_iv: [u8; IV_LEN],
     sender_id: Vec<u8>,
     recipient_id: Vec<u8>,
+    /// Absent for [`Self::new`]. Never empty. Debug and Display omit these bytes.
+    id_context: Option<Vec<u8>>,
     sender_seq: u64,
     replay: ReplayWindow,
 }
@@ -52,6 +57,7 @@ impl OscoreContext {
     ///
     /// An empty Master Secret is refused. The salt may be empty. Either
     /// identifier may be empty. An identifier longer than 7 bytes is refused.
+    /// ID Context is absent, so HKDF info uses CBOR nil.
     ///
     /// # Errors
     ///
@@ -62,6 +68,47 @@ impl OscoreContext {
         master_salt: &[u8],
         sender_id: &[u8],
         recipient_id: &[u8],
+    ) -> Result<Self, TransportError> {
+        Self::derive(master_secret, master_salt, sender_id, recipient_id, None)
+    }
+
+    /// Same derivation as [`Self::new`] with one ID Context in the HKDF info.
+    ///
+    /// An empty context and a context longer than 255 bytes are refused
+    /// before HKDF. The info field is a CBOR byte string, not nil.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the context is empty or longer than
+    /// 255 bytes, or when [`Self::new`] would refuse the other inputs.
+    pub fn with_id_context(
+        master_secret: &[u8],
+        master_salt: &[u8],
+        sender_id: &[u8],
+        recipient_id: &[u8],
+        id_context: &[u8],
+    ) -> Result<Self, TransportError> {
+        if id_context.is_empty() {
+            return Err(TransportError::new("OSCORE ID Context is empty"));
+        }
+        if id_context.len() > 255 {
+            return Err(TransportError::new("OSCORE ID Context is longer than 255 bytes"));
+        }
+        Self::derive(
+            master_secret,
+            master_salt,
+            sender_id,
+            recipient_id,
+            Some(id_context),
+        )
+    }
+
+    fn derive(
+        master_secret: &[u8],
+        master_salt: &[u8],
+        sender_id: &[u8],
+        recipient_id: &[u8],
+        id_context: Option<&[u8]>,
     ) -> Result<Self, TransportError> {
         if master_secret.is_empty() {
             return Err(TransportError::new("OSCORE master secret is empty"));
@@ -75,13 +122,21 @@ impl OscoreContext {
         } else {
             master_salt
         };
-        let sender_key = expand(master_secret, salt, &info_bytes(sender_id, b"Key", KEY_LEN as u8))?;
+        let sender_key = expand(
+            master_secret,
+            salt,
+            &info_array(sender_id, id_context, b"Key", KEY_LEN as u8),
+        )?;
         let recipient_key = expand(
             master_secret,
             salt,
-            &info_bytes(recipient_id, b"Key", KEY_LEN as u8),
+            &info_array(recipient_id, id_context, b"Key", KEY_LEN as u8),
         )?;
-        let common = expand(master_secret, salt, &info_bytes(&[], b"IV", IV_LEN as u8))?;
+        let common = expand(
+            master_secret,
+            salt,
+            &info_array(&[], id_context, b"IV", IV_LEN as u8),
+        )?;
         let mut sender_key_arr = [0_u8; KEY_LEN];
         let mut recipient_key_arr = [0_u8; KEY_LEN];
         let mut common_iv = [0_u8; IV_LEN];
@@ -94,6 +149,7 @@ impl OscoreContext {
             common_iv,
             sender_id: sender_id.to_vec(),
             recipient_id: recipient_id.to_vec(),
+            id_context: id_context.map(<[u8]>::to_vec),
             sender_seq: 0,
             replay: ReplayWindow::default(),
         })
@@ -117,6 +173,7 @@ impl OscoreContext {
     }
 
     /// Opens a request. The window moves only after AEAD succeeds.
+    /// Kid context is compared with this ID Context before AEAD.
     pub(crate) fn open_request(
         &mut self,
         option: &OscoreOption,
@@ -127,6 +184,9 @@ impl OscoreContext {
         };
         if kid.as_slice() != self.recipient_id.as_slice() {
             return Err(TransportError::new("OSCORE kid does not match"));
+        }
+        if !id_context_matches(&option.kid_context, &self.id_context) {
+            return Err(TransportError::new("OSCORE ID Context does not match"));
         }
         let Some(piv) = &option.piv else {
             return Err(TransportError::new("OSCORE request has no partial IV"));
@@ -167,6 +227,7 @@ impl OscoreContext {
                 OscoreOption {
                     piv: Some(piv),
                     kid: None,
+                    kid_context: None,
                 },
             )
         } else {
@@ -176,6 +237,7 @@ impl OscoreContext {
                 OscoreOption {
                     piv: None,
                     kid: None,
+                    kid_context: None,
                 },
             )
         };
@@ -218,18 +280,36 @@ impl OscoreContext {
         options: &WireOptions,
         payload: &[u8],
     ) -> Result<Sealed, TransportError> {
+        let plaintext = class_e_plaintext(code, options, payload)?;
+        self.seal_request_plaintext(&plaintext)
+    }
+
+    /// Seals a caller-supplied plaintext and spends one sequence number.
+    ///
+    /// The nonce, AAD, option, and sequence spend match [`Self::seal_request`],
+    /// including the kid context when this context has one.
+    #[cfg(test)]
+    pub(crate) fn seal_request_plaintext(
+        &mut self,
+        plaintext: &[u8],
+    ) -> Result<Sealed, TransportError> {
         let piv = self.take_piv()?;
         let nonce = self.nonce_for(&self.sender_id, &piv)?;
         let aad = aad_bytes(&self.sender_id, &piv);
-        let plaintext = class_e_plaintext(code, options, payload)?;
-        let ciphertext = aead_seal(&self.sender_key, &nonce, &aad, &plaintext)?;
+        let ciphertext = aead_seal(&self.sender_key, &nonce, &aad, plaintext)?;
         Ok(Sealed {
-            header: OscoreOption {
-                piv: Some(piv),
-                kid: Some(self.sender_id.clone()),
-            },
+            header: self.request_header(piv),
             ciphertext,
         })
+    }
+
+    #[cfg(test)]
+    fn request_header(&self, piv: Vec<u8>) -> OscoreOption {
+        OscoreOption {
+            piv: Some(piv),
+            kid: Some(self.sender_id.clone()),
+            kid_context: self.id_context.clone(),
+        }
     }
 
     /// Opens a response bound to the request kid and Partial IV.
@@ -308,16 +388,43 @@ impl ReplayWindow {
 
 /// CBOR info array `[id, nil, 10, type, L]`.
 pub(crate) fn info_bytes(id: &[u8], label: &[u8], length: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + id.len() + label.len());
+    info_array(id, None, label, length)
+}
+
+/// `None` writes CBOR nil. `Some` writes a byte string. `L` stays the last byte.
+fn info_array(id: &[u8], id_context: Option<&[u8]>, label: &[u8], length: u8) -> Vec<u8> {
+    let extra = id_context.map(|bytes| bytes.len() + 2).unwrap_or(1);
+    let mut out = Vec::with_capacity(8 + id.len() + extra + label.len());
     out.push(0x85);
     out.push(0x40 + u8::try_from(id.len()).unwrap_or(0));
     out.extend_from_slice(id);
-    out.push(0xf6);
+    match id_context {
+        None => out.push(0xf6),
+        Some(bytes) => push_cbor_bstr(&mut out, bytes),
+    }
     out.push(0x0a);
     out.push(0x60 + u8::try_from(label.len()).unwrap_or(0));
     out.extend_from_slice(label);
     out.push(length);
     out
+}
+
+fn push_cbor_bstr(out: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() < 24 {
+        out.push(0x40 + u8::try_from(bytes.len()).unwrap_or(0));
+    } else {
+        out.push(0x58);
+        out.push(u8::try_from(bytes.len()).unwrap_or(0));
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn id_context_matches(option: &Option<Vec<u8>>, stored: &Option<Vec<u8>>) -> bool {
+    match (option, stored) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 fn expand(secret: &[u8], salt: &[u8], info: &[u8]) -> Result<Vec<u8>, TransportError> {
@@ -334,7 +441,7 @@ fn info_length(info: &[u8]) -> usize {
     usize::from(*info.last().unwrap_or(&0))
 }
 
-fn aad_bytes(kid: &[u8], piv: &[u8]) -> Vec<u8> {
+fn aad_array(kid: &[u8], piv: &[u8]) -> Vec<u8> {
     let mut array = Vec::with_capacity(8 + kid.len() + piv.len());
     array.push(0x85);
     array.push(0x01);
@@ -343,6 +450,11 @@ fn aad_bytes(kid: &[u8], piv: &[u8]) -> Vec<u8> {
     push_bstr(&mut array, kid);
     push_bstr(&mut array, piv);
     array.push(0x40);
+    array
+}
+
+fn aad_bytes(kid: &[u8], piv: &[u8]) -> Vec<u8> {
+    let array = aad_array(kid, piv);
     let mut external = Vec::with_capacity(1 + array.len());
     push_bstr(&mut external, &array);
     let mut aad = Vec::with_capacity(12 + external.len());
@@ -568,6 +680,156 @@ mod tests {
         assert!(server.open_request(&fresh.header, &damaged).is_err());
         server.open_request(&fresh.header, &fresh.ciphertext).unwrap();
         assert!(server.open_request(&fresh.header, &fresh.ciphertext).is_err());
+    }
+
+    #[test]
+    fn id_context_keys_and_c6_frame() {
+        let empty = OscoreContext::with_id_context(&secret(), &salt(), &[], &[0x01], &[])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(empty, "OSCORE ID Context is empty");
+        let over = OscoreContext::with_id_context(&secret(), &salt(), &[], &[0x01], &[0; 256])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(over, "OSCORE ID Context is longer than 255 bytes");
+
+        assert_eq!(
+            OscoreOption::parse(&[0x10]).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            OscoreOption::parse(&[0x10, 0x00]).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            OscoreOption::parse(&[0x06]).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            OscoreOption::parse(&[0xe0]).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            OscoreOption::parse(&[0x11, 0x14, 0x01, 0xaa, 0xff])
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+
+        let ctx = hex("37cbf3210017a2d3");
+        assert_eq!(
+            info_array(&[], Some(&ctx), b"Key", 16),
+            hex("85404837cbf3210017a2d30a634b657910")
+        );
+        assert_eq!(
+            info_array(&[0x01], Some(&ctx), b"Key", 16),
+            hex("8541014837cbf3210017a2d30a634b657910")
+        );
+        assert_eq!(
+            info_array(&[], Some(&ctx), b"IV", 13),
+            hex("85404837cbf3210017a2d30a6249560d")
+        );
+        let wide = vec![0xab; 24];
+        let wide_info = info_array(&[], Some(&wide), b"Key", 16);
+        assert_eq!(&wide_info[2..4], &[0x58, 24]);
+        assert_eq!(&wide_info[4..28], wide.as_slice());
+        assert!(
+            OscoreContext::with_id_context(&secret(), &salt(), &[], &[0x01], &wide).is_ok()
+        );
+
+        let mut client =
+            OscoreContext::with_id_context(&secret(), &salt(), &[], &[0x01], &ctx).unwrap();
+        let mut server =
+            OscoreContext::with_id_context(&secret(), &salt(), &[0x01], &[], &ctx).unwrap();
+        assert_eq!(
+            client.sender_key().as_slice(),
+            hex("af2a1300a5e95788b356336eeecd2b92")
+        );
+        assert_eq!(
+            client.recipient_key().as_slice(),
+            hex("e39a0c7c77b43f03b4b39ab9a268699f")
+        );
+        assert_eq!(client.common_iv().as_slice(), hex("2ca58fb85ff1b81c0b7181b85e"));
+        assert_eq!(server.sender_key(), client.recipient_key());
+        assert_eq!(server.recipient_key(), client.sender_key());
+        assert_eq!(server.common_iv(), client.common_iv());
+        let shown = format!("{client:?} {client}");
+        assert_eq!(shown, "OSCORE context OSCORE context");
+        assert!(!shown.contains("37cbf3210017a2d3"));
+        assert!(!shown.contains("0102030405060708090a0b0c0d0e0f10"));
+        assert!(!shown.contains("af2a1300a5e95788b356336eeecd2b92"));
+
+        let path = WireOptions {
+            uri_path: Some(b"tv1".to_vec()),
+            ..WireOptions::default()
+        };
+        client.set_sender_sequence(20);
+        let c6 = client.seal_request(0x01, &path, b"").unwrap();
+        assert_eq!(c6.header.encode(), hex("19140837cbf3210017a2d3"));
+        assert_eq!(c6.ciphertext, hex("72cd7273fd331ac45cffbe55c3"));
+        let parsed = OscoreOption::parse(&hex("19140837cbf3210017a2d3")).unwrap();
+        assert_eq!(parsed.piv.as_deref(), Some(&[0x14][..]));
+        assert_eq!(parsed.kid_context.as_deref(), Some(ctx.as_slice()));
+        assert_eq!(parsed.kid.as_deref(), Some(&[][..]));
+        assert_eq!(parsed.encode(), c6.header.encode());
+        let mut request = hex("44022f8eef9bbf7a396c6f63616c686f7374");
+        request.push(0x6b);
+        request.extend_from_slice(&c6.header.encode());
+        request.push(0xff);
+        request.extend_from_slice(&c6.ciphertext);
+        assert_eq!(
+            request,
+            hex("44022f8eef9bbf7a396c6f63616c686f73746b19140837cbf3210017a2d3ff72cd7273fd331ac45cffbe55c3")
+        );
+        assert_eq!(aad_array(&[], &hex("14")), hex("8501810a40411440"));
+        let wrapped = aad_bytes(&[], &hex("14"));
+        assert!(!wrapped.windows(ctx.len()).any(|window| window == ctx.as_slice()));
+
+        let opened = server.open_request(&c6.header, &c6.ciphertext).unwrap();
+        assert_eq!(opened.plaintext, hex("01b3747631"));
+
+        let mut other =
+            OscoreContext::with_id_context(&secret(), &salt(), &[0x01], &[], &hex("0011223344556677"))
+                .unwrap();
+        assert_eq!(
+            other
+                .open_request(&c6.header, &[0x00])
+                .unwrap_err()
+                .to_string(),
+            "OSCORE ID Context does not match"
+        );
+
+        let mut bare = OscoreContext::new(&secret(), &salt(), &[0x01], &[]).unwrap();
+        assert_eq!(
+            bare.open_request(&c6.header, &c6.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE ID Context does not match"
+        );
+        let foreign = OscoreOption {
+            piv: Some(hex("14")),
+            kid: Some(vec![0x02]),
+            kid_context: None,
+        };
+        assert_eq!(
+            bare.open_request(&foreign, &c6.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE kid does not match"
+        );
+        let mut plain = OscoreContext::new(&secret(), &salt(), &[], &[0x01]).unwrap();
+        plain.set_sender_sequence(20);
+        let later = plain.seal_request(0x01, &path, b"").unwrap();
+        assert_eq!(later.header.encode(), hex("0914"));
+        assert_eq!(later.ciphertext, hex("612f1092f1776f1c1668b3825e"));
+        let opened_later = bare.open_request(&later.header, &later.ciphertext).unwrap();
+        assert_eq!(opened_later.plaintext, hex("01b3747631"));
+        assert_eq!(
+            bare.open_request(&later.header, &later.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE replay"
+        );
     }
 }
 

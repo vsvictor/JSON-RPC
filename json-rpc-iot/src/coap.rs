@@ -3,8 +3,8 @@
 //! Known options are OSCORE, Observe, Uri-Path, Content-Format, Block1,
 //! Block2, Echo, and Request-Tag.
 //! OSCORE is option 9. A second option 9, a reserved flag, a Partial IV
-//! longer than 5 bytes, a kid context, a truncated value, or option 9
-//! without a payload rejects the packet. An empty value is the response
+//! longer than 5 bytes, a kid context whose length byte is missing or zero,
+//! a truncated value, or option 9 without a payload rejects the packet. An empty value is the response
 //! that reuses the request nonce.
 //! An even unknown option is skipped. An odd unknown option is rejected.
 //! Echo is option 252 and is 1 to 40 bytes. Request-Tag is option 292 and
@@ -49,10 +49,13 @@ const MAX_BLOCK_PARTS: usize = 16_384;
 
 /// OSCORE option 9. `piv` is absent when `n` is 0. `kid` is absent when the
 /// kid flag is clear; `Some` of an empty vector is a present empty kid.
+/// `kid_context` is absent when flag `h` is clear. An empty context is not
+/// encoded and is not read from the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OscoreOption {
     pub piv: Option<Vec<u8>>,
     pub kid: Option<Vec<u8>>,
+    pub kid_context: Option<Vec<u8>>,
 }
 
 /// Kid and Partial IV of an OSCORE request, kept for the response AAD.
@@ -69,13 +72,14 @@ impl OscoreOption {
             return Ok(Self {
                 piv: None,
                 kid: None,
+                kid_context: None,
             });
         }
         if value.len() > 255 {
             return Err(TransportError::new("CoAP option truncated"));
         }
         let flags = value[0];
-        if flags & 0b1110_0000 != 0 || flags & 0b0001_0000 != 0 {
+        if flags & 0b1110_0000 != 0 {
             return Err(TransportError::new("CoAP option truncated"));
         }
         let n = usize::from(flags & 0b0000_0111);
@@ -87,38 +91,72 @@ impl OscoreOption {
         } else {
             Some(value[1..1 + n].to_vec())
         };
-        let kid_flag = flags & 0b0000_1000 != 0;
-        if !kid_flag && value.len() != 1 + n {
-            return Err(TransportError::new("CoAP option truncated"));
-        }
-        let kid = if kid_flag {
-            Some(value[1 + n..].to_vec())
+        let mut cursor = 1 + n;
+        let kid_context = if flags & 0b0001_0000 != 0 {
+            if cursor >= value.len() {
+                return Err(TransportError::new("CoAP option truncated"));
+            }
+            let s = usize::from(value[cursor]);
+            cursor += 1;
+            let Some(end) = cursor.checked_add(s) else {
+                return Err(TransportError::new("CoAP option truncated"));
+            };
+            if s == 0 || end > value.len() {
+                return Err(TransportError::new("CoAP option truncated"));
+            }
+            let context = value[cursor..end].to_vec();
+            cursor = end;
+            Some(context)
         } else {
             None
         };
-        Ok(Self { piv, kid })
+        let kid_flag = flags & 0b0000_1000 != 0;
+        if !kid_flag && cursor != value.len() {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        let kid = if kid_flag {
+            Some(value[cursor..].to_vec())
+        } else {
+            None
+        };
+        Ok(Self {
+            piv,
+            kid,
+            kid_context,
+        })
     }
 
     /// Writes the value. All flags clear is an empty value, not a zero flag byte.
+    /// An empty kid context does not set flag `h`.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let n = self.piv.as_ref().map(|piv| piv.len()).unwrap_or(0);
-        if n == 0 && self.kid.is_none() {
+        let kid_context = self
+            .kid_context
+            .as_ref()
+            .filter(|context| !context.is_empty());
+        if n == 0 && self.kid.is_none() && kid_context.is_none() {
             return Vec::new();
         }
         let mut flags = u8::try_from(n).unwrap_or(0);
-        let mut out = Vec::with_capacity(1 + n + self.kid.as_ref().map(|kid| kid.len()).unwrap_or(0));
-        if let Some(kid) = &self.kid {
+        if self.kid.is_some() {
             flags |= 0b0000_1000;
-            out.push(flags);
-            if let Some(piv) = &self.piv {
-                out.extend_from_slice(piv);
-            }
-            out.extend_from_slice(kid);
-            return out;
         }
+        if kid_context.is_some() {
+            flags |= 0b0001_0000;
+        }
+        let context_len = kid_context.map(|context| 1 + context.len()).unwrap_or(0);
+        let kid_len = self.kid.as_ref().map(|kid| kid.len()).unwrap_or(0);
+        let mut out = Vec::with_capacity(1 + n + context_len + kid_len);
         out.push(flags);
         if let Some(piv) = &self.piv {
             out.extend_from_slice(piv);
+        }
+        if let Some(context) = kid_context {
+            out.push(u8::try_from(context.len()).unwrap_or(0));
+            out.extend_from_slice(context);
+        }
+        if let Some(kid) = &self.kid {
+            out.extend_from_slice(kid);
         }
         out
     }
