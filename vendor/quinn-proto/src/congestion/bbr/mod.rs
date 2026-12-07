@@ -938,6 +938,41 @@ fn max_bound(saved: Option<u64>, current: Option<u64>) -> Option<u64> {
     }
 }
 
+/// `limit * numerator / 100`, truncated. The product is a `u128`.
+fn percent(limit: u64, numerator: u64) -> u64 {
+    u64::try_from(u128::from(limit) * u128::from(numerator) / 100)
+        .expect("a percent of a u64 fits in u64")
+}
+
+/// Headroom `max(SMSS, limit * 15 / 100)`. A missing limit stays missing.
+fn headroom(limit: Option<u64>, smss: u64) -> Option<u64> {
+    let limit = limit?;
+    Some(smss.max(percent(limit, 15)))
+}
+
+/// CRUISE ceiling `limit * 85 / 100`. A missing limit stays missing, not `u64::MAX`.
+/// This does not subtract headroom and does not apply `MinPipeCwnd`.
+fn cruise_ceiling(limit: Option<u64>) -> Option<u64> {
+    Some(percent(limit?, 85))
+}
+
+/// True when `inflight` is at most `bdp` and, when a ceiling is present, at most that ceiling.
+/// A missing ceiling skips that check. It is not compared with `u64::MAX`.
+fn time_to_cruise(inflight: u64, ceiling: Option<u64>, bdp: u64) -> bool {
+    if inflight > bdp {
+        return false;
+    }
+    match ceiling {
+        None => true,
+        Some(ceiling) => inflight <= ceiling,
+    }
+}
+
+/// True on loss, or when the elapsed time has reached the bound.
+fn time_to_go_down(loss: bool, elapsed: u64, bound: u64) -> bool {
+    loss || elapsed >= bound
+}
+
 // The gain used for the STARTUP, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 // The newly derived CWND gain for STARTUP, 2.
@@ -960,9 +995,10 @@ mod tests {
 
     use super::{
         Bbr, BbrConfig, Controller, InflightLongterm, ProbeBwPhase, ProbeBwStep, UndoLabel,
-        UndoState, ack_frequency_increment, advance_probe_bw, inflight_shortterm, offload_budget,
-        probe_bw_ceiling, probe_bw_gains, probe_inflight_longterm_upward, quantization_budget,
-        raise_inflight_longterm_slope, restore_undo, save_undo, send_quantum,
+        UndoState, ack_frequency_increment, advance_probe_bw, cruise_ceiling, headroom,
+        inflight_shortterm, offload_budget, probe_bw_ceiling, probe_bw_gains,
+        probe_inflight_longterm_upward, quantization_budget, raise_inflight_longterm_slope,
+        restore_undo, save_undo, send_quantum, time_to_cruise, time_to_go_down,
     };
 
     const SMSS: u64 = 1200;
@@ -1207,5 +1243,38 @@ mod tests {
             }
         );
         assert!(restored.inflight_longterm.is_some());
+    }
+
+    #[test]
+    fn bbr_headroom_and_cruise_ceiling_use_integer_percent() {
+        assert_eq!(headroom(None, SMSS), None);
+        assert_eq!(headroom(Some(10_000), SMSS), Some(1_500));
+        assert_eq!(headroom(Some(0), SMSS), Some(1_200));
+        assert_eq!(headroom(Some(10), 1), Some(1));
+        assert_eq!(headroom(Some(u64::MAX), SMSS), Some(2_767_011_611_056_432_742));
+        assert_eq!(cruise_ceiling(None), None);
+        assert_ne!(cruise_ceiling(None), Some(u64::MAX));
+        assert_eq!(cruise_ceiling(Some(10_000)), Some(8_500));
+        assert_eq!(cruise_ceiling(Some(0)), Some(0));
+        assert_eq!(cruise_ceiling(Some(10)), Some(8));
+        assert_eq!(
+            cruise_ceiling(Some(u64::MAX)),
+            Some(15_679_732_462_653_118_872)
+        );
+    }
+
+    #[test]
+    fn bbr_time_to_cruise_and_time_to_go_down_use_the_given_numbers() {
+        assert!(time_to_cruise(7_999, Some(8_500), 8_000));
+        assert!(time_to_cruise(8_000, Some(8_500), 8_000));
+        assert!(!time_to_cruise(8_001, Some(8_500), 8_000));
+        assert!(time_to_cruise(8_500, Some(8_500), 9_000));
+        assert!(!time_to_cruise(8_501, Some(8_500), 9_000));
+        assert!(time_to_cruise(100, None, 100));
+        assert!(!time_to_cruise(101, None, 100));
+        assert!(time_to_cruise(1, None, 100));
+        assert!(time_to_go_down(true, 0, 1_000_000));
+        assert!(time_to_go_down(false, 1_000_000, 1_000_000));
+        assert!(!time_to_go_down(false, 999_999, 1_000_000));
     }
 }
