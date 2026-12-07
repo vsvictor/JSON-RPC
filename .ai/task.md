@@ -2,7 +2,84 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Крок 24 плану `.ai/plane_iot.md` не відкритий. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 24 плану `.ai/plane_iot.md`. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 24 плану `.ai/plane_iot.md`. Журнали хоста
+
+Відкрито. Кроку 24 плану `.ai/plane_other.md` немає. Кроку 24 плану після `.ai/plane_other.md` немає. Кроки 1–23 плану `.ai/plane_iot.md` прийняті і не переробляються. Доопрацювання кроку 8 прийняте і не переробляється. Доопрацювання кроку 23 прийняте і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1–9 плану після `.ai/plane_other.md` не переробляти. Банер MQTT, фікстура і `json-rpc-tcp/src/profile.rs` цим пунктом не чіпаються. Новий фіксований порт не відкривається. Новий прогін не починається.
+
+Норма імен сокета — RFC 6458 для SCTP, RFC 3828 для UDP-Lite, RFC 4340 для DCCP. SRT окремого RFC не має. Клітинка не піднімається. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. `RFCS.md` у diff немає.
+
+Хост цього рядка — `api.mobilespace.app`. Його вже називає прийнятий журнал `tools/phase-13-linux.txt`: `Linux 6.8.0-136-generic x86_64, api.mobilespace.app`. Окремого хоста в запиті кроку немає. Інший хост не чіпається. Хост `149.5.209.27` не чіпається. З цього файлу `cargo`, `ssh` і сокет не запускаються.
+
+### Суть
+
+Чотири нові файли коротко переносять уже зроблений прогін. Три з них цитують успішний сокет Linux з `tools/phase-13-linux.txt`. Четвертий каже, що на цьому хості рядка SRT немає, а зелений `srt-live-transmit` проходженням на пристрої не є.
+
+### Що змінюється
+
+Лише чотири нові файли:
+
+- `tools/plane-iot-24-sctp.txt`
+- `tools/plane-iot-24-udplite.txt`
+- `tools/plane-iot-24-dccp.txt`
+- `tools/plane-iot-24-srt.txt`
+
+Кожен має щонайбільше 40 рядків. Це не сирий лог. ANSI-кодів немає. Рядка `149.5.209.27` немає. Рядка `json-rpc-mqtt-fixture` немає. Рядків `chown` немає.
+
+`tools/plane-iot-24-sctp.txt` називає хост `api.mobilespace.app` і цитує з `tools/phase-13-linux.txt` дослівно:
+
+`sctp 127.0.0.1:40091`
+
+`["ok"]`
+
+`ws-sctp 127.0.0.1:37858`
+
+`cargo test --locked -p json-rpc --test sctp_stream`
+
+Файл також цитує, що цей тест завершився кодом 0 і що шлях живий, включно з PeelOff і Shared. Останнє речення: `Цей журнал клітинку не піднімає. Проходженням macOS, Windows чи armeabi-v7a він не є.`
+
+`tools/plane-iot-24-udplite.txt` називає той самий хост і цитує дослівно:
+
+`udplite 127.0.0.1:58298`
+
+`ws-udplite 127.0.0.1:43497`
+
+`cargo test --locked -p json-rpc --test dialects_on_datagram`
+
+Файл цитує, що цей тест завершився кодом 0 і що рядків skip для udplite і ws-udplite немає. Після рядка сокета в джерелі стоїть `["ok"]`. Останнє речення те саме, що у файлі SCTP.
+
+`tools/plane-iot-24-dccp.txt` називає той самий хост і цитує дослівно:
+
+`dccp 127.0.0.1:40781`
+
+`ws-dccp 127.0.0.1:33833`
+
+`cargo test --locked -p json-rpc --test dialects_on_datagram`
+
+Файл цитує, що цей тест завершився кодом 0 і що рядків skip для dccp і ws-dccp немає. Після рядка сокета в джерелі стоїть `["ok"]`. Останнє речення те саме, що у файлі SCTP.
+
+`tools/plane-iot-24-srt.txt` називає той самий хост і каже, що `tools/phase-13-linux.txt` рядка сокета SRT не містить. Команду він цитує з уже прийнятого `tools/plan-after-9-srt.txt`: `SRT_LIVE_TRANSMIT: /usr/bin/srt-live-transmit` і прогін `47695644546`. Файл каже, що цей прогін не є хостом `api.mobilespace.app`. Рядка `["ok"]` у файлі SRT немає. Рядка, що починається з `srt `, немає. Останнє речення: `Проходженням SRT на пристрої цей журнал не є.`
+
+Job `check` прогону `47695644531` лишається червоним. Успіх `libsrt` успіхом `check` не є. Ці чотири файли той прогін зеленим не називають.
+
+### Свідок
+
+`wc -l tools/plane-iot-24-sctp.txt tools/plane-iot-24-udplite.txt tools/plane-iot-24-dccp.txt tools/plane-iot-24-srt.txt`
+
+Кожне число не більше 40.
+
+`git diff --exit-code -- tools/phase-13-abi.txt tools/phase-13-linux.txt tools/phase-13-fuzz.txt tools/plane-other-13-armv7.txt tools/plan-after-9-srt.txt tools/plan-after-9-windows.txt tools/plan-after-9-brokers.txt tools/plan-after-9-fuzz.txt`
+
+`python3 tools/check-architecture.py`
+
+`git diff --stat` продукту показує лише ці чотири нові файли. Крейтів лишається 20. Локальний macOS зеленим CI не є. Проходженням UDP-Lite, DCCP, SRT і SCTP цей локальний прогін не є: нові файли лише цитують уже записаний журнал.
+
+### Заборона
+
+Кроку 25 немає. `tools/phase-13-abi.txt`, `tools/phase-13-linux.txt`, `tools/phase-13-fuzz.txt`, `tools/plane-other-13-armv7.txt`, `tools/plan-after-9-srt.txt`, `tools/plan-after-9-windows.txt`, `tools/plan-after-9-brokers.txt` і `tools/plan-after-9-fuzz.txt` лишаються байт у байт. Новий прогін не вигадується. Хост `149.5.209.27` не чіпається. `RFCS.md` не змінюється. Клітинка не отримує «відповідає». Зелений `srt-live-transmit` `47695644546` проходженням на пристрої не називається. Крос-збірка `armeabi-v7a` проходженням SCTP не називається. Job `check` прогону `47695644531` зеленим не пишеться.
+
+Не чіпати `profile.rs`, `mqtt.rs`, `amqp.rs`, `amqp1.rs`, `sdp.rs`, `coap_udp.rs`, `oscore.rs`, `bbr/mod.rs`, `brokers.yml`, `compose.yaml`, `Cargo.toml`, `Cargo.lock`, `json-rpc-quic/`, `json-rpc-tcp/`. Крейтів лишається 20. Діалект лишається `"4.0"`. `full` лишається `["mqtt", "amqp", "srt"]`.
 
 ## Доопрацювання кроку 23 плану `.ai/plane_iot.md`. `szx` 4 лишається тишею
 
