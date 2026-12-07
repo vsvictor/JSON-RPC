@@ -19,7 +19,9 @@
 //! `0x28` and target `0x29` addresses, str8 or null `0x40`, after name,
 //! handle, role, and two null settle modes. A list that does not fit in
 //! list8 is list32 `0xd0`. A string that does not fit in str8 is str32
-//! `0xb1`. The WebSocket
+//! `0xb1`. One attach may carry one unsettled map8 `0xc1` after four nulls.
+//! Declare `0x31` and discharge `0x32` each carry one transaction name. The
+//! WebSocket
 //! variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
@@ -52,9 +54,10 @@ mod mqtt;
 pub use amqp::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
 #[cfg(feature = "amqp1")]
 pub use amqp1::{
-    Amqp1Role, encode_amqp1_attach, encode_amqp1_attach_addresses, encode_amqp1_begin,
-    encode_amqp1_close, encode_amqp1_detach,
-    encode_amqp1_disposition, encode_amqp1_end, encode_amqp1_flow, encode_amqp1_header,
+    Amqp1Role, encode_amqp1_attach, encode_amqp1_attach_addresses, encode_amqp1_attach_unsettled,
+    encode_amqp1_begin, encode_amqp1_close, encode_amqp1_declare, encode_amqp1_detach,
+    encode_amqp1_discharge, encode_amqp1_disposition, encode_amqp1_end, encode_amqp1_flow,
+    encode_amqp1_header,
     encode_amqp1_open, encode_amqp1_transfer, encode_amqp1_transfer_data,
 };
 pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
