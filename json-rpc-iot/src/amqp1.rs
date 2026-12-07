@@ -352,6 +352,99 @@ pub fn encode_amqp1_close(channel: u16) -> Result<Vec<u8>, TransportError> {
     frame(channel, 0x18, 0, &[])
 }
 
+/// SASL protocol header `AMQP` 3 1 0 0. Protocol id 2 is not written.
+///
+/// [`encode_amqp1_header`] stays protocol id 0. This function does not open
+/// a socket.
+pub fn encode_amqp1_sasl_header() -> [u8; 8] {
+    *b"AMQP\x03\x01\x00\x00"
+}
+
+/// SASL mechanisms with one symbol. The frame type is `0x01` and the channel is 0.
+///
+/// The performative code is `0x40`. A second mechanism and an array are not
+/// written. This function does not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL mechanism is empty` when `mechanism` is
+/// empty, `AMQP SASL mechanism is rejected` when it contains a zero byte or a
+/// byte at or above `0x80`, and `AMQP frame is too long` when the frame size
+/// or the list32 size does not fit in a `u32`. The error text does not include
+/// the mechanism.
+pub fn encode_amqp1_sasl_mechanisms(mechanism: &str) -> Result<Vec<u8>, TransportError> {
+    encode_sasl_symbol(0x40, mechanism)
+}
+
+/// SASL init with one mechanism symbol. `initial-response` and `hostname` stay absent.
+///
+/// The performative code is `0x41`. The frame type is `0x01` and the channel
+/// is 0. This function does not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL mechanism is empty` when `mechanism` is
+/// empty, `AMQP SASL mechanism is rejected` when it contains a zero byte or a
+/// byte at or above `0x80`, and `AMQP frame is too long` when the frame size
+/// or the list32 size does not fit in a `u32`. The error text does not include
+/// the mechanism.
+pub fn encode_amqp1_sasl_init(mechanism: &str) -> Result<Vec<u8>, TransportError> {
+    encode_sasl_symbol(0x41, mechanism)
+}
+
+/// SASL challenge. An empty slice is vbin8 `0xa0 0x00`.
+///
+/// The performative code is `0x42`. A value of 256 bytes is vbin32 `0xb0`.
+/// The frame type is `0x01` and the channel is 0. This function does not open
+/// a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the frame size or the
+/// list32 size does not fit in a `u32`. The error text does not include the
+/// challenge.
+pub fn encode_amqp1_sasl_challenge(challenge: &[u8]) -> Result<Vec<u8>, TransportError> {
+    encode_sasl_binary(0x42, challenge)
+}
+
+/// SASL response. An empty slice is vbin8 `0xa0 0x00`.
+///
+/// The performative code is `0x43`. A value of 256 bytes is vbin32 `0xb0`.
+/// The frame type is `0x01` and the channel is 0. This function does not open
+/// a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the frame size or the
+/// list32 size does not fit in a `u32`. The error text does not include the
+/// response.
+pub fn encode_amqp1_sasl_response(response: &[u8]) -> Result<Vec<u8>, TransportError> {
+    encode_sasl_binary(0x43, response)
+}
+
+/// SASL outcome with one ubyte code. `additional-data` stays absent.
+///
+/// The performative code is `0x44`. The codes are `0` ok, `1` auth, `2` sys,
+/// `3` sys-perm, and `4` sys-temp. The code is ubyte `0x50`, not uint0
+/// `0x43`. The frame type is `0x01` and the channel is 0. This function does
+/// not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL outcome is empty` when `code` is absent,
+/// `AMQP SASL outcome is rejected` when `code` is above 4, and `AMQP frame is
+/// too long` when the frame size or the list32 size does not fit in a `u32`.
+/// The error text does not include the code.
+pub fn encode_amqp1_sasl_outcome(code: Option<u8>) -> Result<Vec<u8>, TransportError> {
+    let Some(code) = code else {
+        return Err(TransportError::new("AMQP SASL outcome is empty"));
+    };
+    if code > 4 {
+        return Err(TransportError::new("AMQP SASL outcome is rejected"));
+    }
+    sasl_frame(0x44, 1, &[0x50, code])
+}
+
 fn reject_text(text: &str, empty: &str, nul: &str) -> Result<(), TransportError> {
     if text.is_empty() {
         return Err(TransportError::new(empty));
@@ -479,6 +572,95 @@ fn push_list(out: &mut Vec<u8>, count: u8, elements: &[u8]) -> Result<(), Transp
     out.extend_from_slice(&u32::from(count).to_be_bytes());
     out.extend_from_slice(elements);
     Ok(())
+}
+
+fn reject_mechanism(name: &str) -> Result<(), TransportError> {
+    if name.is_empty() {
+        return Err(TransportError::new("AMQP SASL mechanism is empty"));
+    }
+    if name.bytes().any(|byte| byte == 0 || byte >= 0x80) {
+        return Err(TransportError::new("AMQP SASL mechanism is rejected"));
+    }
+    Ok(())
+}
+
+fn encode_sasl_symbol(code: u8, mechanism: &str) -> Result<Vec<u8>, TransportError> {
+    reject_mechanism(mechanism)?;
+    let mut elements = Vec::new();
+    push_symbol(&mut elements, mechanism)?;
+    sasl_frame(code, 1, &elements)
+}
+
+fn encode_sasl_binary(code: u8, bytes: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    push_binary(&mut elements, bytes)?;
+    sasl_frame(code, 1, &elements)
+}
+
+/// One sym8 or sym32. An empty name and a non-ASCII byte are already rejected.
+fn push_symbol(out: &mut Vec<u8>, text: &str) -> Result<(), TransportError> {
+    let bytes = text.as_bytes();
+    if bytes.len() <= 255 {
+        out.push(0xa3);
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+        return Ok(());
+    }
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    out.push(0xb3);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// One vbin8 or vbin32. An empty slice is `0xa0 0x00`.
+fn push_binary(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), TransportError> {
+    if bytes.len() <= 255 {
+        out.push(0xa0);
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+        return Ok(());
+    }
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    out.push(0xb0);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// SASL frame: doff 2, type `0x01`, channel 0. This does not call [`frame`].
+fn sasl_frame(code: u8, count: u8, elements: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let narrow = match elements.len().checked_add(1) {
+        Some(body) => u8::try_from(body).is_ok(),
+        None => false,
+    };
+    let overhead = if narrow { 14 } else { 20 };
+    let Some(frame_len) = elements.len().checked_add(overhead) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(size) = u32::try_from(frame_len) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    if !narrow {
+        let Some(list_body) = elements.len().checked_add(4) else {
+            return Err(TransportError::new("AMQP frame is too long"));
+        };
+        if u32::try_from(list_body).is_err() {
+            return Err(TransportError::new("AMQP frame is too long"));
+        }
+    }
+    let mut out = Vec::with_capacity(frame_len);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.push(2);
+    out.push(1);
+    out.extend_from_slice(&[0x00, 0x00]);
+    out.extend_from_slice(&[0x00, 0x53, code]);
+    push_list(&mut out, count, elements)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1096,5 +1278,216 @@ mod tests {
         );
         let close = encode_amqp1_close(0).unwrap();
         assert_eq!(&close[close.len() - 3..], &[0xc0, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn amqp1_sasl_frame_matches_the_vectors() {
+        let sasl = encode_amqp1_sasl_header();
+        assert_eq!(sasl, [0x41, 0x4d, 0x51, 0x50, 0x03, 0x01, 0x00, 0x00]);
+        assert_eq!(&sasl[5..], &[0x01, 0x00, 0x00]);
+        assert_ne!(sasl[4], 0x02);
+        assert_eq!(
+            encode_amqp1_header(),
+            [0x41, 0x4d, 0x51, 0x50, 0x00, 0x01, 0x00, 0x00]
+        );
+        let mechanisms = encode_amqp1_sasl_mechanisms("PLAIN").unwrap();
+        assert_eq!(
+            mechanisms,
+            [
+                0x00, 0x00, 0x00, 0x15, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x40, 0xc0, 0x08, 0x01,
+                0xa3, 0x05, 0x50, 0x4c, 0x41, 0x49, 0x4e,
+            ]
+        );
+        assert!(!mechanisms.contains(&0xe0));
+        assert!(!mechanisms.contains(&0xf0));
+        assert_eq!(mechanisms[5], 0x01);
+        assert_eq!(&mechanisms[6..8], &[0x00, 0x00]);
+        let init = encode_amqp1_sasl_init("PLAIN").unwrap();
+        assert_eq!(
+            init,
+            [
+                0x00, 0x00, 0x00, 0x15, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x41, 0xc0, 0x08, 0x01,
+                0xa3, 0x05, 0x50, 0x4c, 0x41, 0x49, 0x4e,
+            ]
+        );
+        assert!(!init.contains(&0xe0));
+        assert!(!init.contains(&0xf0));
+        let init_sym8 = encode_amqp1_sasl_init(&"a".repeat(255)).unwrap();
+        assert_span(
+            &init_sym8,
+            &[
+                0x00, 0x00, 0x01, 0x15, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x41, 0xd0, 0x00, 0x00,
+                0x01, 0x05, 0x00, 0x00, 0x00, 0x01, 0xa3, 0xff,
+            ],
+            0x61,
+            255,
+            &[],
+        );
+        assert_eq!(init_sym8.len(), 277);
+        let init_sym32 = encode_amqp1_sasl_init(&"a".repeat(256)).unwrap();
+        assert_span(
+            &init_sym32,
+            &[
+                0x00, 0x00, 0x01, 0x19, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x41, 0xd0, 0x00, 0x00,
+                0x01, 0x09, 0x00, 0x00, 0x00, 0x01, 0xb3, 0x00, 0x00, 0x01, 0x00,
+            ],
+            0x61,
+            256,
+            &[],
+        );
+        assert_eq!(init_sym32.len(), 281);
+        assert!(!init_sym32.contains(&0xb1));
+        let mut mechanisms_sym32 = init_sym32;
+        mechanisms_sym32[10] = 0x40;
+        assert_eq!(
+            encode_amqp1_sasl_mechanisms(&"a".repeat(256)).unwrap(),
+            mechanisms_sym32
+        );
+        assert_eq!(
+            encode_amqp1_sasl_challenge(&[]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x10, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x42, 0xc0, 0x03, 0x01,
+                0xa0, 0x00,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_sasl_challenge(&[0x01]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x11, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x42, 0xc0, 0x04, 0x01,
+                0xa0, 0x01, 0x01,
+            ]
+        );
+        let zero = encode_amqp1_sasl_challenge(&[0x00]).unwrap();
+        assert_eq!(&zero[zero.len() - 3..], &[0xa0, 0x01, 0x00]);
+        assert_eq!(
+            encode_amqp1_sasl_response(&[0x01]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x11, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x43, 0xc0, 0x04, 0x01,
+                0xa0, 0x01, 0x01,
+            ]
+        );
+        let challenge_vbin8 = encode_amqp1_sasl_challenge(&vec![0x61; 255]).unwrap();
+        assert_span(
+            &challenge_vbin8,
+            &[
+                0x00, 0x00, 0x01, 0x15, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x42, 0xd0, 0x00, 0x00,
+                0x01, 0x05, 0x00, 0x00, 0x00, 0x01, 0xa0, 0xff,
+            ],
+            0x61,
+            255,
+            &[],
+        );
+        assert_eq!(challenge_vbin8.len(), 277);
+        let challenge_vbin32 = encode_amqp1_sasl_challenge(&vec![0x61; 256]).unwrap();
+        assert_span(
+            &challenge_vbin32,
+            &[
+                0x00, 0x00, 0x01, 0x19, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x42, 0xd0, 0x00, 0x00,
+                0x01, 0x09, 0x00, 0x00, 0x00, 0x01, 0xb0, 0x00, 0x00, 0x01, 0x00,
+            ],
+            0x61,
+            256,
+            &[],
+        );
+        assert_eq!(challenge_vbin32.len(), 281);
+        assert!(challenge_vbin32.contains(&0xb0));
+        let mut response_vbin32 = challenge_vbin32;
+        response_vbin32[10] = 0x43;
+        assert_eq!(
+            encode_amqp1_sasl_response(&vec![0x61; 256]).unwrap(),
+            response_vbin32
+        );
+        let outcome = encode_amqp1_sasl_outcome(Some(0)).unwrap();
+        assert_eq!(
+            outcome,
+            [
+                0x00, 0x00, 0x00, 0x10, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x44, 0xc0, 0x03, 0x01,
+                0x50, 0x00,
+            ]
+        );
+        assert!(!outcome.contains(&0x43));
+        for code in 1u8..=4 {
+            let frame = encode_amqp1_sasl_outcome(Some(code)).unwrap();
+            assert_eq!(&frame[frame.len() - 2..], &[0x50, code]);
+            assert!(!frame.contains(&0x43));
+            assert_eq!(frame[5], 0x01);
+            assert_eq!(&frame[6..8], &[0x00, 0x00]);
+        }
+        let open = encode_amqp1_open("rpc").unwrap();
+        assert_eq!(open[5], 0x00);
+        let attach = encode_amqp1_attach(0, "rpc", 0, Amqp1Role::Sender).unwrap();
+        assert_eq!(attach[5], 0x00);
+        assert_eq!(
+            encode_amqp1_declare(0, "tx").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x12, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x31, 0xc0, 0x05, 0x01,
+                0xa1, 0x02, 0x74, 0x78,
+            ]
+        );
+        let close = encode_amqp1_close(0).unwrap();
+        assert_eq!(&close[close.len() - 3..], &[0xc0, 0x01, 0x00]);
+        assert_eq!(close[5], 0x00);
+        let end = encode_amqp1_end(0).unwrap();
+        assert_eq!(end[5], 0x00);
+        let transfer = encode_amqp1_transfer_data(0, 0, b"{}").unwrap();
+        assert_eq!(transfer[5], 0x00);
+        assert!(!transfer.contains(&0xb0));
+        assert_eq!(
+            &transfer[transfer.len() - 7..],
+            &[0x75, 0x00, 0x00, 0x00, 0x02, 0x7b, 0x7d]
+        );
+    }
+
+    #[test]
+    fn amqp1_sasl_mechanism_and_outcome_are_rejected() {
+        assert_eq!(
+            encode_amqp1_sasl_mechanisms("").unwrap_err().to_string(),
+            "AMQP SASL mechanism is empty"
+        );
+        assert_eq!(
+            encode_amqp1_sasl_init("").unwrap_err().to_string(),
+            "AMQP SASL mechanism is empty"
+        );
+        let name = "zz\0yy";
+        let nul = encode_amqp1_sasl_mechanisms(name).unwrap_err();
+        assert_eq!(nul.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("zz"));
+        assert!(!nul.to_string().contains("yy"));
+        let init_name = "ab\0cd";
+        let init_nul = encode_amqp1_sasl_init(init_name).unwrap_err();
+        assert_eq!(init_nul.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!init_nul.to_string().contains('\0'));
+        assert!(!init_nul.to_string().contains("ab"));
+        assert!(!init_nul.to_string().contains("cd"));
+        let high = encode_amqp1_sasl_mechanisms("\u{80}").unwrap_err();
+        assert_eq!(high.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!high.to_string().contains('\u{80}'));
+        let init_high = encode_amqp1_sasl_init("qq\u{80}").unwrap_err();
+        assert_eq!(init_high.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!init_high.to_string().contains("qq"));
+        assert!(!init_high.to_string().contains('\u{80}'));
+        let wide_high = "\u{e9}".repeat(128);
+        let before_width = encode_amqp1_sasl_mechanisms(&wide_high).unwrap_err();
+        assert_eq!(
+            before_width.to_string(),
+            "AMQP SASL mechanism is rejected"
+        );
+        assert!(!before_width.to_string().contains('\u{e9}'));
+        let init_before_width = encode_amqp1_sasl_init(&wide_high).unwrap_err();
+        assert_eq!(
+            init_before_width.to_string(),
+            "AMQP SASL mechanism is rejected"
+        );
+        assert_eq!(
+            encode_amqp1_sasl_outcome(None).unwrap_err().to_string(),
+            "AMQP SASL outcome is empty"
+        );
+        let five = encode_amqp1_sasl_outcome(Some(5)).unwrap_err();
+        assert_eq!(five.to_string(), "AMQP SASL outcome is rejected");
+        assert!(!five.to_string().contains('5'));
+        let upper = encode_amqp1_sasl_outcome(Some(255)).unwrap_err();
+        assert_eq!(upper.to_string(), "AMQP SASL outcome is rejected");
+        assert!(!upper.to_string().contains("255"));
     }
 }

@@ -21,6 +21,8 @@
 //! list8 is list32 `0xd0`. A string that does not fit in str8 is str32
 //! `0xb1`. One attach may carry one unsettled map8 `0xc1` after four nulls.
 //! Declare `0x31` and discharge `0x32` each carry one transaction name. The
+//! SASL header uses protocol id 3. Mechanisms `0x40`, init `0x41`, challenge
+//! `0x42`, response `0x43`, and outcome `0x44` use frame type `0x01`. The
 //! WebSocket
 //! variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
@@ -58,7 +60,9 @@ pub use amqp1::{
     encode_amqp1_begin, encode_amqp1_close, encode_amqp1_declare, encode_amqp1_detach,
     encode_amqp1_discharge, encode_amqp1_disposition, encode_amqp1_end, encode_amqp1_flow,
     encode_amqp1_header,
-    encode_amqp1_open, encode_amqp1_transfer, encode_amqp1_transfer_data,
+    encode_amqp1_open, encode_amqp1_sasl_challenge, encode_amqp1_sasl_header,
+    encode_amqp1_sasl_init, encode_amqp1_sasl_mechanisms, encode_amqp1_sasl_outcome,
+    encode_amqp1_sasl_response, encode_amqp1_transfer, encode_amqp1_transfer_data,
 };
 pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
 pub use coap_dtls::CoapDtlsSession;
