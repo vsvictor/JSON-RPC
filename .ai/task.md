@@ -2,7 +2,77 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроки 18–24 плану `.ai/plane_iot.md` не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 18 плану `.ai/plane_iot.md`. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроки 19–24 плану `.ai/plane_iot.md` не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 18 плану `.ai/plane_iot.md`. Шлях пакета і чотири фази
+
+Відкрито. Кроку 18 плану `.ai/plane_other.md` немає. Кроку 18 плану після `.ai/plane_other.md` немає. Кроки 1–17 плану `.ai/plane_iot.md` прийняті і не переробляються. Доопрацювання кроку 8 прийняте і не переробляється. Кроки 19–24 плану `.ai/plane_iot.md` не відкривати. Кроки 1–9 плану після `.ai/plane_other.md` не переробляти. Банер MQTT, фікстура і `json-rpc-tcp/src/profile.rs` цим пунктом не чіпаються. Сокет не відкривається.
+
+Норма — `draft-ietf-ccwg-bbr-07`, Experimental, опублікована 2026-11-02, спливає 2027-05-06, §5.3.3.9. Це не RFC. Клітинка лишається «немає RFC». Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається.
+
+Розходження, яке цей крок тримає. §5.3.3.9 читає `Now()` і сам вирішує, коли пробувати смугу. Цей крок бере вже зібраний запис чисел. Окремого часу очікування проби немає, тож `time_to_probe` на цьому шляху є `false`. Це не заміна предиката CRUISE: `time_to_cruise` лишається викликом функції кроку 17. Зашитий `false` замість цього виклику заборонений.
+
+Друге розходження. Без запису чисел `enter_probe_bandwidth_mode` і `update_gain_cycle_phase` лишаються циклом `K_PACING_GAIN`. Чотири фази на цей цикл не накладаються.
+
+### Суть
+
+Коли запис чисел поданий, вхід у ProbeBW на одному кроці ставить DOWN і одразу може перейти в CRUISE, якщо `time_to_cruise` істинний. Тоді pacing є `1.0`, не `0.90`. Коли предикат хибний через самі числа, фаза лишається DOWN і pacing є `0.90`. Свіжий контролер лишається Startup. Вікно при cwnd 100 лишається `4800`. `QuicProfile::default` лишається `bbr: false` і `ack_frequency: false`.
+
+### Що змінюється
+
+`vendor/quinn-proto/src/congestion/bbr/mod.rs` і одне речення рядка BBR у `RFCS.md`. `json-rpc-quic/` у diff немає. `Cargo.toml` і `Cargo.lock` у diff немає.
+
+`Mode` лишається `Startup`, `Drain`, `ProbeBw`, `ProbeRtt`. `ProbeBwPhase` лишається окремим. `K_PACING_GAIN` лишається `[1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]`. `K_DEFAULT_HIGH_GAIN` лишається `2.885`. `drain_gain` лишається `1.0 / K_DEFAULT_HIGH_GAIN`. Формули `headroom`, `cruise_ceiling`, `time_to_cruise`, `time_to_go_down`, `inflight_shortterm`, `save_undo`, `restore_undo`, `advance_probe_bw` і `probe_bw_gains` не змінюються. `window` не змінюється. `on_congestion_event` не змінюється.
+
+Новий запис `ProbeBwNumbers` має поля `inflight`, `limit`, `bdp`, `smss`, `bw_shortterm`, `short_term`, `loss`, `elapsed`, `down_bound`, `round_start`, `spurious` і `saved`. На `Bbr` з’являються `probe_bw_numbers`, `probe_bw_phase`, `stored_headroom`, `stored_short_term` і `stored_undo`. У `Bbr::new` усі п’ять є `None`. `mode` у `new` лишається `Startup`. `pacing_gain` у `new` лишається `K_DEFAULT_HIGH_GAIN`.
+
+Підпис `enter_probe_bandwidth_mode(&mut self, now: Instant)` лишається. Підпис `update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64)` лишається.
+
+Якщо `probe_bw_numbers` є `None`, обидві функції виконують нинішнє тіло. `probe_bw_phase` лишається `None`. `pacing_gain` після входу є `K_PACING_GAIN[current_cycle_offset]`.
+
+Якщо запис є `Some`, але `spurious` істинний і `saved` є `None`, числа ще не зібрані: гілка `None` лишається.
+
+Якщо запис зібраний, `enter_probe_bandwidth_mode` не читає `now` для предиката і не крутить `current_cycle_offset`. Вона робить ось що.
+
+`stored_short_term` стає `inflight_shortterm(short_term)`. `stored_headroom` стає `headroom(limit, smss)`. Якщо `spurious` і `saved` є `Some`, `stored_undo` стає результатом `restore_undo`, і стеля бере `inflight_longterm` з цього результату. Інакше стеля бере `limit`. Якщо `loss` істинний і `spurious` хибний, `stored_undo` стає `save_undo(None, bw_shortterm, stored_short_term, limit)`.
+
+`ceiling` є `cruise_ceiling` від обраної межі. `cruise` є `time_to_cruise(inflight, ceiling, bdp)`. `down` є `time_to_go_down(loss, elapsed, down_bound)`. Далі один крок:
+
+`advance_probe_bw(Enter, false, cruise, round_start, down, true)` дає DOWN. Наступний виклик `advance_probe_bw(In(DOWN), false, cruise, round_start, down, true)` дає CRUISE, коли `cruise` істинний, і DOWN, коли хибний. `probe_bw_phase` стає цим результатом. `mode` стає `ProbeBw`. `pacing_gain` стає `probe_bw_gains(phase).0 as f32 / 1000.0`.
+
+`update_gain_cycle_phase` при зібраних числах і вже наявній фазі не виконує цикл `K_PACING_GAIN`. Вона знову кличе `time_to_cruise` і `time_to_go_down` від запису і ставить фазу через `advance_probe_bw(In(поточна), false, cruise, round_start, down, true)`. `now` для цього рішення не читається.
+
+Прийняті числа. Запис із `inflight` `7_999`, `limit` `Some(10_000)`, `bdp` `8_000`, `smss` `1_200`, решта меж `None`, `loss` хибний, `elapsed` `0`, `down_bound` `1`, `round_start` хибний, `spurious` хибний, `saved` `None`. Після входу фаза CRUISE, `pacing_gain` дорівнює `1000.0 / 1000.0` і не дорівнює `900.0 / 1000.0`. `stored_headroom` є `Some(1_500)`.
+
+Той самий запис із `inflight` `8_001` дає фазу DOWN і `pacing_gain` `900.0 / 1000.0`.
+
+Запис із `inflight` `2_000`, `limit` `Some(1_000)`, `bdp` `8_000`, `smss` `1_200`, `bw_shortterm` `Some(700)`, `short_term` `Some(2_000)`, `spurious` істинний і `saved` із довгою межею `Some(10_000)` дає після `restore_undo` стелю від `10_000` і фазу CRUISE. Без відновлення стеля від `1_000` лишила б DOWN. Це і є свідок виклику кроку 16.
+
+Без запису чисел свіжий `Bbr` лишається `Startup`. Виклик входу лишає `probe_bw_phase` як `None`, а `pacing_gain` є елементом `K_PACING_GAIN` за `current_cycle_offset`.
+
+`IMMEDIATE_ACK` не з’являється. Планувальник pacing offload не з’являється. `ack_frequency_increment` цей шлях не кличе.
+
+У рядку BBR було:
+
+`Предикати беруть уже пораховані числа і годинник контролера не читають. Автомат не є повним `-07``
+
+Стало:
+
+`Предикати беруть уже пораховані числа і годинник контролера не читають. Шлях пакета бере чотири фази лише коли числа подані: вхід дає DOWN і на тому самому кроці CRUISE, якщо предикат істинний. Без чисел лишається цикл `K_PACING_GAIN`. Автомат не є повним `-07``
+
+Інші речення `RFCS.md` не змінюються.
+
+### Свідок
+
+`cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml --lib bbr_ -- --test-threads=1`
+
+`python3 tools/check-architecture.py`
+
+`--exact` не ставити. `-p quinn-proto` не писати: крейт виключений. Одинадцять уже наявних тестів `bbr_` лишаються зеленими. Нові тести покривають числа цього пункту. Локальний macOS зеленим CI не є. Проходженням UDP-Lite, DCCP, SRT і SCTP цей прогін не є.
+
+### Заборона
+
+Кроки 19–24 не відкривати. `time_to_cruise` не замінювати зашитим `false`. `window`, `on_congestion_event`, `K_PACING_GAIN`, `K_DEFAULT_HIGH_GAIN` і `drain_gain` не змінювати. `Beta` не писати. `IMMEDIATE_ACK` не слати. `json-rpc-quic/` не редагувати. `mqtt.rs`, `amqp.rs`, `amqp1.rs`, `sdp.rs`, `coap.rs`, `coap_udp.rs`, `coap_ws.rs`, `oscore.rs`, `wire.rs`, `profile.rs`, `brokers.yml`, `compose.yaml`, `Cargo.toml` і `Cargo.lock` не змінювати. `cargo fmt` на чужих файлах не запускати. Сокет не відкривати. Крейтів лишається 20. Діалект `"4.0"`. `full` лишається `["mqtt", "amqp", "srt"]`.
 
 ## Крок 17 плану `.ai/plane_iot.md`. Headroom, стеля `0.85` і числові предикати
 
