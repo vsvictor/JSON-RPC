@@ -2,7 +2,81 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроки 16–24 плану `.ai/plane_iot.md` не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 16 плану `.ai/plane_iot.md`. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроки 17–24 плану `.ai/plane_iot.md` не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 16 плану `.ai/plane_iot.md`. `inflight_shortterm` і Undo
+
+Відкрито. Це не крок 16 плану `.ai/plane_other.md`: той прийнятий, файл `NOTICE`. Кроку 16 плану після `.ai/plane_other.md` немає. Кроки 1–15 плану `.ai/plane_iot.md` прийняті і не переробляються. Доопрацювання кроку 8 прийняте і не переробляється. Кроки 17–24 плану `.ai/plane_iot.md` не відкривати. Кроки 1–9 плану після `.ai/plane_other.md` не переробляти. Банер MQTT, фікстура і `json-rpc-tcp/src/profile.rs` цим пунктом не чіпаються. Сокет не відкривається.
+
+Норма — `draft-ietf-ccwg-bbr-07`, Experimental, опублікована 2026-11-02, спливає 2027-05-06, §2.9.2 і §2.15. Це не RFC. Клітинка лишається «немає RFC». Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається.
+
+Розходження, яке цей крок тримає. §2.9.2 описує `inflight_shortterm` як коротку межу обсягу. §2.15 описує `undo_state`, `undo_bw_shortterm`, `undo_inflight_shortterm` і `undo_inflight_longterm`. §5.5.11.2 після `max` може повернути контролер у Startup або в ProbeBW_REFILL. Цей крок мітку стану повертає даними і в `Mode` її не пише. `EnterStartup` і `StartProbeBW_REFILL` не з’являються.
+
+Друге розходження. §5.2.1 початково пише поля Undo нулями. Цей крок нуль від Infinity не відрізняє підстановкою. Відсутня межа є `None`. `Some(0)` є нулем. `Some(u64::MAX)` є числом. Жодне з них не замінює `None`.
+
+Третє розходження. §5.5.10 рахує `Beta` `0.7`, `InitLowerBounds`, `LossLowerBounds` і `ResetShortTermModel`. Цей крок їх не пише. Headroom `0.15`, стеля `0.85`, числові предикати і шлях пакета лишаються крокам 17 і 18.
+
+### Суть
+
+Чисті функції тримають коротку межу `inflight_shortterm` і запис Undo з мітки стану, `bw_shortterm`, `inflight_shortterm` і `inflight_longterm`. Відновлення після хибної втрати бере більше зі збереженого і поточного. Відсутня довга межа після відновлення лишається відсутньою. Шлях пакета, `Mode`, `K_PACING_GAIN`, `send_quantum`, `window` і чотири фази кроку 8 плану після `.ai/plane_other.md` не змінюються. Типовий профіль лишається Cubic, `bbr: false`.
+
+### Що змінюється
+
+`vendor/quinn-proto/src/congestion/bbr/mod.rs` і одне речення рядка BBR у `RFCS.md`. `json-rpc-quic/` у diff немає. `Cargo.toml` і `Cargo.lock` у diff немає.
+
+Функції приватні, у тому самому модулі, що й `send_quantum`. Вони не є методами `Bbr` і не беруть `&mut Bbr`. Їх кличуть лише тести. `window`, `on_end_acks`, `send_quantum`, `quantization_budget`, `offload_budget`, `ack_frequency_increment`, `probe_bw_ceiling`, `advance_probe_bw`, `probe_bw_gains`, `probe_inflight_longterm_upward` і `raise_inflight_longterm_slope` їх не кличуть.
+
+`UndoLabel` має рівно `Startup` і `ProbeBwUp`. Мітка в записі є `Option<UndoLabel>`. `None` є чернетковим None. Числові межі є `Option<u64>`. `None` є Infinity.
+
+`inflight_shortterm` повертає передану межу без стискання:
+
+- `None` дає `None`
+- `Some(0)` дає `Some(0)`
+- `Some(4_000)` дає `Some(4_000)`
+- `Some(u64::MAX)` дає `Some(u64::MAX)`
+
+`save_undo` копіює чотири аргументи: мітку, `bw_shortterm`, `inflight_shortterm`, `inflight_longterm`. Вона не обнуляє їх і не підставляє `u64::MAX`.
+
+`restore_undo` повертає збережену мітку без `max` і три межі через `max` із Infinity:
+
+- будь-який `None` дає `None`
+- два `Some` дають `Some` більшого числа
+
+Відновлення не пише `Mode`.
+
+Прийняті числа. Збережено `Some(Startup)`, `Some(1_000)`, `Some(4_000)`, `Some(8_000)`. Поточні межі `Some(700)`, `Some(2_000)`, `Some(3_000)`. Результат `Some(Startup)`, `Some(1_000)`, `Some(4_000)`, `Some(8_000)`.
+
+Збережено `Some(ProbeBwUp)`, `Some(1_000)`, `Some(4_000)`, `None`. Поточні межі `Some(5_000)`, `Some(9_000)`, `Some(8_000)`. Результат `Some(ProbeBwUp)`, `Some(5_000)`, `Some(9_000)`, `None`.
+
+Збережено `None`, `None`, `None`, `None`. Поточні межі `Some(1)`, `Some(1)`, `Some(1)`. Результат `None`, `None`, `None`, `None`.
+
+Збережено `None`, `Some(0)`, `Some(0)`, `Some(0)`. Поточні межі ті самі нулі. Результат `None`, `Some(0)`, `Some(0)`, `Some(0)`.
+
+Збережено `None`, `Some(u64::MAX)`, `Some(1)`, `Some(1)`. Поточні межі `Some(1)`, `Some(u64::MAX)`, `Some(u64::MAX)`. Результат `None`, `Some(u64::MAX)`, `Some(u64::MAX)`, `Some(u64::MAX)`. Довга межа лишається `Some`, а не `None`.
+
+`InflightLongterm` не змінюється: `limit`, `accumulated`, `per_inc`, `rounds`. Undo зберігає лише `limit` довгої межі, не схил. `Mode` лишається `Startup`, `Drain`, `ProbeBw`, `ProbeRtt`. `K_PACING_GAIN` лишається `[1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]`. `K_DEFAULT_HIGH_GAIN` лишається `2.885`. `send_quantum(0, 1200)` лишається `2400`. `send_quantum(100_000_000, 1200)` лишається `65536`. Вікно свіжого контролера при cwnd 100 лишається `4800`. Бюджет `14400`, коли обидва прапорці увімкнені, лишається.
+
+У рядку BBR було:
+
+`Доданок `2 * SMSS` є лише в чистій стелі ProbeBW_UP і в `window` не входить. Автомат не є повним `-07``
+
+Стало:
+
+`Доданок `2 * SMSS` є лише в чистій стелі ProbeBW_UP і в `window` не входить. Коротка межа `inflight_shortterm` і Undo мітки стану, `bw_shortterm`, `inflight_shortterm` і `inflight_longterm` є чистими функціями. Відсутня межа лишається відсутньою. Відновлення після хибної втрати бере більше зі збереженого і поточного. Автомат не є повним `-07``
+
+Інші речення `RFCS.md` не змінюються. `QuicProfile::default` лишається `bbr: false` і `ack_frequency: false`.
+
+### Свідок
+
+`cargo test --offline --manifest-path vendor/quinn-proto/Cargo.toml --lib bbr_ -- --test-threads=1`
+
+`python3 tools/check-architecture.py`
+
+`--exact` не ставити. `-p quinn-proto` не писати: крейт виключений. Сім уже наявних тестів `bbr_offload_` і `bbr_probe_bw_` лишаються зеленими. Нові тести покривають числа цього пункту. Локальний macOS зеленим CI не є. Проходженням UDP-Lite, DCCP, SRT і SCTP цей прогін не є.
+
+### Заборона
+
+Кроки 17–24 не відкривати. `Beta`, headroom `0.15`, стелю `0.85` і числові предикати не писати. Шлях пакета на чотири фази не перемикати. `Mode`, `K_PACING_GAIN`, `send_quantum` і `window` не змінювати. `json-rpc-quic/` не редагувати. `mqtt.rs`, `amqp.rs`, `amqp1.rs`, `sdp.rs`, `coap.rs`, `coap_udp.rs`, `coap_ws.rs`, `oscore.rs`, `wire.rs`, `profile.rs`, `brokers.yml`, `compose.yaml`, `Cargo.toml` і `Cargo.lock` не змінювати. `cargo fmt` на чужих файлах не запускати. Сокет не відкривати. Крейтів лишається 20. Діалект `"4.0"`. `full` лишається `["mqtt", "amqp", "srt"]`.
 
 ## Крок 15 плану `.ai/plane_iot.md`. Токен `RTP/SAVP`
 
