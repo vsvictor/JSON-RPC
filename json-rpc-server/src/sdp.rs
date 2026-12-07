@@ -1,5 +1,5 @@
 //! Six-line SDP profile for `rpc.sdp`, or those six lines and one `a=rtpmap`
-//! or one `a=fmtp`.
+//! or one `a=fmtp`, or nine lines with two `m=`.
 //!
 //! A success returns the same string. The profile refuses a lone LF, a leading
 //! zero, and a `c=` line that is not at session level. `a=rtpmap` may carry
@@ -27,9 +27,12 @@ pub(crate) fn call(params: Value) -> Result<Value, RpcError> {
     Ok(json!({ "sdp": sdp }))
 }
 
-/// Exactly `v=`, `o=`, `s=`, `c=`, `t=`, `m=`, each ending in CRLF.
-/// A seventh record, when present, is one `a=rtpmap` or one `a=fmtp`
-/// immediately after `m=`.
+/// Exactly `v=`, `o=`, `s=`, `c=`, `t=`, then one or two `m=` lines.
+///
+/// Six records end at `m=` fmt `96`. Seven records add one `a=rtpmap:96` or
+/// one `a=fmtp:96`. Nine records are `m=` fmt `96`, `a=rtpmap:96`, `m=` fmt
+/// `97`, and `a=rtpmap:97`. A sixth record does not read line 7. A seventh
+/// record does not read line 8.
 fn accepted(text: &str) -> bool {
     let Some(lines) = crlf_lines(text) else {
         return false;
@@ -43,27 +46,32 @@ fn accepted(text: &str) -> bool {
     if origin_addr != connection_addr {
         return false;
     }
-    let six = version(lines[0]) && lines[2] == "s=-" && timing(lines[4]) && media(lines[5]);
-    if !six {
+    if !(version(lines[0]) && lines[2] == "s=-" && timing(lines[4]) && media(lines[5], "96")) {
         return false;
     }
-    lines.len() == 6 || rtpmap(lines[6]) || fmtp(lines[6])
+    match lines.len() {
+        6 => true,
+        7 => rtpmap(lines[6], "96") || fmtp(lines[6]),
+        9 => rtpmap(lines[6], "96") && media(lines[7], "97") && rtpmap(lines[8], "97"),
+        _ => false,
+    }
 }
 
-/// Six or seven CRLF records and nothing after the last one. A bare LF or CR fails.
+/// Six, seven, or nine CRLF records and nothing after the last one.
+/// The tenth CR fails. A bare LF or CR fails.
 fn crlf_lines(text: &str) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return None;
     }
-    let mut lines = Vec::with_capacity(7);
+    let mut lines = Vec::with_capacity(9);
     let mut start = 0;
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'\n' => return None,
             b'\r' => {
-                if bytes.get(index + 1) != Some(&b'\n') || lines.len() == 7 {
+                if bytes.get(index + 1) != Some(&b'\n') || lines.len() == 9 {
                     return None;
                 }
                 lines.push(text.get(start..index)?);
@@ -73,20 +81,27 @@ fn crlf_lines(text: &str) -> Option<Vec<&str>> {
             _ => index += 1,
         }
     }
-    if start != bytes.len() || (lines.len() != 6 && lines.len() != 7) {
+    if start != bytes.len() || (lines.len() != 6 && lines.len() != 7 && lines.len() != 9) {
         return None;
     }
     Some(lines)
 }
 
-/// `a=rtpmap:96 <token>/<clock>` or `a=rtpmap:96 <token>/<clock>/<channels>`.
+/// `a=rtpmap:<fmt> <token>/<clock>` or the same form with `/<channels>`.
 ///
-/// One space after `96`. No space around `/`. `token` is one or more RFC 8866
-/// §9 `token-char`. `clock` and `channels` are canonical decimals from 1 that
-/// fit in `u64`. A second slash, an empty segment, `0`, and a leading zero
-/// are refused. The form without channels stays accepted.
-fn rtpmap(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("a=rtpmap:96 ") else {
+/// `fmt` is `96` or `97`. One space after the number. No space around `/`.
+/// `token` is one or more RFC 8866 §9 `token-char`. `clock` and `channels`
+/// are canonical decimals from 1 that fit in `u64`. A second slash, an empty
+/// segment, `0`, and a leading zero are refused. The form without channels
+/// stays accepted.
+fn rtpmap(line: &str, fmt: &str) -> bool {
+    let Some(rest) = line.strip_prefix("a=rtpmap:") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(fmt) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" ") else {
         return false;
     };
     let mut parts = rest.split('/');
@@ -189,7 +204,7 @@ fn timing(line: &str) -> bool {
     canonical_u64(start).is_some() && canonical_u64(stop).is_some()
 }
 
-fn media(line: &str) -> bool {
+fn media(line: &str, fmt: &str) -> bool {
     let Some(rest) = line.strip_prefix("m=") else {
         return false;
     };
@@ -199,7 +214,7 @@ fn media(line: &str) -> bool {
     kind == "audio"
         && canonical_u64(port).is_some_and(|value| value <= 65_535)
         && protocol == "RTP/AVP"
-        && format == "96"
+        && format == fmt
 }
 
 /// One space between fields. No space at either end.
@@ -482,6 +497,94 @@ m=audio 9 RTP/AVP 96\r\n";
             let response = call(json!({ "sdp": &text }), id).await;
             assert_same(&response, &text, id);
             id += 1;
+        }
+    }
+
+    const NINE: &str = "\
+v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 9 RTP/AVP 96\r\n\
+a=rtpmap:96 json-rpc/8000\r\n\
+m=audio 9 RTP/AVP 97\r\n\
+a=rtpmap:97 opus/48000\r\n";
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_two_media_lines() {
+        assert_eq!(
+            NINE.as_bytes(),
+            b"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9 RTP/AVP 96\r\na=rtpmap:96 json-rpc/8000\r\nm=audio 9 RTP/AVP 97\r\na=rtpmap:97 opus/48000\r\n"
+        );
+        let response = call(json!({ "sdp": NINE }), 30).await;
+        assert_same(&response, NINE, 30);
+        let v6 = NINE
+            .replacen("o=- 0 0 IN IP4 127.0.0.1", "o=- 0 0 IN IP6 ::1", 1)
+            .replacen("c=IN IP4 127.0.0.1", "c=IN IP6 ::1", 1);
+        let response = call(json!({ "sdp": &v6 }), 31).await;
+        assert_same(&response, &v6, 31);
+        let channels = NINE
+            .replacen("json-rpc/8000\r\n", "json-rpc/8000/2\r\n", 1)
+            .replacen("opus/48000\r\n", "opus/48000/2\r\n", 1);
+        let response = call(json!({ "sdp": &channels }), 32).await;
+        assert_same(&response, &channels, 32);
+        let port_zero = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 0 RTP/AVP 97", 1);
+        let response = call(json!({ "sdp": &port_zero }), 33).await;
+        assert_same(&response, &port_zero, 33);
+        let port_max = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 65535 RTP/AVP 97", 1);
+        let response = call(json!({ "sdp": &port_max }), 34).await;
+        assert_same(&response, &port_max, 34);
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_rejects_a_second_media_line() {
+        let rtpmap_98 = NINE.replacen("a=rtpmap:97 opus/48000", "a=rtpmap:98 opus/48000", 1);
+        let swapped = "\
+v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 9 RTP/AVP 97\r\n\
+a=rtpmap:97 opus/48000\r\n\
+m=audio 9 RTP/AVP 96\r\n\
+a=rtpmap:96 json-rpc/8000\r\n";
+        let two_96 = NINE.replacen("RTP/AVP 97", "RTP/AVP 96", 1).replacen(
+            "a=rtpmap:97 opus/48000",
+            "a=rtpmap:96 opus/48000",
+            1,
+        );
+        let lone_97 = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 97", 1);
+        let two_fmt = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 96 97", 1);
+        let eight = NINE.trim_end_matches("a=rtpmap:97 opus/48000\r\n");
+        let fmtp = NINE.replacen("a=rtpmap:97 opus/48000", "a=fmtp:96 level=0", 1);
+        let three = format!("{NINE}m=audio 9 RTP/AVP 96\r\na=rtpmap:96 json-rpc/8000\r\n");
+        let savp = NINE.replacen("RTP/AVP 97", "RTP/SAVP 97", 1);
+        let video = NINE.replacen("m=audio 9 RTP/AVP 97", "m=video 9 RTP/AVP 97", 1);
+        let port_wide = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 65536 RTP/AVP 97", 1);
+        let port_zero = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 09 RTP/AVP 97", 1);
+        let mismatch = NINE.replacen("a=rtpmap:97 opus/48000", "a=rtpmap:96 opus/48000", 1);
+        let rejected = [
+            rtpmap_98.as_str(),
+            swapped,
+            two_96.as_str(),
+            lone_97.as_str(),
+            two_fmt.as_str(),
+            eight,
+            fmtp.as_str(),
+            three.as_str(),
+            savp.as_str(),
+            video.as_str(),
+            port_wide.as_str(),
+            port_zero.as_str(),
+            mismatch.as_str(),
+        ];
+        for text in rejected {
+            let response = call(json!({ "sdp": text }), 8).await;
+            assert_invalid(&response);
+            assert_eq!(response["id"], 8);
+            assert_eq!(response["jsonrpc"], "2.0");
         }
     }
 
