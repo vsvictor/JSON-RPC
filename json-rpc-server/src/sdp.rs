@@ -3,7 +3,8 @@
 //!
 //! A success returns the same string. The profile refuses a lone LF, a leading
 //! zero, and a `c=` line that is not at session level. `a=rtpmap` may carry
-//! one channels count from 1. `a=fmtp` is one `<token>=<token>`.
+//! one channels count from 1. `a=fmtp` is one `<token>=<token>`. The `o=` and
+//! `c=` pair is `IP4` or one canonical `IP6` address, without a zone or a prefix.
 
 use serde_json::{Value, json};
 
@@ -33,12 +34,16 @@ fn accepted(text: &str) -> bool {
     let Some(lines) = crlf_lines(text) else {
         return false;
     };
-    let six = version(lines[0])
-        && origin(lines[1])
-        && lines[2] == "s=-"
-        && connection(lines[3])
-        && timing(lines[4])
-        && media(lines[5]);
+    let Some(origin_addr) = origin(lines[1]) else {
+        return false;
+    };
+    let Some(connection_addr) = connection(lines[3]) else {
+        return false;
+    };
+    if origin_addr != connection_addr {
+        return false;
+    }
+    let six = version(lines[0]) && lines[2] == "s=-" && timing(lines[4]) && media(lines[5]);
     if !six {
         return false;
     }
@@ -130,29 +135,48 @@ fn version(line: &str) -> bool {
     line == "v=0"
 }
 
-fn origin(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("o=") else {
-        return false;
-    };
-    let Some([user, session, version, net, address, host]) = fields(rest) else {
-        return false;
-    };
-    user == "-"
-        && canonical_u64(session).is_some()
-        && canonical_u64(version).is_some()
-        && net == "IN"
-        && address == "IP4"
-        && ipv4(host)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetAddr {
+    V4,
+    V6,
 }
 
-fn connection(line: &str) -> bool {
+fn origin(line: &str) -> Option<NetAddr> {
+    let Some(rest) = line.strip_prefix("o=") else {
+        return None;
+    };
+    let Some([user, session, version, net, address, host]) = fields(rest) else {
+        return None;
+    };
+    if user != "-"
+        || canonical_u64(session).is_none()
+        || canonical_u64(version).is_none()
+        || net != "IN"
+    {
+        return None;
+    }
+    net_addr(address, host)
+}
+
+fn connection(line: &str) -> Option<NetAddr> {
     let Some(rest) = line.strip_prefix("c=") else {
-        return false;
+        return None;
     };
     let Some([net, address, host]) = fields(rest) else {
-        return false;
+        return None;
     };
-    net == "IN" && address == "IP4" && ipv4(host)
+    if net != "IN" {
+        return None;
+    }
+    net_addr(address, host)
+}
+
+fn net_addr(addrtype: &str, host: &str) -> Option<NetAddr> {
+    match addrtype {
+        "IP4" if ipv4(host) => Some(NetAddr::V4),
+        "IP6" if ipv6(host) => Some(NetAddr::V6),
+        _ => None,
+    }
 }
 
 fn timing(line: &str) -> bool {
@@ -230,6 +254,18 @@ fn ipv4(text: &str) -> bool {
         }
     }
     parts.next().is_none()
+}
+
+/// Canonical RFC 5952 text. `%`, `/`, and `.` are refused. `Display` must
+/// write the same bytes. This does not open a socket.
+fn ipv6(text: &str) -> bool {
+    if text.contains('%') || text.contains('/') || text.contains('.') {
+        return false;
+    }
+    let Ok(addr) = text.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    addr.to_string() == text
 }
 
 #[cfg(test)]
@@ -409,6 +445,105 @@ m=audio 9 RTP/AVP 96\r\n";
             seventh_lf.as_str(),
         ];
         for text in rejected {
+            let response = call(json!({ "sdp": text }), 8).await;
+            assert_invalid(&response);
+            assert_eq!(response["id"], 8);
+            assert_eq!(response["jsonrpc"], "2.0");
+        }
+    }
+
+    fn profile(origin: &str, connection: &str) -> String {
+        format!("v=0\r\n{origin}\r\ns=-\r\n{connection}\r\nt=0 0\r\nm=audio 9 RTP/AVP 96\r\n")
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_one_canonical_ipv6_pair() {
+        let pairs = [
+            ("o=- 0 0 IN IP6 ::1", "c=IN IP6 ::1"),
+            ("o=- 0 0 IN IP6 2001:db8::1", "c=IN IP6 2001:db8::1"),
+            ("o=- 0 0 IN IP6 ::", "c=IN IP6 ::"),
+            ("o=- 0 0 IN IP6 ff02::1", "c=IN IP6 ff02::1"),
+            ("o=- 0 0 IN IP6 ::1", "c=IN IP6 2001:db8::1"),
+        ];
+        let mut id = 20;
+        for (origin, connection) in pairs {
+            let text = profile(origin, connection);
+            let response = call(json!({ "sdp": &text }), id).await;
+            assert_same(&response, &text, id);
+            id += 1;
+        }
+        let loopback = profile("o=- 0 0 IN IP6 ::1", "c=IN IP6 ::1");
+        for map in [
+            "a=rtpmap:96 json-rpc/8000\r\n",
+            "a=rtpmap:96 json-rpc/8000/2\r\n",
+            "a=fmtp:96 level=0\r\n",
+        ] {
+            let text = format!("{loopback}{map}");
+            let response = call(json!({ "sdp": &text }), id).await;
+            assert_same(&response, &text, id);
+            id += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_rejects_noncanonical_and_mixed_addresses() {
+        let same = [
+            "0:0:0:0:0:0:0:1",
+            "::0001",
+            "2001:0DB8::1",
+            "2001:0db8::1",
+            "::1%eth0",
+            "::1%25eth0",
+            "2001:db8::1/64",
+            "::ffff:192.0.2.1",
+        ];
+        let mut rejected = Vec::new();
+        for host in same {
+            rejected.push(profile(
+                &format!("o=- 0 0 IN IP6 {host}"),
+                &format!("c=IN IP6 {host}"),
+            ));
+        }
+        rejected.push(profile(
+            "o=- 0 0 IN IP6 ::1",
+            "c=IN IP4 127.0.0.1",
+        ));
+        rejected.push(profile(
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "c=IN IP6 ::1",
+        ));
+        rejected.push(profile(
+            "o=- 0 0 IN IP6 ::1",
+            "c=IN IP6 ff00::db8:0:101/3",
+        ));
+        rejected.push(profile("o=- 0 0 IN ip6 ::1", "c=IN ip6 ::1"));
+        rejected.push(profile("o=- 0 0 IN Ip6 ::1", "c=IN Ip6 ::1"));
+        rejected.push(profile(
+            "o=- 0 0 IN IP4 127.0.0.1/127",
+            "c=IN IP4 127.0.0.1/127",
+        ));
+        rejected.push(
+            "\
+v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=audio 9 RTP/AVP 96\r\n\
+c=IN IP4 127.0.0.1\r\n"
+                .to_string(),
+        );
+        rejected.push(
+            "\
+v=0\r\n\
+o=- 0 0 IN IP6 ::1\r\n\
+s=-\r\n\
+c=IN IP6 ::1\r\n\
+c=IN IP6 ::1\r\n\
+t=0 0\r\n\
+m=audio 9 RTP/AVP 96\r\n"
+                .to_string(),
+        );
+        for text in &rejected {
             let response = call(json!({ "sdp": text }), 8).await;
             assert_invalid(&response);
             assert_eq!(response["id"], 8);
