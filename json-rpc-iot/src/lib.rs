@@ -13,7 +13,9 @@
 //! `session_expiry_secs` and Clean Start 1 forgets the key,
 //! and reads a CONNACK reason code. The linked AMQP client stays 0-9-1.
 //! Feature `amqp1` encodes the protocol header and the open, begin, attach,
-//! flow, transfer, disposition, detach, end, and close frames. The WebSocket
+//! flow, transfer, disposition, detach, end, and close frames, and one data
+//! section after the transfer list: constructor `0x75`, a uint32 length, and
+//! the bytes. An empty body writes no section. The WebSocket
 //! variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
@@ -48,7 +50,7 @@ pub use amqp::{AmqpClientTransport, AmqpConfig, WebSocketAmqpClientTransport};
 pub use amqp1::{
     Amqp1Role, encode_amqp1_attach, encode_amqp1_begin, encode_amqp1_close, encode_amqp1_detach,
     encode_amqp1_disposition, encode_amqp1_end, encode_amqp1_flow, encode_amqp1_header,
-    encode_amqp1_open, encode_amqp1_transfer,
+    encode_amqp1_open, encode_amqp1_transfer, encode_amqp1_transfer_data,
 };
 pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
 pub use coap_dtls::CoapDtlsSession;

@@ -123,6 +123,48 @@ pub fn encode_amqp1_transfer(channel: u16, handle: u32) -> Result<Vec<u8>, Trans
     frame(channel, 0x14, 1, &elements)
 }
 
+/// Transfer plus one data section after the performative list.
+///
+/// An empty `body` returns the same bytes as [`encode_amqp1_transfer`] and
+/// does not write `0x75`. A non-empty body keeps bytes from index 4 of that
+/// frame, replaces the first four bytes with the new frame size, then writes
+/// constructor `0x75`, a big-endian `u32` length, and the bytes. The body
+/// stays outside the list and is not read as UTF-8 or JSON. This function
+/// does not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the list does not fit in
+/// list8, or when the body length or the frame size does not fit in a `u32`.
+/// The error text does not include the body.
+pub fn encode_amqp1_transfer_data(
+    channel: u16,
+    handle: u32,
+    body: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let mut frame = encode_amqp1_transfer(channel, handle)?;
+    if body.is_empty() {
+        return Ok(frame);
+    }
+    let Some(added) = 5usize.checked_add(body.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Some(total) = frame.len().checked_add(added) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(size) = u32::try_from(total) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(body_len) = u32::try_from(body.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    frame[..4].copy_from_slice(&size.to_be_bytes());
+    frame.push(0x75);
+    frame.extend_from_slice(&body_len.to_be_bytes());
+    frame.extend_from_slice(body);
+    Ok(frame)
+}
+
 /// Disposition with role and first. Last, settled, state, and batchable stay absent.
 ///
 /// This function does not open a socket.
@@ -331,6 +373,50 @@ mod tests {
                 0x00, 0x00, 0x00, 0x0e, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x18, 0xc0, 0x01, 0x00,
             ]
         );
+    }
+
+    #[test]
+    fn amqp1_transfer_data_frame_matches_the_vectors() {
+        let bare = encode_amqp1_transfer(0, 0).unwrap();
+        assert_eq!(encode_amqp1_transfer_data(0, 0, b"").unwrap(), bare);
+        assert_eq!(
+            encode_amqp1_transfer_data(1, 1, b"").unwrap(),
+            encode_amqp1_transfer(1, 1).unwrap()
+        );
+        let body = encode_amqp1_transfer_data(0, 0, b"{}").unwrap();
+        let golden = [
+            0x00, 0x00, 0x00, 0x16, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x14, 0xc0, 0x02, 0x01, 0x43,
+            0x75, 0x00, 0x00, 0x00, 0x02, 0x7b, 0x7d,
+        ];
+        assert_eq!(body, golden);
+        assert_eq!(&body[4..bare.len()], &bare[4..]);
+        assert_eq!(body.len(), bare.len() + 7);
+        let mut on_channel_one = golden;
+        on_channel_one[6] = 0x00;
+        on_channel_one[7] = 0x01;
+        assert_eq!(encode_amqp1_transfer_data(1, 0, b"{}").unwrap(), on_channel_one);
+        assert_eq!(
+            encode_amqp1_transfer_data(0, 1, b"{}").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x17, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x14, 0xc0, 0x03, 0x01,
+                0x52, 0x01, 0x75, 0x00, 0x00, 0x00, 0x02, 0x7b, 0x7d,
+            ]
+        );
+        assert_eq!(
+            encode_amqp1_transfer_data(0, 0, &[0x00]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x14, 0xc0, 0x02, 0x01,
+                0x43, 0x75, 0x00, 0x00, 0x00, 0x01, 0x00,
+            ]
+        );
+        let wide = encode_amqp1_transfer_data(0, 256, b"{}").unwrap();
+        let wide_bare = encode_amqp1_transfer(0, 256).unwrap();
+        assert_eq!(&wide[4..wide_bare.len()], &wide_bare[4..]);
+        assert_eq!(
+            &wide[wide_bare.len() - 5..wide_bare.len()],
+            &[0x70, 0x00, 0x00, 0x01, 0x00]
+        );
+        assert_eq!(&wide[wide_bare.len()..], &[0x75, 0x00, 0x00, 0x00, 0x02, 0x7b, 0x7d]);
     }
 
     #[test]
