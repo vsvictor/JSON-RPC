@@ -616,6 +616,61 @@ pub fn spend_receive_quota(quota: Option<u16>) -> Result<Option<u16>, TransportE
     }
 }
 
+/// Write one MQTT 5.0 PUBLISH with Topic Alias `0x23`.
+///
+/// The fixed header is `0x30`: DUP, QoS, and RETAIN stay clear, so there is no
+/// packet identifier. The only property is the two-byte alias. There is no
+/// payload. An empty topic is written as length `0` and is the caller's second
+/// frame; this function does not remember the pair. The function does not open
+/// a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT topic alias is rejected` when `alias` is `0`,
+/// `MQTT publish topic is rejected` when `topic` contains a zero byte, and
+/// `MQTT publish frame is too long` when the topic length does not fit in a
+/// `u16` or the remaining length does not fit in four bytes. The error text
+/// does not include the topic or the alias.
+pub fn encode_publish_topic_alias(topic: &str, alias: u16) -> Result<Vec<u8>, TransportError> {
+    if alias == 0 {
+        return Err(TransportError::new("MQTT topic alias is rejected"));
+    }
+    if topic.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT publish topic is rejected"));
+    }
+    let Ok(topic_len) = u16::try_from(topic.len()) else {
+        return Err(TransportError::new("MQTT publish frame is too long"));
+    };
+    let mut variable = Vec::with_capacity(8 + topic.len());
+    variable.extend_from_slice(&topic_len.to_be_bytes());
+    variable.extend_from_slice(topic.as_bytes());
+    variable.push(0x03);
+    variable.push(0x23);
+    variable.extend_from_slice(&alias.to_be_bytes());
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0x30);
+    push_publish_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+fn push_publish_remaining_length(frame: &mut Vec<u8>, mut remaining: usize) -> Result<(), TransportError> {
+    if remaining > 268_435_455 {
+        return Err(TransportError::new("MQTT publish frame is too long"));
+    }
+    loop {
+        let mut encoded = (remaining % 128) as u8;
+        remaining /= 128;
+        if remaining > 0 {
+            encoded |= 0x80;
+        }
+        frame.push(encoded);
+        if remaining == 0 {
+            return Ok(());
+        }
+    }
+}
+
 /// Will QoS in bits 4–3 and Will Retain in bit 5. Clean Start and Will Flag stay set.
 fn will_connect_flags(qos: u8, retain: bool) -> Result<u8, TransportError> {
     let qos_bits = match qos {
@@ -1791,6 +1846,41 @@ mod tests {
         assert!(!third.to_string().contains('0'));
         assert_eq!(spend_receive_quota(Some(1)).unwrap(), Some(0));
         assert_eq!(spend_receive_quota(Some(65535)).unwrap(), Some(65534));
+    }
+
+    #[test]
+    fn mqtt5_alias_frame_matches_the_vectors() {
+        let first = encode_publish_topic_alias("rpc/a", 1).unwrap();
+        let golden = [
+            0x30, 0x0b, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x03, 0x23, 0x00, 0x01,
+        ];
+        assert_eq!(first, golden);
+        let second = encode_publish_topic_alias("", 1).unwrap();
+        assert_eq!(second, [0x30, 0x06, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01]);
+        for (alias, hi, lo) in [(256u16, 0x01, 0x00), (65535, 0xff, 0xff)] {
+            let frame = encode_publish_topic_alias("rpc/a", alias).unwrap();
+            let mut expected = golden;
+            expected[11] = hi;
+            expected[12] = lo;
+            assert_eq!(frame, expected);
+        }
+    }
+
+    #[test]
+    fn mqtt5_alias_topic_and_zero_are_rejected() {
+        let zero = encode_publish_topic_alias("rpc/a", 0).unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT topic alias is rejected");
+        assert!(!zero.to_string().contains('0'));
+        let topic = "zz\0yy";
+        let nul = encode_publish_topic_alias(topic, 1).unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT publish topic is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("zz"));
+        assert!(!nul.to_string().contains("yy"));
+        let long_topic = "t".repeat(usize::from(u16::MAX) + 1);
+        let long = encode_publish_topic_alias(&long_topic, 1).unwrap_err();
+        assert_eq!(long.to_string(), "MQTT publish frame is too long");
+        assert!(!long.to_string().contains(&long_topic));
     }
 
     #[tokio::test]
