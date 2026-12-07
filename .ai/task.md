@@ -2,7 +2,84 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроки 21–24 плану `.ai/plane_iot.md` не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 21 плану `.ai/plane_iot.md`. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроки 22–24 плану `.ai/plane_iot.md` не відкриті. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 21 плану `.ai/plane_iot.md`. Ключ збірки `(token, Request-Tag)`
+
+Відкрито. Кроку 21 плану `.ai/plane_other.md` немає. Кроку 21 плану після `.ai/plane_other.md` немає. Кроки 1–20 плану `.ai/plane_iot.md` прийняті і не переробляються. Доопрацювання кроку 8 прийняте і не переробляється. Кроки 22–24 плану `.ai/plane_iot.md` не відкривати. Кроки 1–9 плану після `.ai/plane_other.md` не переробляти. Банер MQTT, фікстура і `json-rpc-tcp/src/profile.rs` цим пунктом не чіпаються. Новий сокет не відкривається.
+
+Норма — RFC 9175, Proposed Standard, червень 2022, §3.2. Клітинка лишається «частково». Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається.
+
+Розходження, яке цей крок тримає. §3.2 дозволяє серверу відповісти 4.01, коли свіжість не підтверджена, і звужує повтор token. Цей крок того не вмикає. Типовий запит без Echo лишається Content. Код `0x81` не пишеться. Повторний token після завершеної збірки не відхиляється.
+
+Друге розходження. Request-Tag є опцією запиту Block1. Збірка Block2 лишається ключем token. `gathers`, `non_blocks`, `ObserveReorder` і поле `blocks` у `coap_ws.rs` лишаються `HashMap<Vec<u8>, …>`.
+
+### Суть
+
+Якщо Request-Tag є, збірка Block1 ключується парою `(token, Request-Tag)`. Два теги одного token не змішують тіла. Якщо тега немає, ключ лишається самим token.
+
+### Що змінюється
+
+`json-rpc-iot/src/coap.rs`, `take_request` у `json-rpc-iot/src/coap_udp.rs`, тип вхідної скриньки запиту в `json-rpc-iot/src/coap_ws.rs` і одне речення рядка RFC 9175 в `RFCS.md`. `oscore.rs` у diff немає. `encode_coap_tcp` і `decode_coap_tcp` не змінюються.
+
+У `coap.rs`:
+
+```rust
+enum AssemblyKey {
+    Token(Vec<u8>),
+    Tagged { token: Vec<u8>, tag: Vec<u8> },
+}
+fn assembly_key(token: &[u8], tag: &Option<Vec<u8>>) -> AssemblyKey
+```
+
+`None` дає `Token` з тими самими байтами token. `Some`, включно з порожнім вектором, дає `Tagged`. Порожній тег і відсутній тег не є одним ключем. `AssemblyKey` має `Eq` і `Hash`.
+
+`take_request` тримає `HashMap<AssemblyKey, BlockAssembly>`. Кадр без Block1, як і раніше, повертає `Ready` з тілом і в скриньку не пише. Кадр із Block1 шукає `assembly_key(&packet.token, &packet.request_tag)`. Інший тег того самого token є іншим ключем: він не дивиться в чужу збірку і не повертає `Incomplete` лише через неї. `INBOX_CAP` лишається 64. Новий ключ при повній скриньці витісняє один наявний ключ, як новий token зараз. `push` не змінюється: повтор NUM лишає перший шматок, дірка не є документом. `remember_tag` і `same_tag` лишаються і кличуться лише після вибору цього ключа.
+
+У `coap_ws.rs` тип скриньки запиту в циклі сервера і в `post_flow` стає `HashMap<AssemblyKey, BlockAssembly>`. Інших змін у тому файлі немає.
+
+Наявний тест `different_request_tag_does_not_enter_the_token_assembly` більше не тримає твердження, що другий тег лишає `inbox.len() == 1` і що чужий тег не відкриває ключ. Ті твердження замінюються числами нижче. `two_tokens_with_the_same_request_tag_stay_separate` шукає ключі через `assembly_key`, не через сирий token.
+
+Прийняті числа. Token `tok`.
+
+- Тег `[9]`, Block1 NUM 0 з M, тіло `AAA`, потім NUM 1 без M, тіло `BBB`, дає `AAABBB`.
+- Тег `[8]` того самого token, NUM 0 з M, тіло `ZZZ`, потім NUM 1 без M, тіло `YYY`, дає `ZZZYYY`.
+- Поки обидва ряди неповні, у скриньці два ключі: `assembly_key(b"tok", &Some(vec![9]))` і `assembly_key(b"tok", &Some(vec![8]))`.
+- Тіло `AAABBB` не містить байтів `ZZZ`. Тіло `ZZZYYY` не містить байтів `AAA`.
+
+Без тега token `abs`: NUM 0 `aa` і NUM 1 `bb` дають `aabb`. Ключ є `AssemblyKey::Token` з байтами `abs`.
+
+Порожній тег `Some(vec![])` і `None` на одному token не збираються в одне тіло. Порожній тег з `aa` і `bb` дає `aabb` без байтів чужого шматка.
+
+Повтор NUM на тому самому ключі лишає перший шматок: `first` і повтор `SECOND` на NUM 0, потім `-end`, дають `first-end`.
+
+Два послідовні кадри без Block1, один token, без тега, обидва дають `Ready` з тілом `{}`. Другий не є відмовою.
+
+`echo_matches_only_the_issued_bytes` не переписується. Перший обмін без Echo лишається `CODE_CONTENT`.
+
+У рядку RFC 9175 в `RFCS.md` було:
+
+`Request-Tag пам’ятається всередині збірки одного token і другим ключем не стає. Дірка: внутрішнє Echo, відповідь 4.01 на кожен запит без Echo, заборона повторного token на незахищеному шляху і ключ збірки (token, Request-Tag) лишаються.`
+
+Стало:
+
+`Якщо Request-Tag є, збірка Block1 ключується парою (token, Request-Tag). Якщо тега немає, ключ лишається token. Дірка: внутрішнє Echo, відповідь 4.01 на кожен запит без Echo і заборона повторного token на незахищеному шляху лишаються.`
+
+Інші речення `RFCS.md` не змінюються. Слово «частково» на початку рядка лишається.
+
+### Свідок
+
+`cargo test --offline -p json-rpc-iot --lib request_tag -- --test-threads=1`
+
+`cargo test --offline -p json-rpc-iot --lib echo_matches_only_the_issued_bytes -- --test-threads=1`
+
+`python3 tools/check-architecture.py`
+
+Новий або переписаний тест Block1 є `#[test]`, його ім’я містить `request_tag`, і він не кличе `UdpSocket`, `TcpListener` і `serve_coap`. Наявний `echo_matches_only_the_issued_bytes` лишається зеленим. Він уже слухає `127.0.0.1:0`. Новий слухач не додається. Локальний macOS зеленим CI не є. Проходженням UDP-Lite, DCCP, SRT і SCTP цей прогін не є.
+
+### Заборона
+
+Кроки 22–24 не відкривати. Відповідь 4.01 не вмикати. Повтор token не забороняти. ID Context, внутрішнє Echo і Group OSCORE не додавати. `oscore.rs`, `mqtt.rs`, `amqp.rs`, `amqp1.rs`, `sdp.rs`, `wire.rs`, `profile.rs`, `bbr/mod.rs`, `brokers.yml`, `compose.yaml`, `Cargo.toml` і `Cargo.lock` не змінювати. `json-rpc-quic/` не редагувати. `cargo fmt` на чужих файлах не запускати. Новий сокет не відкривати. Крейтів лишається 20. Діалект `"4.0"`. `full` лишається `["mqtt", "amqp", "srt"]`.
 
 ## Крок 20 плану `.ai/plane_iot.md`. Префікс довжини `coap+tcp`
 
