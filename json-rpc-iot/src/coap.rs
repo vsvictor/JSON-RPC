@@ -638,6 +638,99 @@ fn parse_block(bytes: &[u8]) -> Result<Block, TransportError> {
     })
 }
 
+fn tcp_rejected() -> TransportError {
+    TransportError::new("CoAP TCP length is rejected")
+}
+
+/// One `coap+tcp` message. Len counts the body. The body is opaque, so a
+/// `0xff` inside it is not a payload marker. Nibble 15 is a 32-bit length.
+fn encode_coap_tcp(code: u8, token: &[u8], body: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if token.len() > 8 {
+        return Err(tcp_rejected());
+    }
+    let (nibble, extended) = tcp_length_prefix(body.len())?;
+    let tkl = u8::try_from(token.len()).map_err(|_| tcp_rejected())?;
+    let mut out = Vec::with_capacity(1 + extended.len() + 1 + token.len() + body.len());
+    out.push((nibble << 4) | tkl);
+    out.extend_from_slice(&extended);
+    out.push(code);
+    out.extend_from_slice(token);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Code, token, and body. The body length is the number the prefix carried.
+/// A short prefix, a short body, an extra byte, or TKL above 8 is rejected.
+fn decode_coap_tcp(bytes: &[u8]) -> Result<(u8, Vec<u8>, Vec<u8>), TransportError> {
+    let Some((head, rest)) = bytes.split_first() else {
+        return Err(tcp_rejected());
+    };
+    let tkl = usize::from(head & 0x0f);
+    if tkl > 8 {
+        return Err(tcp_rejected());
+    }
+    let (body_len, rest) = tcp_body_len(head >> 4, rest)?;
+    let total = tkl
+        .checked_add(body_len)
+        .and_then(|len| len.checked_add(1))
+        .ok_or_else(tcp_rejected)?;
+    if rest.len() != total {
+        return Err(tcp_rejected());
+    }
+    let code = rest[0];
+    let token = rest[1..1 + tkl].to_vec();
+    let body = rest[1 + tkl..].to_vec();
+    Ok((code, token, body))
+}
+
+fn tcp_length_prefix(body_len: usize) -> Result<(u8, Vec<u8>), TransportError> {
+    let len = u64::try_from(body_len).map_err(|_| tcp_rejected())?;
+    if len <= 12 {
+        let nibble = u8::try_from(len).map_err(|_| tcp_rejected())?;
+        return Ok((nibble, Vec::new()));
+    }
+    if len <= 268 {
+        let byte = u8::try_from(len.checked_sub(13).ok_or_else(tcp_rejected)?).map_err(|_| tcp_rejected())?;
+        return Ok((13, vec![byte]));
+    }
+    if len <= 65_804 {
+        let extra = u16::try_from(len.checked_sub(269).ok_or_else(tcp_rejected)?).map_err(|_| tcp_rejected())?;
+        return Ok((14, extra.to_be_bytes().to_vec()));
+    }
+    let extra = len.checked_sub(65_805).ok_or_else(tcp_rejected)?;
+    let extra = u32::try_from(extra).map_err(|_| tcp_rejected())?;
+    Ok((15, extra.to_be_bytes().to_vec()))
+}
+
+fn tcp_body_len(nibble: u8, bytes: &[u8]) -> Result<(usize, &[u8]), TransportError> {
+    match nibble {
+        0..=12 => Ok((usize::from(nibble), bytes)),
+        13 => {
+            let (byte, rest) = bytes.split_first().ok_or_else(tcp_rejected)?;
+            Ok((usize::from(*byte) + 13, rest))
+        }
+        14 => {
+            if bytes.len() < 2 {
+                return Err(tcp_rejected());
+            }
+            let extra = u16::from_be_bytes([bytes[0], bytes[1]]);
+            Ok((usize::from(extra) + 269, &bytes[2..]))
+        }
+        15 => {
+            if bytes.len() < 4 {
+                return Err(tcp_rejected());
+            }
+            let extra = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let len = u64::from(extra)
+                .checked_add(65_805)
+                .ok_or_else(tcp_rejected)?;
+            let len = usize::try_from(len).map_err(|_| tcp_rejected())?;
+            Ok((len, &bytes[4..]))
+        }
+        _ => Err(tcp_rejected()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,5 +1120,86 @@ mod tests {
         assert!(numbers.contains(&super::ECHO));
         assert!(!numbers.contains(&super::REQUEST_TAG));
         assert!(decode(&response).unwrap().request_tag.is_none());
+    }
+
+    fn tcp_message(bytes: &[u8]) -> String {
+        decode_coap_tcp(bytes).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn coap_tcp_length_prefix_matches_the_body() {
+        let message = "CoAP TCP length is rejected";
+        let figure = encode_coap_tcp(0x43, &[0x7f], &[]).unwrap();
+        assert_eq!(figure, [0x01, 0x43, 0x7f]);
+        assert_eq!(decode_coap_tcp(&figure).unwrap(), (0x43, vec![0x7f], vec![]));
+        assert_eq!(decode_coap_tcp(&figure).unwrap().2.len(), 0);
+
+        assert_eq!(encode_coap_tcp(0xE1, &[], &[]).unwrap(), [0x00, 0xE1]);
+        let sized = encode_coap_tcp(0xE1, &[], &[0x22, 0x04, 0x80]).unwrap();
+        assert_eq!(sized, [0x30, 0xE1, 0x22, 0x04, 0x80]);
+        assert_ne!(sized, [0x00, 0xE1, 0x22, 0x04, 0x80]);
+        assert_eq!(decode_coap_tcp(&sized).unwrap().2.len(), 3);
+
+        let ping = encode_coap_tcp(0xE2, &[0x42], &[0x11, 0x11, 0x11]).unwrap();
+        assert_eq!(ping, [0x31, 0xE2, 0x42, 0x11, 0x11, 0x11]);
+        assert_eq!(
+            decode_coap_tcp(&ping).unwrap(),
+            (0xE2, vec![0x42], vec![0x11, 0x11, 0x11])
+        );
+
+        let twelve = vec![0x11_u8; 12];
+        let frame = encode_coap_tcp(0x45, &[], &twelve).unwrap();
+        assert_eq!(frame[0], 0xc0);
+        assert_eq!(&frame[1..], {
+            let mut body = vec![0x45];
+            body.extend_from_slice(&twelve);
+            body
+        }.as_slice());
+
+        let thirteen = vec![0xab_u8; 13];
+        let frame = encode_coap_tcp(0xE2, &[0x42], &thirteen).unwrap();
+        assert_eq!(&frame[..4], &[0xd1, 0x00, 0xe2, 0x42]);
+        assert_eq!(&frame[4..], thirteen.as_slice());
+        assert_eq!(decode_coap_tcp(&frame).unwrap().2.len(), 13);
+
+        let body = vec![0x11_u8; 268];
+        let frame = encode_coap_tcp(0x45, &[], &body).unwrap();
+        assert_eq!(&frame[..3], &[0xd0, 0xff, 0x45]);
+        assert_eq!(decode_coap_tcp(&frame).unwrap().2, body);
+
+        let body = vec![0x11_u8; 269];
+        let frame = encode_coap_tcp(0x45, &[], &body).unwrap();
+        assert_eq!(&frame[..4], &[0xe0, 0x00, 0x00, 0x45]);
+        assert_eq!(decode_coap_tcp(&frame).unwrap().2, body);
+
+        let body = vec![0x11_u8; 65_804];
+        let frame = encode_coap_tcp(0x45, &[], &body).unwrap();
+        assert_eq!(&frame[..4], &[0xe0, 0xff, 0xff, 0x45]);
+        assert_eq!(decode_coap_tcp(&frame).unwrap().2.len(), 65_804);
+
+        let body = vec![0x11_u8; 65_805];
+        let frame = encode_coap_tcp(0x45, &[], &body).unwrap();
+        assert_eq!(&frame[..6], &[0xf0, 0x00, 0x00, 0x00, 0x00, 0x45]);
+        assert_eq!(decode_coap_tcp(&frame).unwrap().2.len(), 65_805);
+
+        let opaque = encode_coap_tcp(0x45, &[], &[0xff, 0x11]).unwrap();
+        assert_eq!(decode_coap_tcp(&opaque).unwrap().2, vec![0xff, 0x11]);
+
+        assert_eq!(tcp_message(&[]), message);
+        assert_eq!(tcp_message(&[0xd0]), message);
+        assert_eq!(tcp_message(&[0xe0, 0x00]), message);
+        assert_eq!(tcp_message(&[0xf0, 0x00, 0x00, 0x00]), message);
+        assert_eq!(tcp_message(&[0x01, 0x43]), message);
+        assert_eq!(tcp_message(&[0x01, 0x43, 0x7f, 0x00]), message);
+        assert_eq!(
+            tcp_message(&[0x09, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            message
+        );
+        assert_eq!(tcp_message(&ping[..ping.len() - 1]), message);
+        assert_eq!(
+            encode_coap_tcp(0x45, &[0x7f; 9], &[]).unwrap_err().to_string(),
+            message
+        );
+        assert_eq!(MAX_PACKET, 1152);
     }
 }
