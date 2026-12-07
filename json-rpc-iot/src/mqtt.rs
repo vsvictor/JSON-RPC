@@ -471,6 +471,17 @@ pub enum MqttConnectVersion<'a> {
         /// Will payload. Empty is written as length `0`.
         body: &'a [u8],
     },
+    /// OASIS MQTT 5.0 with Clean Start and Receive Maximum `0x21`.
+    ///
+    /// Connect flags stay `0x02`. Session Expiry `0x11` is followed by
+    /// Receive Maximum as two bytes. Will, username, password, and bit 0
+    /// stay clear. `0` is rejected.
+    V5ReceiveMaximum {
+        /// Four-byte Session Expiry Interval, property `0x11`.
+        session_expiry_secs: u32,
+        /// Receive Maximum, property `0x21`. Only `1..=65535` are written.
+        receive_maximum: u16,
+    },
 }
 
 /// Write one CONNECT frame.
@@ -481,6 +492,9 @@ pub enum MqttConnectVersion<'a> {
 /// (bit 1). [`MqttConnectVersion::V5CleanStart0`] leaves that bit clear.
 /// [`MqttConnectVersion::V5Will`] sets Clean Start and Will Flag, then writes
 /// the will property length, the topic, and the body after the client id.
+/// [`MqttConnectVersion::V5ReceiveMaximum`] keeps flags `0x02` and writes
+/// Receive Maximum `0x21` as two bytes after Session Expiry. The property
+/// length is then `0x08`.
 /// Remaining length is an MQTT variable byte integer of at most four bytes; a
 /// length of `0..=127` is still one byte. The function does not open a socket
 /// and does not write a `WSU2` envelope.
@@ -493,8 +507,10 @@ pub enum MqttConnectVersion<'a> {
 /// body length does not fit in a `u16` or the remaining length does not fit
 /// in four bytes. `MQTT will topic is empty` and `MQTT will topic is rejected`
 /// name an empty topic and a topic that contains a zero byte.
-/// `MQTT will qos is rejected` names a QoS other than `0`, `1`, or `2`. The error text does
-/// not include the client id, the will topic, or the will body.
+/// `MQTT will qos is rejected` names a QoS other than `0`, `1`, or `2`.
+/// `MQTT receive maximum is rejected` names a Receive Maximum of `0`. The error
+/// text does not include the client id, the will topic, the will body, or the
+/// rejected maximum.
 pub fn encode_connect_frame(
     version: MqttConnectVersion<'_>,
     client_id: &str,
@@ -509,13 +525,13 @@ pub fn encode_connect_frame(
     let Ok(id_len) = u16::try_from(client_id.len()) else {
         return Err(TransportError::new("MQTT connect frame is too long"));
     };
-    let (level, flags, expiry, will) = match version {
-        MqttConnectVersion::V311 => (0x04, 0x02, None, None),
+    let (level, flags, expiry, receive_maximum, will) = match version {
+        MqttConnectVersion::V311 => (0x04, 0x02, None, None, None),
         MqttConnectVersion::V5 { session_expiry_secs } => {
-            (0x05, 0x02, Some(session_expiry_secs), None)
+            (0x05, 0x02, Some(session_expiry_secs), None, None)
         }
         MqttConnectVersion::V5CleanStart0 { session_expiry_secs } => {
-            (0x05, 0x00, Some(session_expiry_secs), None)
+            (0x05, 0x00, Some(session_expiry_secs), None, None)
         }
         MqttConnectVersion::V5Will {
             session_expiry_secs,
@@ -528,12 +544,28 @@ pub fn encode_connect_frame(
             0x05,
             will_connect_flags(qos, retain)?,
             Some(session_expiry_secs),
+            None,
             Some(WillTail {
                 delay_secs,
                 topic,
                 body,
             }),
         ),
+        MqttConnectVersion::V5ReceiveMaximum {
+            session_expiry_secs,
+            receive_maximum,
+        } => {
+            if receive_maximum == 0 {
+                return Err(TransportError::new("MQTT receive maximum is rejected"));
+            }
+            (
+                0x05,
+                0x02,
+                Some(session_expiry_secs),
+                Some(receive_maximum),
+                None,
+            )
+        }
     };
     let mut variable = Vec::with_capacity(18 + client_id.len());
     variable.extend_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T']);
@@ -541,9 +573,17 @@ pub fn encode_connect_frame(
     variable.push(flags);
     variable.extend_from_slice(&keep_alive_secs.to_be_bytes());
     if let Some(session_expiry_secs) = expiry {
-        variable.push(5);
-        variable.push(0x11);
-        variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
+        if let Some(receive_maximum) = receive_maximum {
+            variable.push(0x08);
+            variable.push(0x11);
+            variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
+            variable.push(0x21);
+            variable.extend_from_slice(&receive_maximum.to_be_bytes());
+        } else {
+            variable.push(5);
+            variable.push(0x11);
+            variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
+        }
     }
     variable.extend_from_slice(&id_len.to_be_bytes());
     variable.extend_from_slice(client_id.as_bytes());
@@ -555,6 +595,25 @@ pub fn encode_connect_frame(
     push_remaining_length(&mut frame, variable.len())?;
     frame.extend(variable);
     Ok(frame)
+}
+
+/// Decrease one Receive Maximum quota.
+///
+/// `None` means the property is absent. The call returns `Ok(None)` and does
+/// not substitute `65535`. `Some(0)` is rejected. `Some(n)` for `n >= 1`
+/// returns `Ok(Some(n - 1))`. Every call is counted. The function does not
+/// read QoS, restore a quota, or open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT receive quota is rejected` when the quota is zero.
+/// The error text does not include the quota.
+pub fn spend_receive_quota(quota: Option<u16>) -> Result<Option<u16>, TransportError> {
+    match quota {
+        None => Ok(None),
+        Some(0) => Err(TransportError::new("MQTT receive quota is rejected")),
+        Some(quota) => Ok(Some(quota - 1)),
+    }
 }
 
 /// Will QoS in bits 4–3 and Will Retain in bit 5. Clean Start and Will Flag stay set.
@@ -1641,6 +1700,97 @@ mod tests {
             decode_auth_frame(&padded).unwrap_err().to_string(),
             "MQTT AUTH is rejected"
         );
+    }
+
+    #[test]
+    fn mqtt5_receive_maximum_frame_matches_the_vectors() {
+        let maximum_2 = encode_connect_frame(
+            MqttConnectVersion::V5ReceiveMaximum {
+                session_expiry_secs: 60,
+                receive_maximum: 2,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        let golden = [
+            0x10, 0x1a, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x08, 0x11,
+            0x00, 0x00, 0x00, 0x3c, 0x21, 0x00, 0x02, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+        ];
+        assert_eq!(maximum_2, golden);
+        for (value, hi, lo) in [(1u16, 0x00, 0x01), (65535, 0xff, 0xff), (256, 0x01, 0x00)] {
+            let frame = encode_connect_frame(
+                MqttConnectVersion::V5ReceiveMaximum {
+                    session_expiry_secs: 60,
+                    receive_maximum: value,
+                },
+                "rpc-a",
+                15,
+            )
+            .unwrap();
+            let mut expected = golden;
+            expected[19] = hi;
+            expected[20] = lo;
+            assert_eq!(frame, expected);
+        }
+        let zero = encode_connect_frame(
+            MqttConnectVersion::V5ReceiveMaximum {
+                session_expiry_secs: 60,
+                receive_maximum: 0,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT receive maximum is rejected");
+        assert!(!zero.to_string().contains('0'));
+        let empty = encode_connect_frame(
+            MqttConnectVersion::V5ReceiveMaximum {
+                session_expiry_secs: 60,
+                receive_maximum: 2,
+            },
+            "",
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT client id is empty");
+        let nul = encode_connect_frame(
+            MqttConnectVersion::V5ReceiveMaximum {
+                session_expiry_secs: 60,
+                receive_maximum: 2,
+            },
+            "a\0b",
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT client id is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        let long_id = "a".repeat(usize::from(u16::MAX) + 1);
+        let long = encode_connect_frame(
+            MqttConnectVersion::V5ReceiveMaximum {
+                session_expiry_secs: 60,
+                receive_maximum: 2,
+            },
+            &long_id,
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(long.to_string(), "MQTT connect frame is too long");
+        assert!(!long.to_string().contains(&long_id));
+    }
+
+    #[test]
+    fn mqtt5_receive_quota_counts_every_call() {
+        assert_eq!(spend_receive_quota(None).unwrap(), None);
+        let once = spend_receive_quota(Some(2)).unwrap();
+        assert_eq!(once, Some(1));
+        let twice = spend_receive_quota(once).unwrap();
+        assert_eq!(twice, Some(0));
+        let third = spend_receive_quota(twice).unwrap_err();
+        assert_eq!(third.to_string(), "MQTT receive quota is rejected");
+        assert!(!third.to_string().contains('0'));
+        assert_eq!(spend_receive_quota(Some(1)).unwrap(), Some(0));
+        assert_eq!(spend_receive_quota(Some(65535)).unwrap(), Some(65534));
     }
 
     #[tokio::test]
