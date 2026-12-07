@@ -3,7 +3,7 @@
 //! MQTT 5 will on [`MqttConnectVersion::V5Will`]. [`encode_auth_frame`] writes
 //! one AUTH frame. Neither function opens a socket.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use json_rpc_transport::{
@@ -482,11 +482,100 @@ pub enum MqttConnectVersion<'a> {
         /// Receive Maximum, property `0x21`. Only `1..=65535` are written.
         receive_maximum: u16,
     },
+    /// OASIS MQTT 5.0 with Request Response Information `0x19` and Response
+    /// Information `0x1A` written as one byte each on CONNECT.
+    ///
+    /// Connect flags stay `0x02`. Session Expiry `0x11` is followed by `0x19`
+    /// and then `0x1A`. Each new value is one byte, `0` or `1`. Will,
+    /// username, password, and bit 0 stay clear.
+    V5RequestResponse {
+        /// Four-byte Session Expiry Interval, property `0x11`.
+        session_expiry_secs: u32,
+        /// Request Response Information, property `0x19`. Only `0` and `1`.
+        request_response: u8,
+        /// Response Information, property `0x1A`, as one CONNECT byte.
+        /// Only `0` and `1`.
+        response_information: u8,
+    },
+}
+
+/// Caller-held rows of one `u32` session expiry.
+///
+/// The value owns the rows. Replacing or dropping it forgets them. There is
+/// no process-wide store, file, or socket. [`Self::store`] keeps
+/// `session_expiry_secs` for [`MqttConnectVersion::V5CleanStart0`] and forgets
+/// the key for [`MqttConnectVersion::V5`]. [`Self::lookup`] does not remove a
+/// row. A stored `0` stays `Some(0)`.
+#[derive(Clone, Debug)]
+pub struct MqttSessionTable {
+    rows: BTreeMap<String, u32>,
+}
+
+impl MqttSessionTable {
+    /// Empty table.
+    pub fn new() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// Store or forget `session_expiry_secs` for `key`.
+    ///
+    /// [`MqttConnectVersion::V5CleanStart0`] inserts its interval and returns
+    /// `Ok(Some(that value))`. A later call for the same key replaces the
+    /// number. [`MqttConnectVersion::V5`] removes the key, does not insert its
+    /// own interval, and returns `Ok(None)`. Any other variant is rejected and
+    /// leaves the table unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] `MQTT session key is empty` when `key` is empty,
+    /// `MQTT session key is rejected` when `key` contains a zero byte, and
+    /// `MQTT session variant is rejected` for [`MqttConnectVersion::V311`],
+    /// [`MqttConnectVersion::V5Will`], [`MqttConnectVersion::V5ReceiveMaximum`],
+    /// and [`MqttConnectVersion::V5RequestResponse`]. The error text does not
+    /// include the key.
+    pub fn store(
+        &mut self,
+        key: &str,
+        version: MqttConnectVersion<'_>,
+    ) -> Result<Option<u32>, TransportError> {
+        if key.is_empty() {
+            return Err(TransportError::new("MQTT session key is empty"));
+        }
+        if key.as_bytes().contains(&0) {
+            return Err(TransportError::new("MQTT session key is rejected"));
+        }
+        match version {
+            MqttConnectVersion::V5CleanStart0 {
+                session_expiry_secs,
+            } => {
+                self.rows.insert(key.to_owned(), session_expiry_secs);
+                Ok(Some(session_expiry_secs))
+            }
+            MqttConnectVersion::V5 { .. } => {
+                self.rows.remove(key);
+                Ok(None)
+            }
+            MqttConnectVersion::V311
+            | MqttConnectVersion::V5Will { .. }
+            | MqttConnectVersion::V5ReceiveMaximum { .. }
+            | MqttConnectVersion::V5RequestResponse { .. } => {
+                Err(TransportError::new("MQTT session variant is rejected"))
+            }
+        }
+    }
+
+    /// Read the stored expiry. The row stays.
+    pub fn lookup(&self, key: &str) -> Option<u32> {
+        self.rows.get(key).copied()
+    }
 }
 
 /// Write one CONNECT frame.
 ///
-/// Level 3.1.1 is `0x04` and has no properties. Level 5 is `0x05` and carries
+/// Level 3.1.1 is `0x04` and has no properties. Level 5 is `0x05`.
+/// [`MqttConnectVersion::V5`] and [`MqttConnectVersion::V5CleanStart0`] carry
 /// exactly Session Expiry Interval in the connect properties. Username,
 /// password, and bit 0 stay clear. [`MqttConnectVersion::V5`] sets Clean Start
 /// (bit 1). [`MqttConnectVersion::V5CleanStart0`] leaves that bit clear.
@@ -494,7 +583,11 @@ pub enum MqttConnectVersion<'a> {
 /// the will property length, the topic, and the body after the client id.
 /// [`MqttConnectVersion::V5ReceiveMaximum`] keeps flags `0x02` and writes
 /// Receive Maximum `0x21` as two bytes after Session Expiry. The property
-/// length is then `0x08`.
+/// length is then `0x08`. [`MqttConnectVersion::V5RequestResponse`] keeps
+/// flags `0x02` and writes Request Response Information `0x19` then Response
+/// Information `0x1A`, each as one byte `0` or `1`, after Session Expiry. The
+/// property length is then `0x09`. An absent property on the other variants
+/// is not replaced by byte `0`.
 /// Remaining length is an MQTT variable byte integer of at most four bytes; a
 /// length of `0..=127` is still one byte. The function does not open a socket
 /// and does not write a `WSU2` envelope.
@@ -508,9 +601,10 @@ pub enum MqttConnectVersion<'a> {
 /// in four bytes. `MQTT will topic is empty` and `MQTT will topic is rejected`
 /// name an empty topic and a topic that contains a zero byte.
 /// `MQTT will qos is rejected` names a QoS other than `0`, `1`, or `2`.
-/// `MQTT receive maximum is rejected` names a Receive Maximum of `0`. The error
-/// text does not include the client id, the will topic, the will body, or the
-/// rejected maximum.
+/// `MQTT receive maximum is rejected` names a Receive Maximum of `0`.
+/// `MQTT request response is rejected` names a byte other than `0` or `1`.
+/// The error text does not include the client id, the will topic, the will
+/// body, the rejected maximum, or the rejected byte.
 pub fn encode_connect_frame(
     version: MqttConnectVersion<'_>,
     client_id: &str,
@@ -525,14 +619,14 @@ pub fn encode_connect_frame(
     let Ok(id_len) = u16::try_from(client_id.len()) else {
         return Err(TransportError::new("MQTT connect frame is too long"));
     };
-    let (level, flags, expiry, receive_maximum, will) = match version {
-        MqttConnectVersion::V311 => (0x04, 0x02, None, None, None),
-        MqttConnectVersion::V5 { session_expiry_secs } => {
-            (0x05, 0x02, Some(session_expiry_secs), None, None)
-        }
-        MqttConnectVersion::V5CleanStart0 { session_expiry_secs } => {
-            (0x05, 0x00, Some(session_expiry_secs), None, None)
-        }
+    let (level, flags, expiry, receive_maximum, will, response_bytes) = match version {
+        MqttConnectVersion::V311 => (0x04, 0x02, None, None, None, None),
+        MqttConnectVersion::V5 {
+            session_expiry_secs,
+        } => (0x05, 0x02, Some(session_expiry_secs), None, None, None),
+        MqttConnectVersion::V5CleanStart0 {
+            session_expiry_secs,
+        } => (0x05, 0x00, Some(session_expiry_secs), None, None, None),
         MqttConnectVersion::V5Will {
             session_expiry_secs,
             qos,
@@ -550,6 +644,7 @@ pub fn encode_connect_frame(
                 topic,
                 body,
             }),
+            None,
         ),
         MqttConnectVersion::V5ReceiveMaximum {
             session_expiry_secs,
@@ -564,6 +659,24 @@ pub fn encode_connect_frame(
                 Some(session_expiry_secs),
                 Some(receive_maximum),
                 None,
+                None,
+            )
+        }
+        MqttConnectVersion::V5RequestResponse {
+            session_expiry_secs,
+            request_response,
+            response_information,
+        } => {
+            if request_response > 1 || response_information > 1 {
+                return Err(TransportError::new("MQTT request response is rejected"));
+            }
+            (
+                0x05,
+                0x02,
+                Some(session_expiry_secs),
+                None,
+                None,
+                Some((request_response, response_information)),
             )
         }
     };
@@ -573,7 +686,15 @@ pub fn encode_connect_frame(
     variable.push(flags);
     variable.extend_from_slice(&keep_alive_secs.to_be_bytes());
     if let Some(session_expiry_secs) = expiry {
-        if let Some(receive_maximum) = receive_maximum {
+        if let Some((request_response, response_information)) = response_bytes {
+            variable.push(0x09);
+            variable.push(0x11);
+            variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
+            variable.push(0x19);
+            variable.push(request_response);
+            variable.push(0x1a);
+            variable.push(response_information);
+        } else if let Some(receive_maximum) = receive_maximum {
             variable.push(0x08);
             variable.push(0x11);
             variable.extend_from_slice(&session_expiry_secs.to_be_bytes());
@@ -2297,6 +2418,202 @@ mod tests {
                 .to_string(),
             "MQTT subscribe frame is too long"
         );
+    }
+
+    #[test]
+    fn mqtt5_session_frame_matches_the_vectors() {
+        let both = encode_connect_frame(
+            MqttConnectVersion::V5RequestResponse {
+                session_expiry_secs: 60,
+                request_response: 1,
+                response_information: 1,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        let golden = [
+            0x10, 0x1b, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x09, 0x11,
+            0x00, 0x00, 0x00, 0x3c, 0x19, 0x01, 0x1a, 0x01, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d,
+            0x61,
+        ];
+        assert_eq!(both, golden);
+        for (request_response, response_information, request_byte, response_byte) in [
+            (0u8, 0u8, 0x00, 0x00),
+            (0, 1, 0x00, 0x01),
+            (1, 0, 0x01, 0x00),
+        ] {
+            let frame = encode_connect_frame(
+                MqttConnectVersion::V5RequestResponse {
+                    session_expiry_secs: 60,
+                    request_response,
+                    response_information,
+                },
+                "rpc-a",
+                15,
+            )
+            .unwrap();
+            let mut expected = golden;
+            expected[19] = request_byte;
+            expected[21] = response_byte;
+            assert_eq!(frame, expected);
+        }
+        let two = encode_connect_frame(
+            MqttConnectVersion::V5RequestResponse {
+                session_expiry_secs: 60,
+                request_response: 2,
+                response_information: 1,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(two.to_string(), "MQTT request response is rejected");
+        assert!(!two.to_string().contains('2'));
+        let high = encode_connect_frame(
+            MqttConnectVersion::V5RequestResponse {
+                session_expiry_secs: 60,
+                request_response: 1,
+                response_information: 255,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap_err();
+        assert_eq!(high.to_string(), "MQTT request response is rejected");
+        assert!(!high.to_string().contains("255"));
+    }
+
+    #[test]
+    fn mqtt5_session_table_stores_clean_start_zero() {
+        let mut table = MqttSessionTable::new();
+        assert_eq!(table.lookup("rpc-a"), None);
+        let stored = table
+            .store(
+                "rpc-a",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 60,
+                },
+            )
+            .unwrap();
+        assert_eq!(stored, Some(60));
+        assert_eq!(table.lookup("rpc-a"), Some(60));
+        assert_eq!(table.lookup("rpc-a"), Some(60));
+        let zero = table
+            .store(
+                "rpc-a",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(zero, Some(0));
+        assert_eq!(table.lookup("rpc-a"), Some(0));
+        let replaced = table
+            .store(
+                "rpc-a",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 9,
+                },
+            )
+            .unwrap();
+        assert_eq!(replaced, Some(9));
+        let other = table
+            .store(
+                "rpc-b",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 4,
+                },
+            )
+            .unwrap();
+        assert_eq!(other, Some(4));
+        let forgotten = table
+            .store(
+                "rpc-a",
+                MqttConnectVersion::V5 {
+                    session_expiry_secs: 99,
+                },
+            )
+            .unwrap();
+        assert_eq!(forgotten, None);
+        assert_eq!(table.lookup("rpc-a"), None);
+        assert_eq!(table.lookup("rpc-b"), Some(4));
+        let absent = table
+            .store(
+                "rpc-c",
+                MqttConnectVersion::V5 {
+                    session_expiry_secs: 12,
+                },
+            )
+            .unwrap();
+        assert_eq!(absent, None);
+        assert_eq!(table.lookup("rpc-c"), None);
+        assert_eq!(table.lookup("rpc-b"), Some(4));
+
+        let will = table
+            .store(
+                "rpc-b",
+                MqttConnectVersion::V5Will {
+                    session_expiry_secs: 60,
+                    qos: 0,
+                    retain: false,
+                    delay_secs: None,
+                    topic: "rpc/will",
+                    body: b"body",
+                },
+            )
+            .unwrap_err();
+        assert_eq!(will.to_string(), "MQTT session variant is rejected");
+        let maximum = table
+            .store(
+                "rpc-b",
+                MqttConnectVersion::V5ReceiveMaximum {
+                    session_expiry_secs: 60,
+                    receive_maximum: 2,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(maximum.to_string(), "MQTT session variant is rejected");
+        let request = table
+            .store(
+                "rpc-b",
+                MqttConnectVersion::V5RequestResponse {
+                    session_expiry_secs: 60,
+                    request_response: 1,
+                    response_information: 1,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(request.to_string(), "MQTT session variant is rejected");
+        let v311 = table.store("rpc-b", MqttConnectVersion::V311).unwrap_err();
+        assert_eq!(v311.to_string(), "MQTT session variant is rejected");
+        assert_eq!(table.lookup("rpc-b"), Some(4));
+
+        let empty = table
+            .store(
+                "",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 3,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT session key is empty");
+        assert_eq!(table.lookup("rpc-b"), Some(4));
+        let key = "ab\0cd";
+        let nul = table
+            .store(
+                key,
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 3,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT session key is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("ab"));
+        assert!(!nul.to_string().contains("cd"));
+        assert_eq!(table.lookup("rpc-b"), Some(4));
+        assert_eq!(table.lookup(key), None);
     }
 
     #[tokio::test]
