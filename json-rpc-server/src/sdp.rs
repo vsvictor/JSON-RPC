@@ -5,6 +5,7 @@
 //! zero, and a `c=` line that is not at session level. `a=rtpmap` may carry
 //! one channels count from 1. `a=fmtp` is one `<token>=<token>`. The `o=` and
 //! `c=` pair is `IP4` or one canonical `IP6` address, without a zone or a prefix.
+//! The `m=` protocol is `RTP/AVP` or `RTP/SAVP`. The RTP packet is not encrypted.
 
 use serde_json::{Value, json};
 
@@ -46,13 +47,16 @@ fn accepted(text: &str) -> bool {
     if origin_addr != connection_addr {
         return false;
     }
-    if !(version(lines[0]) && lines[2] == "s=-" && timing(lines[4]) && media(lines[5], "96")) {
+    let Some(proto) = media(lines[5], "96") else {
+        return false;
+    };
+    if !(version(lines[0]) && lines[2] == "s=-" && timing(lines[4])) {
         return false;
     }
     match lines.len() {
         6 => true,
         7 => rtpmap(lines[6], "96") || fmtp(lines[6]),
-        9 => rtpmap(lines[6], "96") && media(lines[7], "97") && rtpmap(lines[8], "97"),
+        9 => rtpmap(lines[6], "96") && media(lines[7], "97") == Some(proto) && rtpmap(lines[8], "97"),
         _ => false,
     }
 }
@@ -204,17 +208,28 @@ fn timing(line: &str) -> bool {
     canonical_u64(start).is_some() && canonical_u64(stop).is_some()
 }
 
-fn media(line: &str, fmt: &str) -> bool {
+/// Kind `audio`, one fmt, and protocol `RTP/AVP` or `RTP/SAVP`.
+/// The returned token is the protocol when the line is accepted.
+fn media(line: &str, fmt: &str) -> Option<&'static str> {
     let Some(rest) = line.strip_prefix("m=") else {
-        return false;
+        return None;
     };
     let Some([kind, port, protocol, format]) = fields(rest) else {
-        return false;
+        return None;
     };
-    kind == "audio"
+    let proto = match protocol {
+        "RTP/AVP" => "RTP/AVP",
+        "RTP/SAVP" => "RTP/SAVP",
+        _ => return None,
+    };
+    if kind == "audio"
         && canonical_u64(port).is_some_and(|value| value <= 65_535)
-        && protocol == "RTP/AVP"
         && format == fmt
+    {
+        Some(proto)
+    } else {
+        None
+    }
 }
 
 /// One space between fields. No space at either end.
@@ -535,6 +550,66 @@ a=rtpmap:97 opus/48000\r\n";
         let port_max = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 65535 RTP/AVP 97", 1);
         let response = call(json!({ "sdp": &port_max }), 34).await;
         assert_same(&response, &port_max, 34);
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_rtp_savp_on_the_same_profile() {
+        let seven = "\
+v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 9 RTP/SAVP 96\r\n\
+a=rtpmap:96 json-rpc/8000\r\n";
+        assert_eq!(
+            seven.as_bytes(),
+            b"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9 RTP/SAVP 96\r\na=rtpmap:96 json-rpc/8000\r\n"
+        );
+        let response = call(json!({ "sdp": seven }), 40).await;
+        assert_same(&response, seven, 40);
+        let six = seven.trim_end_matches("a=rtpmap:96 json-rpc/8000\r\n");
+        let response = call(json!({ "sdp": six }), 41).await;
+        assert_same(&response, six, 41);
+        for (id, map) in [
+            (42, "a=rtpmap:96 json-rpc/8000/2\r\n"),
+            (43, "a=fmtp:96 level=0\r\n"),
+        ] {
+            let text = format!("{six}{map}");
+            let response = call(json!({ "sdp": &text }), id).await;
+            assert_same(&response, &text, id);
+        }
+        let v6 = seven
+            .replacen("o=- 0 0 IN IP4 127.0.0.1", "o=- 0 0 IN IP6 ::1", 1)
+            .replacen("c=IN IP4 127.0.0.1", "c=IN IP6 ::1", 1);
+        let response = call(json!({ "sdp": &v6 }), 44).await;
+        assert_same(&response, &v6, 44);
+        let both = NINE.replace("RTP/AVP", "RTP/SAVP");
+        let response = call(json!({ "sdp": &both }), 45).await;
+        assert_same(&response, &both, 45);
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_rejects_other_media_protocols() {
+        let six = "\
+v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 9 RTP/AVP 96\r\n";
+        let mut rejected = Vec::new();
+        for proto in ["RTP/AVPF", "RTP/SAVPF", "udp", "rtp/savp", "RTP/SAVP/"] {
+            rejected.push(six.replacen("RTP/AVP", proto, 1));
+        }
+        rejected.push(NINE.replacen("m=audio 9 RTP/AVP 96", "m=audio 9 RTP/SAVP 96", 1));
+        rejected.push(NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 9 RTP/SAVP 97", 1));
+        for text in &rejected {
+            let response = call(json!({ "sdp": text }), 8).await;
+            assert_invalid(&response);
+            assert_eq!(response["id"], 8);
+            assert_eq!(response["jsonrpc"], "2.0");
+        }
     }
 
     #[tokio::test]
