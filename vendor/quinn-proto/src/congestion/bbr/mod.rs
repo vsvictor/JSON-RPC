@@ -62,6 +62,11 @@ pub struct Bbr {
     round_wo_bw_gain: u64,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
+    probe_bw_numbers: Option<ProbeBwNumbers>,
+    probe_bw_phase: Option<ProbeBwPhase>,
+    stored_headroom: Option<u64>,
+    stored_short_term: Option<u64>,
+    stored_undo: Option<UndoState>,
 }
 
 impl Bbr {
@@ -103,6 +108,11 @@ impl Bbr {
             round_wo_bw_gain: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
+            probe_bw_numbers: None,
+            probe_bw_phase: None,
+            stored_headroom: None,
+            stored_short_term: None,
+            stored_undo: None,
         }
     }
 
@@ -113,6 +123,10 @@ impl Bbr {
     }
 
     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
+        if let Some(numbers) = self.collected_probe_bw_numbers() {
+            self.enter_collected_probe_bw(numbers);
+            return;
+        }
         self.mode = Mode::ProbeBw;
         self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
         self.last_cycle_start = Some(now);
@@ -161,6 +175,12 @@ impl Bbr {
     }
 
     fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
+        if let Some(numbers) = self.collected_probe_bw_numbers() {
+            if let Some(phase) = self.probe_bw_phase {
+                self.update_collected_probe_bw(numbers, phase);
+                return;
+            }
+        }
         // In most cases, the cycle is advanced after an RTT passes.
         let mut should_advance_gain_cycling = self
             .last_cycle_start
@@ -201,6 +221,51 @@ impl Bbr {
             }
             self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
         }
+    }
+
+    /// `Some` only when the number record is collected.
+    /// A spurious record with no saved Undo is not collected yet.
+    fn collected_probe_bw_numbers(&self) -> Option<ProbeBwNumbers> {
+        let numbers = self.probe_bw_numbers?;
+        if numbers.spurious && numbers.saved.is_none() {
+            None
+        } else {
+            Some(numbers)
+        }
+    }
+
+    /// One ProbeBW entry from already collected numbers. Does not read `now`
+    /// and does not advance `current_cycle_offset`.
+    fn enter_collected_probe_bw(&mut self, numbers: ProbeBwNumbers) {
+        self.stored_short_term = inflight_shortterm(numbers.short_term);
+        self.stored_headroom = headroom(numbers.limit, numbers.smss);
+        if let Some(restored) = restore_collected_undo(&numbers) {
+            self.stored_undo = Some(restored);
+        } else if numbers.loss && !numbers.spurious {
+            self.stored_undo = Some(save_undo(
+                None,
+                numbers.bw_shortterm,
+                self.stored_short_term,
+                numbers.limit,
+            ));
+        }
+        let limit = collected_cruise_limit(&numbers);
+        let (cruise, down) = collected_cruise_and_down(&numbers, limit);
+        let entered = advance_collected(ProbeBwStep::Enter, &numbers, cruise, down);
+        let phase = advance_collected(ProbeBwStep::In(entered), &numbers, cruise, down);
+        self.probe_bw_phase = Some(phase);
+        self.mode = Mode::ProbeBw;
+        self.pacing_gain = probe_bw_gains(phase).0 as f32 / 1000.0;
+    }
+
+    /// Recompute the phase from the record. Does not read `now`, does not run
+    /// `K_PACING_GAIN`, and does not write the stored Undo again.
+    fn update_collected_probe_bw(&mut self, numbers: ProbeBwNumbers, phase: ProbeBwPhase) {
+        let limit = collected_cruise_limit(&numbers);
+        let (cruise, down) = collected_cruise_and_down(&numbers, limit);
+        let phase = advance_collected(ProbeBwStep::In(phase), &numbers, cruise, down);
+        self.probe_bw_phase = Some(phase);
+        self.pacing_gain = probe_bw_gains(phase).0 as f32 / 1000.0;
     }
 
     fn maybe_exit_startup_or_drain(&mut self, now: Instant, in_flight: u64) {
@@ -736,10 +801,31 @@ fn quantization_budget(inflight: u64, offload_budget: u64, min_pipe_cwnd: u64) -
     inflight.max(offload_budget).max(min_pipe_cwnd)
 }
 
+/// Numbers already collected for one ProbeBW decision.
+///
+/// The packet path does not read the controller clock to choose a phase.
+/// `spurious` with `saved == None` means the record is not collected yet.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct ProbeBwNumbers {
+    inflight: u64,
+    limit: Option<u64>,
+    bdp: u64,
+    smss: u64,
+    bw_shortterm: Option<u64>,
+    short_term: Option<u64>,
+    loss: bool,
+    elapsed: u64,
+    down_bound: u64,
+    round_start: bool,
+    spurious: bool,
+    saved: Option<UndoState>,
+}
+
 /// Four ProbeBW phases from draft-ietf-ccwg-bbr-07 §5.3.3. Separate from [`Mode`].
 ///
-/// The packet path does not call these functions. Startup `2.77` and Drain `0.5`
-/// are not represented here and do not replace `K_DEFAULT_HIGH_GAIN`.
+/// A collected [`ProbeBwNumbers`] record makes the packet path take these phases.
+/// Without that record the `K_PACING_GAIN` cycle stays. Startup `2.77` and Drain
+/// `0.5` are not represented here and do not replace `K_DEFAULT_HIGH_GAIN`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ProbeBwPhase {
     Down,
@@ -973,6 +1059,51 @@ fn time_to_go_down(loss: bool, elapsed: u64, bound: u64) -> bool {
     loss || elapsed >= bound
 }
 
+/// Restored Undo when a collected record is a spurious loss with a saved state.
+/// `None` means the CRUISE ceiling stays on `numbers.limit`.
+fn restore_collected_undo(numbers: &ProbeBwNumbers) -> Option<UndoState> {
+    if !numbers.spurious {
+        return None;
+    }
+    Some(restore_undo(
+        numbers
+            .saved
+            .expect("a collected spurious record has a saved undo"),
+        numbers.bw_shortterm,
+        inflight_shortterm(numbers.short_term),
+        numbers.limit,
+    ))
+}
+
+/// Long bound for the CRUISE ceiling. A restored Undo contributes its long bound,
+/// which may be absent. Otherwise the bound is the record's limit.
+fn collected_cruise_limit(numbers: &ProbeBwNumbers) -> Option<u64> {
+    match restore_collected_undo(numbers) {
+        Some(restored) => restored.inflight_longterm,
+        None => numbers.limit,
+    }
+}
+
+fn collected_cruise_and_down(numbers: &ProbeBwNumbers, limit: Option<u64>) -> (bool, bool) {
+    let ceiling = cruise_ceiling(limit);
+    (
+        time_to_cruise(numbers.inflight, ceiling, numbers.bdp),
+        time_to_go_down(numbers.loss, numbers.elapsed, numbers.down_bound),
+    )
+}
+
+/// `false` is `time_to_probe` only. This path has no probe-wait time.
+/// `cruise` is the call of [`time_to_cruise`], not a hardcoded flag.
+fn advance_collected(
+    step: ProbeBwStep,
+    numbers: &ProbeBwNumbers,
+    cruise: bool,
+    down: bool,
+) -> ProbeBwPhase {
+    advance_probe_bw(step, false, cruise, numbers.round_start, down, true)
+        .expect("the ProbeBW cycle stays inside the four phases")
+}
+
 // The gain used for the STARTUP, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 // The newly derived CWND gain for STARTUP, 2.
@@ -993,12 +1124,15 @@ const DRAIN_TO_TARGET: bool = true;
 mod tests {
     use std::sync::Arc;
 
+    use crate::{Duration, Instant};
+
     use super::{
-        Bbr, BbrConfig, Controller, InflightLongterm, ProbeBwPhase, ProbeBwStep, UndoLabel,
-        UndoState, ack_frequency_increment, advance_probe_bw, cruise_ceiling, headroom,
-        inflight_shortterm, offload_budget, probe_bw_ceiling, probe_bw_gains,
-        probe_inflight_longterm_upward, quantization_budget, raise_inflight_longterm_slope,
-        restore_undo, save_undo, send_quantum, time_to_cruise, time_to_go_down,
+        Bbr, BbrConfig, Controller, InflightLongterm, K_DEFAULT_HIGH_GAIN, K_PACING_GAIN, Mode,
+        ProbeBwNumbers, ProbeBwPhase, ProbeBwStep, UndoLabel, UndoState, ack_frequency_increment,
+        advance_probe_bw, cruise_ceiling, headroom, inflight_shortterm, offload_budget,
+        probe_bw_ceiling, probe_bw_gains, probe_inflight_longterm_upward, quantization_budget,
+        raise_inflight_longterm_slope, restore_undo, save_undo, send_quantum, time_to_cruise,
+        time_to_go_down,
     };
 
     const SMSS: u64 = 1200;
@@ -1276,5 +1410,163 @@ mod tests {
         assert!(time_to_go_down(true, 0, 1_000_000));
         assert!(time_to_go_down(false, 1_000_000, 1_000_000));
         assert!(!time_to_go_down(false, 999_999, 1_000_000));
+    }
+
+    fn probe_bw_record(inflight: u64) -> ProbeBwNumbers {
+        ProbeBwNumbers {
+            inflight,
+            limit: Some(10_000),
+            bdp: 8_000,
+            smss: SMSS,
+            bw_shortterm: None,
+            short_term: None,
+            loss: false,
+            elapsed: 0,
+            down_bound: 1,
+            round_start: false,
+            spurious: false,
+            saved: None,
+        }
+    }
+
+    fn fresh_bbr() -> Bbr {
+        Bbr::new(Arc::new(BbrConfig::default()), SMSS as u16)
+    }
+
+    #[test]
+    fn bbr_collected_probe_bw_enters_cruise_or_down_from_the_numbers() {
+        let mut cruise = fresh_bbr();
+        assert_eq!(cruise.mode, Mode::Startup);
+        assert_eq!(cruise.pacing_gain, K_DEFAULT_HIGH_GAIN);
+        cruise.probe_bw_numbers = Some(probe_bw_record(7_999));
+        cruise.enter_probe_bandwidth_mode(Instant::now());
+        assert_eq!(cruise.mode, Mode::ProbeBw);
+        assert_eq!(cruise.probe_bw_phase, Some(ProbeBwPhase::Cruise));
+        assert_eq!(cruise.pacing_gain, 1000.0 / 1000.0);
+        assert_ne!(cruise.pacing_gain, 900.0 / 1000.0);
+        assert_eq!(cruise.stored_headroom, Some(1_500));
+        assert_eq!(cruise.stored_short_term, None);
+        assert_eq!(cruise.stored_undo, None);
+        assert_eq!(cruise.current_cycle_offset, 0);
+
+        let mut down = fresh_bbr();
+        down.probe_bw_numbers = Some(probe_bw_record(8_001));
+        down.enter_probe_bandwidth_mode(Instant::now());
+        assert_eq!(down.probe_bw_phase, Some(ProbeBwPhase::Down));
+        assert_eq!(down.pacing_gain, 900.0 / 1000.0);
+        assert_eq!(down.stored_headroom, Some(1_500));
+        assert_eq!(down.current_cycle_offset, 0);
+
+        let mut loss = fresh_bbr();
+        let mut numbers = probe_bw_record(7_999);
+        numbers.loss = true;
+        loss.probe_bw_numbers = Some(numbers);
+        loss.enter_probe_bandwidth_mode(Instant::now());
+        assert_eq!(loss.probe_bw_phase, Some(ProbeBwPhase::Cruise));
+        assert_eq!(
+            loss.stored_undo,
+            Some(save_undo(None, None, None, Some(10_000)))
+        );
+    }
+
+    #[test]
+    fn bbr_collected_probe_bw_restores_the_saved_long_bound() {
+        let mut bbr = fresh_bbr();
+        bbr.probe_bw_numbers = Some(ProbeBwNumbers {
+            inflight: 2_000,
+            limit: Some(1_000),
+            bdp: 8_000,
+            smss: SMSS,
+            bw_shortterm: Some(700),
+            short_term: Some(2_000),
+            loss: false,
+            elapsed: 0,
+            down_bound: 1,
+            round_start: false,
+            spurious: true,
+            saved: Some(UndoState {
+                label: None,
+                bw_shortterm: None,
+                inflight_shortterm: None,
+                inflight_longterm: Some(10_000),
+            }),
+        });
+        bbr.enter_probe_bandwidth_mode(Instant::now());
+        assert_eq!(bbr.probe_bw_phase, Some(ProbeBwPhase::Cruise));
+        assert_eq!(bbr.pacing_gain, 1000.0 / 1000.0);
+        assert_eq!(bbr.stored_short_term, Some(2_000));
+        assert_eq!(
+            bbr.stored_undo.map(|undo| undo.inflight_longterm),
+            Some(Some(10_000))
+        );
+    }
+
+    #[test]
+    fn bbr_without_a_number_record_keeps_the_pacing_gain_cycle() {
+        let mut bbr = fresh_bbr();
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert!(bbr.probe_bw_numbers.is_none());
+        assert!(bbr.probe_bw_phase.is_none());
+        assert!(bbr.stored_headroom.is_none());
+        assert!(bbr.stored_short_term.is_none());
+        assert!(bbr.stored_undo.is_none());
+        bbr.enter_probe_bandwidth_mode(Instant::now());
+        assert_eq!(bbr.mode, Mode::ProbeBw);
+        assert!(bbr.probe_bw_phase.is_none());
+        assert_eq!(
+            bbr.pacing_gain,
+            K_PACING_GAIN[bbr.current_cycle_offset as usize]
+        );
+
+        let mut uncollected = fresh_bbr();
+        let mut numbers = probe_bw_record(7_999);
+        numbers.spurious = true;
+        numbers.saved = None;
+        uncollected.probe_bw_numbers = Some(numbers);
+        uncollected.enter_probe_bandwidth_mode(Instant::now());
+        assert!(uncollected.probe_bw_phase.is_none());
+        assert_eq!(
+            uncollected.pacing_gain,
+            K_PACING_GAIN[uncollected.current_cycle_offset as usize]
+        );
+    }
+
+    #[test]
+    fn bbr_probe_bw_update_follows_the_collected_numbers() {
+        let mut bbr = fresh_bbr();
+        bbr.probe_bw_numbers = Some(probe_bw_record(8_001));
+        bbr.enter_probe_bandwidth_mode(Instant::now());
+        assert_eq!(bbr.probe_bw_phase, Some(ProbeBwPhase::Down));
+        bbr.probe_bw_numbers = Some(probe_bw_record(7_999));
+        let offset = bbr.current_cycle_offset;
+        bbr.update_gain_cycle_phase(Instant::now(), 7_999);
+        assert_eq!(bbr.probe_bw_phase, Some(ProbeBwPhase::Cruise));
+        assert_eq!(bbr.pacing_gain, 1000.0 / 1000.0);
+        assert_eq!(bbr.current_cycle_offset, offset);
+        assert!(bbr.last_cycle_start.is_none());
+
+        bbr.probe_bw_phase = Some(ProbeBwPhase::Up);
+        let mut loss = probe_bw_record(7_999);
+        loss.loss = true;
+        bbr.probe_bw_numbers = Some(loss);
+        bbr.update_gain_cycle_phase(Instant::now(), 7_999);
+        assert_eq!(bbr.probe_bw_phase, Some(ProbeBwPhase::Down));
+        assert_eq!(bbr.pacing_gain, 900.0 / 1000.0);
+        assert_eq!(bbr.current_cycle_offset, offset);
+
+        let mut cycling = fresh_bbr();
+        cycling.probe_bw_numbers = Some(probe_bw_record(7_999));
+        cycling.probe_bw_phase = None;
+        cycling.pacing_gain = 1.0;
+        cycling.min_rtt = Duration::from_millis(1);
+        cycling.last_cycle_start = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .expect("the test clock reaches ten seconds back"),
+        );
+        cycling.update_gain_cycle_phase(Instant::now(), 0);
+        assert!(cycling.probe_bw_phase.is_none());
+        assert_eq!(cycling.current_cycle_offset, 1);
+        assert_eq!(cycling.pacing_gain, K_PACING_GAIN[1]);
     }
 }
