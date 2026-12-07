@@ -1,0 +1,11 @@
+Хост api.mobilespace.app. Журнал tools/phase-13-linux.txt: Linux 6.8.0-136-generic x86_64, api.mobilespace.app.
+
+dccp 127.0.0.1:40781
+["ok"]
+ws-dccp 127.0.0.1:33833
+["ok"]
+
+cargo test --locked -p json-rpc --test dialects_on_datagram
+cargo test --locked -p json-rpc --test dialects_on_datagram завершився кодом 0. Рядків skip: для udplite, ws-udplite, dccp і ws-dccp немає.
+
+Цей журнал клітинку не піднімає. Проходженням macOS, Windows чи armeabi-v7a він не є.

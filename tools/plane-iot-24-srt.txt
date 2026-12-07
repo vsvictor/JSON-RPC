@@ -1,0 +1,9 @@
+Хост api.mobilespace.app. Файл tools/phase-13-linux.txt рядка сокета SRT не містить.
+
+З tools/plan-after-9-srt.txt:
+SRT_LIVE_TRANSMIT: /usr/bin/srt-live-transmit
+Прогін 47695644546.
+
+Цей прогін не є хостом api.mobilespace.app.
+
+Проходженням SRT на пристрої цей журнал не є.

@@ -1,0 +1,11 @@
+Хост api.mobilespace.app. Журнал tools/phase-13-linux.txt: Linux 6.8.0-136-generic x86_64, api.mobilespace.app.
+
+sctp 127.0.0.1:40091
+["ok"]
+ws-sctp 127.0.0.1:37858
+["ok"]
+
+cargo test --locked -p json-rpc --test sctp_stream
+cargo test --locked -p json-rpc --test sctp_stream завершився кодом 0. Живий шлях, включно з PeelOff і Shared.
+
+Цей журнал клітинку не піднімає. Проходженням macOS, Windows чи armeabi-v7a він не є.
