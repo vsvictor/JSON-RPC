@@ -1,7 +1,9 @@
-//! Six-line SDP profile for `rpc.sdp`, or those six lines and one `a=rtpmap`.
+//! Six-line SDP profile for `rpc.sdp`, or those six lines and one `a=rtpmap`
+//! or one `a=fmtp`.
 //!
 //! A success returns the same string. The profile refuses a lone LF, a leading
-//! zero, and a `c=` line that is not at session level.
+//! zero, and a `c=` line that is not at session level. `a=rtpmap` may carry
+//! one channels count from 1. `a=fmtp` is one `<token>=<token>`.
 
 use serde_json::{Value, json};
 
@@ -25,7 +27,8 @@ pub(crate) fn call(params: Value) -> Result<Value, RpcError> {
 }
 
 /// Exactly `v=`, `o=`, `s=`, `c=`, `t=`, `m=`, each ending in CRLF.
-/// A seventh record, when present, is one `a=rtpmap` immediately after `m=`.
+/// A seventh record, when present, is one `a=rtpmap` or one `a=fmtp`
+/// immediately after `m=`.
 fn accepted(text: &str) -> bool {
     let Some(lines) = crlf_lines(text) else {
         return false;
@@ -39,7 +42,7 @@ fn accepted(text: &str) -> bool {
     if !six {
         return false;
     }
-    lines.len() == 6 || rtpmap(lines[6])
+    lines.len() == 6 || rtpmap(lines[6]) || fmtp(lines[6])
 }
 
 /// Six or seven CRLF records and nothing after the last one. A bare LF or CR fails.
@@ -71,18 +74,44 @@ fn crlf_lines(text: &str) -> Option<Vec<&str>> {
     Some(lines)
 }
 
-/// `a=rtpmap:96 <token>/<clock>`. One space after `96`. No space around `=` or `/`.
+/// `a=rtpmap:96 <token>/<clock>` or `a=rtpmap:96 <token>/<clock>/<channels>`.
 ///
-/// `token` is one or more RFC 8866 §9 `token-char`. `clock` is a canonical
-/// decimal from 1 that fits in `u64`. Channels are not accepted.
+/// One space after `96`. No space around `/`. `token` is one or more RFC 8866
+/// §9 `token-char`. `clock` and `channels` are canonical decimals from 1 that
+/// fit in `u64`. A second slash, an empty segment, `0`, and a leading zero
+/// are refused. The form without channels stays accepted.
 fn rtpmap(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("a=rtpmap:96 ") else {
         return false;
     };
-    let Some((token, clock)) = rest.split_once('/') else {
+    let mut parts = rest.split('/');
+    let Some(token) = parts.next() else {
         return false;
     };
-    !clock.contains('/') && token_chars(token) && canonical_u64(clock).is_some_and(|value| value >= 1)
+    let Some(clock) = parts.next() else {
+        return false;
+    };
+    let channels = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    token_chars(token)
+        && canonical_u64(clock).is_some_and(|value| value >= 1)
+        && channels.is_none_or(|text| canonical_u64(text).is_some_and(|value| value >= 1))
+}
+
+/// `a=fmtp:96 <token>=<token>`. One space after `96`. Exactly one `=`.
+///
+/// Name and value are RFC 8866 §9 `token-char`. A space, a second `=`, a
+/// semicolon, and an empty side are refused.
+fn fmtp(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("a=fmtp:96 ") else {
+        return false;
+    };
+    let Some((name, value)) = rest.split_once('=') else {
+        return false;
+    };
+    !value.contains('=') && token_chars(name) && token_chars(value)
 }
 
 /// RFC 8866 §9 `token-char`: excludes space and `/`.
@@ -287,6 +316,21 @@ m=audio 0 RTP/AVP 96\r\n";
         let opus = format!("{GOLDEN}a=rtpmap:96 opus/48000\r\n");
         let response = call(json!({ "sdp": &opus }), 10).await;
         assert_same(&response, &opus, 10);
+        let opus_second = format!("{SECOND}a=rtpmap:96 opus/48000\r\n");
+        let response = call(json!({ "sdp": &opus_second }), 11).await;
+        assert_same(&response, &opus_second, 11);
+        for (id, map) in [
+            (12, "a=rtpmap:96 json-rpc/8000/2\r\n"),
+            (14, "a=rtpmap:96 json-rpc/8000/1\r\n"),
+            (16, "a=fmtp:96 level=0\r\n"),
+        ] {
+            let golden = format!("{GOLDEN}{map}");
+            let response = call(json!({ "sdp": &golden }), id).await;
+            assert_same(&response, &golden, id);
+            let second = format!("{SECOND}{map}");
+            let response = call(json!({ "sdp": &second }), id + 1).await;
+            assert_same(&response, &second, id + 1);
+        }
     }
 
     #[tokio::test]
@@ -305,9 +349,21 @@ t=0 0\r\n";
         let port_wide = GOLDEN.replacen("m=audio 9 ", "m=audio 65536 ", 1);
         let port_zero = GOLDEN.replacen("m=audio 9 ", "m=audio 09 ", 1);
         let bare = format!("{GOLDEN}a=rtpmap:96\r\n");
-        let channels = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/2\r\n");
         let other_type = format!("{GOLDEN}a=rtpmap:97 json-rpc/8000\r\n");
         let fmtp = format!("{GOLDEN}a=fmtp:96 0\r\n");
+        let channels_zero = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/0\r\n");
+        let channels_leading = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/02\r\n");
+        let channels_empty = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/\r\n");
+        let channels_two = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/2/2\r\n");
+        let fmtp_name = format!("{GOLDEN}a=fmtp:96 level\r\n");
+        let fmtp_empty_value = format!("{GOLDEN}a=fmtp:96 level=\r\n");
+        let fmtp_empty_name = format!("{GOLDEN}a=fmtp:96 =0\r\n");
+        let fmtp_tight = format!("{GOLDEN}a=fmtp:96level=0\r\n");
+        let fmtp_gap = format!("{GOLDEN}a=fmtp:96  level=0\r\n");
+        let fmtp_extra = format!("{GOLDEN}a=fmtp:96 level=0 extra\r\n");
+        let fmtp_other = format!("{GOLDEN}a=fmtp:97 level=0\r\n");
+        let ptime = format!("{GOLDEN}a=ptime:20\r\n");
+        let both = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/2\r\na=fmtp:96 level=0\r\n");
         let leading_zero = format!("{GOLDEN}a=rtpmap:96 json-rpc/08000\r\n");
         let clock_zero = format!("{GOLDEN}a=rtpmap:96 json-rpc/0\r\n");
         let two = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000\r\na=rtpmap:96 opus/48000\r\n");
@@ -331,9 +387,21 @@ m=audio 9 RTP/AVP 96\r\n";
             port_wide.as_str(),
             port_zero.as_str(),
             bare.as_str(),
-            channels.as_str(),
             other_type.as_str(),
             fmtp.as_str(),
+            channels_zero.as_str(),
+            channels_leading.as_str(),
+            channels_empty.as_str(),
+            channels_two.as_str(),
+            fmtp_name.as_str(),
+            fmtp_empty_value.as_str(),
+            fmtp_empty_name.as_str(),
+            fmtp_tight.as_str(),
+            fmtp_gap.as_str(),
+            fmtp_extra.as_str(),
+            fmtp_other.as_str(),
+            ptime.as_str(),
+            both.as_str(),
             leading_zero.as_str(),
             clock_zero.as_str(),
             two.as_str(),
