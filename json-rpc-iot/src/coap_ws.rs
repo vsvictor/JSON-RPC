@@ -192,6 +192,98 @@ fn csm_message() -> Message {
     Message::binary(Bytes::from_static(CSM))
 }
 
+/// CSM with one Max-Message-Size option. The uint is 1152, RFC 7252 §3.2,
+/// without a leading zero. This frame does not replace [`CSM`].
+fn encode_csm_max_message_size() -> Vec<u8> {
+    vec![0x00, 0xE1, 0x22, 0x04, 0x80]
+}
+
+/// Reads that one option. Any other frame, including a leading zero or a
+/// non-zero Len nibble, is rejected. `decode_message` still skips option 2.
+fn decode_csm_max_message_size(bytes: &[u8]) -> Result<u16, TransportError> {
+    if bytes.len() < 2 || bytes[0] != 0x00 || bytes[1] != CODE_CSM {
+        return Err(TransportError::new("CoAP CSM option is rejected"));
+    }
+    let mut rest = &bytes[2..];
+    if rest.is_empty() || rest[0] == 0xff {
+        return Err(TransportError::new("CoAP CSM option is rejected"));
+    }
+    let header = rest[0];
+    rest = &rest[1..];
+    let (delta, next) = csm_nibble(rest, header >> 4)?;
+    let (length, value) = csm_nibble(next, header & 0x0f)?;
+    if delta != 2 || value.len() != usize::from(length) {
+        return Err(TransportError::new("CoAP CSM option is rejected"));
+    }
+    if value.len() != 2 || value[0] == 0 {
+        return Err(TransportError::new("CoAP CSM option is rejected"));
+    }
+    let size = u16::from_be_bytes([value[0], value[1]]);
+    if size != 1152 {
+        return Err(TransportError::new("CoAP CSM option is rejected"));
+    }
+    Ok(size)
+}
+
+fn csm_nibble<'a>(bytes: &'a [u8], nibble: u8) -> Result<(u16, &'a [u8]), TransportError> {
+    let rejected = || TransportError::new("CoAP CSM option is rejected");
+    match nibble {
+        0..=12 => Ok((u16::from(nibble), bytes)),
+        13 => {
+            let (byte, rest) = bytes.split_first().ok_or_else(rejected)?;
+            Ok((u16::from(*byte) + 13, rest))
+        }
+        14 => {
+            if bytes.len() < 2 {
+                return Err(rejected());
+            }
+            let extra = u16::from_be_bytes([bytes[0], bytes[1]]);
+            Ok((extra.checked_add(269).ok_or_else(rejected)?, &bytes[2..]))
+        }
+        _ => Err(rejected()),
+    }
+}
+
+fn signal_code(code: u8) -> bool {
+    matches!(
+        code,
+        CODE_PING_SIGNAL | CODE_PONG_SIGNAL | CODE_RELEASE | CODE_ABORT
+    )
+}
+
+/// Ping, Pong, Release, or Abort. The frame is the token length, the code,
+/// and the token. Options and a body are not written.
+fn encode_signal(code: u8, token: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if !signal_code(code) {
+        return Err(TransportError::new("CoAP signal code is rejected"));
+    }
+    if token.len() > 8 {
+        return Err(TransportError::new("CoAP signal token is rejected"));
+    }
+    let mut out = Vec::with_capacity(2 + token.len());
+    out.push(u8::try_from(token.len()).expect("a token of at most 8 bytes fits in u8"));
+    out.push(code);
+    out.extend_from_slice(token);
+    Ok(out)
+}
+
+/// Reads a signal frame. A non-zero Len nibble, a token length above 8,
+/// a length other than `2 + TKL`, or a code outside 7.02..=7.05 is rejected.
+fn decode_signal(bytes: &[u8]) -> Result<(u8, Vec<u8>), TransportError> {
+    if bytes.len() < 2 || bytes[0] >> 4 != 0 {
+        return Err(TransportError::new("CoAP signal frame is rejected"));
+    }
+    let tkl = usize::from(bytes[0] & 0x0f);
+    if tkl > 8 || bytes.len() != 2 + tkl {
+        return Err(TransportError::new("CoAP signal frame is rejected"));
+    }
+    let code = bytes[1];
+    if !signal_code(code) {
+        return Err(TransportError::new("CoAP signal code is rejected"));
+    }
+    Ok((code, bytes[2..].to_vec()))
+}
+
 fn json_lacks_id(document: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(document) else {
         return false;
@@ -1444,5 +1536,50 @@ mod tests {
         assert!(note.block2.is_none());
         assert_eq!(note.token, token);
         server.shutdown().await;
+    }
+
+    #[test]
+    fn ws_coap_csm_option_writes_1152_and_signal_frames_have_no_body() {
+        assert_eq!(CSM, [0x00, 0xE1]);
+        assert_eq!(MAX_PACKET, 1152);
+        let csm = encode_csm_max_message_size();
+        assert_eq!(csm, [0x00, 0xE1, 0x22, 0x04, 0x80]);
+        assert_ne!(csm, [0x00, 0xE1]);
+        assert_eq!(decode_csm_max_message_size(&csm).unwrap(), 1152);
+        assert!(decode_csm_max_message_size(&[0x00, 0xE1]).is_err());
+        assert!(decode_csm_max_message_size(&[0x00, 0xE1, 0x23, 0x00, 0x04, 0x80]).is_err());
+        assert!(decode_csm_max_message_size(&[0x30, 0xE1, 0x22, 0x04, 0x80]).is_err());
+        assert!(decode_csm_max_message_size(&[0x00, 0xE1, 0x22, 0x04, 0x81]).is_err());
+        let skipped = decode_message(&csm).unwrap();
+        assert_eq!(skipped.code, 0xE1);
+        assert!(skipped.payload.is_empty());
+        assert!(skipped.token.is_empty());
+
+        assert_eq!(encode_signal(0xE2, &[]).unwrap(), [0x00, 0xE2]);
+        assert_eq!(encode_signal(0xE3, &[]).unwrap(), [0x00, 0xE3]);
+        assert_eq!(encode_signal(0xE4, &[]).unwrap(), [0x00, 0xE4]);
+        assert_eq!(encode_signal(0xE5, &[]).unwrap(), [0x00, 0xE5]);
+        let ping = encode_signal(0xE2, &[0x42]).unwrap();
+        assert_eq!(ping, [0x01, 0xE2, 0x42]);
+        assert_eq!(decode_signal(&ping).unwrap(), (0xE2, vec![0x42]));
+        assert_eq!(decode_signal(&[0x01, 0xE3, 0x42]).unwrap(), (0xE3, vec![0x42]));
+        let wide = encode_signal(0xE2, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(wide[0], 0x08);
+        assert!(encode_signal(0xE1, &[]).is_err());
+        assert!(encode_signal(0xE2, &[0; 9]).is_err());
+
+        for frame in [
+            &[0x00, 0xE0][..],
+            &[0x00, 0xE1],
+            &[0x00, 0xE6],
+            &[0x00, 0x02],
+            &[0x00, 0x00],
+            &[0x01, 0xE2],
+            &[0x01, 0xE2, 0x42, 0xFF],
+            &[0x10, 0xE2],
+            &[0x09, 0xE2, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        ] {
+            assert!(decode_signal(frame).is_err());
+        }
     }
 }
