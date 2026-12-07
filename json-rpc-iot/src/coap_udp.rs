@@ -53,10 +53,10 @@ use tokio::{
 };
 
 use crate::coap::{
-    Block, BlockAssembly, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST, ECHO_MAX_LEN,
-    ECHO_MIN_LEN, MAX_PACKET, OscoreOption, OscoreRequest, Packet, TYPE_ACK, TYPE_CON, TYPE_NON,
-    TYPE_RST, WireOptions, class_e_plaintext, decode, decode_plaintext, encode, encode_with,
-    split_body,
+    AssemblyKey, Block, BlockAssembly, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST,
+    ECHO_MAX_LEN, ECHO_MIN_LEN, MAX_PACKET, OscoreOption, OscoreRequest, Packet, TYPE_ACK, TYPE_CON,
+    TYPE_NON, TYPE_RST, WireOptions, assembly_key, class_e_plaintext, decode, decode_plaintext,
+    encode, encode_with, split_body,
 };
 pub use crate::oscore::OscoreContext;
 use crate::wsu2::{self, Frame};
@@ -1174,7 +1174,7 @@ where
     let socket = Arc::new(socket);
     let mut buffer = vec![0_u8; 65_535];
     let mut cache = Cache::default();
-    let mut inbox: HashMap<Vec<u8>, BlockAssembly> = HashMap::new();
+    let mut inbox: HashMap<AssemblyKey, BlockAssembly> = HashMap::new();
     let mut peers = PeerGuard {
         protocol,
         peers: HashMap::new(),
@@ -1490,7 +1490,7 @@ fn seal_oscore_frames(
 }
 
 pub(crate) fn take_request(
-    inbox: &mut HashMap<Vec<u8>, BlockAssembly>,
+    inbox: &mut HashMap<AssemblyKey, BlockAssembly>,
     packet: &Packet,
 ) -> RequestBody {
     let Some(block) = packet.block1.clone() else {
@@ -1499,9 +1499,8 @@ pub(crate) fn take_request(
         }
         return RequestBody::Ready(packet.payload.clone());
     };
-    if let Some(assembly) = inbox.get(&packet.token) {
-        // A different tag does not join this token, does not open another
-        // key, and does not evict. The assembly stays incomplete.
+    let key = assembly_key(&packet.token, &packet.request_tag);
+    if let Some(assembly) = inbox.get(&key) {
         if !assembly.same_tag(&packet.request_tag) {
             return RequestBody::Incomplete;
         }
@@ -1511,14 +1510,14 @@ pub(crate) fn take_request(
         }
     }
     let joined = {
-        let assembly = inbox.entry(packet.token.clone()).or_default();
+        let assembly = inbox.entry(key.clone()).or_default();
         assembly.remember_tag(&packet.request_tag);
         assembly.push(&block, packet.payload.clone())
     };
     let Some(joined) = joined else {
         return RequestBody::Incomplete;
     };
-    inbox.remove(&packet.token);
+    inbox.remove(&key);
     if joined.len() > MAX_MESSAGE_BYTES {
         return RequestBody::Drop;
     }
@@ -2332,9 +2331,9 @@ mod tests {
     use crate::coap_ws::{decode_message, encode_message, read_frame, write_frame, ws_config};
     use crate::serve_ws_coap;
     use crate::coap::{
-        Block, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, OscoreOption,
-        OscoreRequest, Packet, TYPE_ACK, TYPE_CON, TYPE_NON, TYPE_RST, WireOptions, decode,
-        decode_plaintext, encode, encode_with,
+        AssemblyKey, Block, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET,
+        OscoreOption, OscoreRequest, Packet, TYPE_ACK, TYPE_CON, TYPE_NON, TYPE_RST, WireOptions,
+        assembly_key, decode, decode_plaintext, encode, encode_with,
     };
     use crate::wsu2;
 
@@ -3824,7 +3823,7 @@ mod tests {
     }
 
     fn ready(
-        inbox: &mut std::collections::HashMap<Vec<u8>, crate::coap::BlockAssembly>,
+        inbox: &mut std::collections::HashMap<AssemblyKey, crate::coap::BlockAssembly>,
         packet: &Packet,
     ) -> Vec<u8> {
         match super::take_request(inbox, packet) {
@@ -3835,7 +3834,7 @@ mod tests {
     }
 
     fn stalled(
-        inbox: &mut std::collections::HashMap<Vec<u8>, crate::coap::BlockAssembly>,
+        inbox: &mut std::collections::HashMap<AssemblyKey, crate::coap::BlockAssembly>,
         packet: &Packet,
     ) {
         match super::take_request(inbox, packet) {
@@ -3860,17 +3859,19 @@ mod tests {
             &tagged_block(&token_b, 0, true, b"BBB", tag.clone()),
         );
         assert_eq!(inbox.len(), 2);
+        let key_a = assembly_key(&token_a, &tag);
+        let key_b = assembly_key(&token_b, &tag);
         let keys = inbox.keys().cloned().collect::<std::collections::HashSet<_>>();
-        assert!(keys.contains(&token_a));
-        assert!(keys.contains(&token_b));
+        assert!(keys.contains(&key_a));
+        assert!(keys.contains(&key_b));
         let body_a = ready(
             &mut inbox,
             &tagged_block(&token_a, 1, false, b"aaa", tag.clone()),
         );
         assert_eq!(body_a, b"AAAaaa");
         assert_eq!(inbox.len(), 1);
-        assert!(inbox.contains_key(&token_b));
-        assert!(!inbox.contains_key(&token_a));
+        assert!(inbox.contains_key(&key_b));
+        assert!(!inbox.contains_key(&key_a));
         let body_b = ready(&mut inbox, &tagged_block(&token_b, 1, false, b"bbb", tag));
         assert_eq!(body_b, b"BBBbbb");
         assert!(inbox.is_empty());
@@ -3890,60 +3891,66 @@ mod tests {
         assert_eq!(ready(&mut inbox, &unary), b"{}");
         assert!(inbox.is_empty());
 
+        let bare = {
+            let bytes =
+                encode_with(TYPE_CON, CODE_POST, 1, b"tok", &WireOptions::default(), b"{}")
+                    .unwrap();
+            decode(&bytes).unwrap()
+        };
+        assert_eq!(ready(&mut inbox, &bare), b"{}");
+        assert_eq!(ready(&mut inbox, &bare), b"{}");
+        assert!(inbox.is_empty());
+
         let token = b"tok".to_vec();
+        let tag9 = Some(vec![9]);
+        let tag8 = Some(vec![8]);
         stalled(
             &mut inbox,
-            &tagged_block(&token, 0, true, b"AAA", Some(vec![9])),
+            &tagged_block(&token, 0, true, b"AAA", tag9.clone()),
         );
-        assert_eq!(inbox.len(), 1);
         stalled(
             &mut inbox,
-            &tagged_block(&token, 1, false, b"ZZZ", Some(vec![8])),
+            &tagged_block(&token, 0, true, b"ZZZ", tag8.clone()),
         );
-        assert_eq!(inbox.len(), 1);
-        assert!(inbox.contains_key(&token));
+        assert_eq!(inbox.len(), 2);
+        assert!(inbox.contains_key(&assembly_key(b"tok", &tag9)));
+        assert!(inbox.contains_key(&assembly_key(b"tok", &tag8)));
         let joined = ready(
             &mut inbox,
-            &tagged_block(&token, 1, false, b"BBB", Some(vec![9])),
+            &tagged_block(&token, 1, false, b"BBB", tag9),
         );
         assert_eq!(joined, b"AAABBB");
+        assert!(!joined.windows(3).any(|part| part == b"ZZZ"));
+        let other = ready(
+            &mut inbox,
+            &tagged_block(&token, 1, false, b"YYY", tag8),
+        );
+        assert_eq!(other, b"ZZZYYY");
+        assert!(!other.windows(3).any(|part| part == b"AAA"));
 
         let absent = b"abs".to_vec();
         stalled(&mut inbox, &tagged_block(&absent, 0, true, b"aa", None));
+        assert!(inbox.contains_key(&AssemblyKey::Token(b"abs".to_vec())));
         assert_eq!(
             ready(&mut inbox, &tagged_block(&absent, 1, false, b"bb", None)),
             b"aabb"
         );
 
-        let empty_tag = b"emp".to_vec();
+        let mixed = b"mix".to_vec();
         stalled(
             &mut inbox,
-            &tagged_block(&empty_tag, 0, true, b"aa", Some(Vec::new())),
+            &tagged_block(&mixed, 0, true, b"aa", Some(Vec::new())),
         );
-        stalled(
+        stalled(&mut inbox, &tagged_block(&mixed, 0, true, b"ZZ", None));
+        assert_eq!(inbox.len(), 2);
+        assert!(inbox.contains_key(&assembly_key(&mixed, &Some(Vec::new()))));
+        assert!(inbox.contains_key(&AssemblyKey::Token(mixed.clone())));
+        let empty_body = ready(
             &mut inbox,
-            &tagged_block(&empty_tag, 1, false, b"ZZ", None),
+            &tagged_block(&mixed, 1, false, b"bb", Some(Vec::new())),
         );
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(
-            ready(
-                &mut inbox,
-                &tagged_block(&empty_tag, 1, false, b"bb", Some(Vec::new()))
-            ),
-            b"aabb"
-        );
-
-        let missing = b"no".to_vec();
-        stalled(&mut inbox, &tagged_block(&missing, 0, true, b"aa", None));
-        stalled(
-            &mut inbox,
-            &tagged_block(&missing, 1, false, b"ZZ", Some(Vec::new())),
-        );
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(
-            ready(&mut inbox, &tagged_block(&missing, 1, false, b"cc", None)),
-            b"aacc"
-        );
+        assert_eq!(empty_body, b"aabb");
+        assert!(!empty_body.windows(2).any(|part| part == b"ZZ"));
 
         let repeated = b"re".to_vec();
         stalled(
@@ -3963,12 +3970,7 @@ mod tests {
         );
 
         let mut full = std::collections::HashMap::new();
-        let kept = b"kept".to_vec();
-        stalled(
-            &mut full,
-            &tagged_block(&kept, 0, true, b"AA", Some(vec![1])),
-        );
-        for index in 0..super::INBOX_CAP - 1 {
+        for index in 0..super::INBOX_CAP {
             let other = vec![0x80, u8::try_from(index).unwrap()];
             stalled(
                 &mut full,
@@ -3976,16 +3978,17 @@ mod tests {
             );
         }
         assert_eq!(full.len(), super::INBOX_CAP);
+        let before = full.keys().cloned().collect::<std::collections::HashSet<_>>();
+        let fresh = b"new".to_vec();
+        let fresh_tag = Some(vec![3]);
         stalled(
             &mut full,
-            &tagged_block(&kept, 1, false, b"ZZ", Some(vec![2])),
+            &tagged_block(&fresh, 0, true, b"QQ", fresh_tag.clone()),
         );
         assert_eq!(full.len(), super::INBOX_CAP);
-        assert!(full.contains_key(&kept));
-        assert_eq!(
-            ready(&mut full, &tagged_block(&kept, 1, false, b"BB", Some(vec![1]))),
-            b"AABB"
-        );
+        assert!(full.contains_key(&assembly_key(&fresh, &fresh_tag)));
+        let gone = before.iter().filter(|key| !full.contains_key(*key)).count();
+        assert_eq!(gone, 1);
     }
 
     fn con_post(message_id: u16, token: &[u8], echo: Option<Vec<u8>>, body: &[u8]) -> Vec<u8> {

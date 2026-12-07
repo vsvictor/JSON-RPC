@@ -814,7 +814,7 @@ async fn session<P>(
     };
     let (notify_tx, mut notify_rx) = mpsc::channel(STREAM_BUFFER);
     protocol.bind_notify(&context, notify_tx);
-    let mut inbox: HashMap<Vec<u8>, BlockAssembly> = HashMap::new();
+    let mut inbox: HashMap<crate::coap::AssemblyKey, BlockAssembly> = HashMap::new();
     let mut book = ObserveBook::default();
     let ids = AtomicU16::new(1);
     loop {
@@ -908,7 +908,7 @@ enum Flow {
 
 fn post_flow(
     bytes: &[u8],
-    inbox: &mut HashMap<Vec<u8>, BlockAssembly>,
+    inbox: &mut HashMap<crate::coap::AssemblyKey, BlockAssembly>,
     book: &mut ObserveBook,
     echo: &Mutex<EchoSlot>,
 ) -> Flow {

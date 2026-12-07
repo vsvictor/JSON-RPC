@@ -168,6 +168,24 @@ pub(crate) struct Packet {
     pub oscore_request: Option<OscoreRequest>,
 }
 
+/// Block1 inbox key. A missing tag is the token alone.
+/// `Some` of an empty vector is a different key from a missing tag.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum AssemblyKey {
+    Token(Vec<u8>),
+    Tagged { token: Vec<u8>, tag: Vec<u8> },
+}
+
+pub(crate) fn assembly_key(token: &[u8], tag: &Option<Vec<u8>>) -> AssemblyKey {
+    match tag {
+        None => AssemblyKey::Token(token.to_vec()),
+        Some(tag) => AssemblyKey::Tagged {
+            token: token.to_vec(),
+            tag: tag.clone(),
+        },
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct BlockAssembly {
     parts: HashMap<u32, Vec<u8>>,
