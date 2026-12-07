@@ -1175,6 +1175,7 @@ where
     let mut buffer = vec![0_u8; 65_535];
     let mut cache = Cache::default();
     let mut inbox: HashMap<AssemblyKey, BlockAssembly> = HashMap::new();
+    let mut outer: HashMap<(AssemblyKey, Vec<u8>), BlockAssembly> = HashMap::new();
     let mut peers = PeerGuard {
         protocol,
         peers: HashMap::new(),
@@ -1211,7 +1212,17 @@ where
             continue;
         }
         if let Some(ctx) = &oscore {
-            let Some(opened) = open_oscore(ctx, &packet) else {
+            // Outer Block1 with szx 6 is one ciphertext. Join it before AEAD.
+            // Another szx and Block2 fall through and are dropped.
+            let opened = if packet.oscore.is_some()
+                && packet.block2.is_none()
+                && packet.block1.as_ref().is_some_and(|block| block.szx == 6)
+            {
+                join_outer_ciphertext(&mut outer, ctx, &packet)
+            } else {
+                open_oscore(ctx, &packet)
+            };
+            let Some(opened) = opened else {
                 continue;
             };
             packet = opened;
@@ -1337,6 +1348,40 @@ pub(crate) fn echo_on_first_frame_only(pieces: &mut [(WireOptions, Vec<u8>)]) {
     for (options, _) in pieces.iter_mut().skip(1) {
         options.echo = None;
     }
+}
+
+/// Joins outer Block1 ciphertext for one token and one option 9 value.
+///
+/// Slots hold ciphertext. A hole stays in the map and does not call AEAD.
+/// A finished row is removed, then opened once. An incomplete row is silence.
+fn join_outer_ciphertext(
+    inbox: &mut HashMap<(AssemblyKey, Vec<u8>), BlockAssembly>,
+    ctx: &Mutex<OscoreContext>,
+    packet: &Packet,
+) -> Option<Packet> {
+    let option = packet.oscore.as_ref()?;
+    let block = packet.block1.as_ref()?;
+    let key = (
+        assembly_key(&packet.token, &packet.request_tag),
+        option.encode(),
+    );
+    if !inbox.contains_key(&key) && inbox.len() >= INBOX_CAP {
+        if let Some(old) = inbox.keys().next().cloned() {
+            inbox.remove(&old);
+        }
+    }
+    let joined = {
+        let assembly = inbox.entry(key.clone()).or_default();
+        assembly.push(block, packet.payload.clone())
+    };
+    let Some(joined) = joined else {
+        return None;
+    };
+    inbox.remove(&key);
+    let mut assembled = packet.clone();
+    assembled.payload = joined;
+    assembled.block1 = None;
+    open_oscore(ctx, &assembled)
 }
 
 /// Decrypts one OSCORE request. Outer Block and a missing option 9 are dropped.
@@ -4978,6 +5023,185 @@ mod tests {
         assert!(!truncated.contains(OSCORE_SECRET_HEX));
         assert!(!truncated.contains(OSCORE_SENDER_KEY_HEX));
         assert!(!truncated.contains("echo-slot-9"));
+        server.shutdown().await;
+    }
+
+    fn outer_cipher_block(
+        message_id: u16,
+        token: &[u8],
+        header: &OscoreOption,
+        chunk: &[u8],
+        num: u32,
+        more: bool,
+    ) -> Vec<u8> {
+        oscore_con(
+            message_id,
+            token,
+            header,
+            chunk,
+            None,
+            None,
+            Some(Block {
+                num,
+                more,
+                szx: 6,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn outer_block_joins_one_ciphertext() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap_oscore(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+            OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[0x01], &[]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        let mut client = OscoreContext::new(OSCORE_SECRET, OSCORE_SALT, &[], &[0x01]).unwrap();
+
+        let whole = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"AB")
+            .unwrap();
+        assert!(whole.ciphertext.len() > 4);
+        let whole_request = request_of(&whole);
+        let whole_frame = outer_cipher_block(
+            0x2300,
+            &[0x6e],
+            &whole.header,
+            &whole.ciphertext,
+            0,
+            false,
+        );
+        let whole_reply = exchange(&socket, dest, &whole_frame).await;
+        assert_reused_nonce(&whole_reply, &[0x6e], 0x2300);
+        assert_eq!(
+            opened_plaintext(&client, &whole_request, &whole_reply)
+                .1
+                .payload,
+            b"AB"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let split = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"AB")
+            .unwrap();
+        assert!(split.ciphertext.len() > 4);
+        let split_request = request_of(&split);
+        let head = &split.ciphertext[..4];
+        let tail = &split.ciphertext[4..];
+        let first = outer_cipher_block(0x2301, &[0x6f], &split.header, head, 0, true);
+        socket.send_to(&first, dest).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        let second = outer_cipher_block(0x2302, &[0x6f], &split.header, tail, 1, false);
+        let split_reply = exchange(&socket, dest, &second).await;
+        assert_reused_nonce(&split_reply, &[0x6f], 0x2302);
+        assert_eq!(
+            opened_plaintext(&client, &split_request, &split_reply)
+                .1
+                .payload,
+            b"AB"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let reversed = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"AB")
+            .unwrap();
+        assert!(reversed.ciphertext.len() > 4);
+        let reversed_request = request_of(&reversed);
+        let rev_head = &reversed.ciphertext[..4];
+        let rev_tail = &reversed.ciphertext[4..];
+        let late = outer_cipher_block(0x2311, &[0x71], &reversed.header, rev_tail, 1, false);
+        socket.send_to(&late, dest).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let early = outer_cipher_block(0x2312, &[0x71], &reversed.header, rev_head, 0, true);
+        let reversed_reply = exchange(&socket, dest, &early).await;
+        assert_reused_nonce(&reversed_reply, &[0x71], 0x2312);
+        assert_eq!(
+            opened_plaintext(&client, &reversed_request, &reversed_reply)
+                .1
+                .payload,
+            b"AB"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        let swapped = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"AB")
+            .unwrap();
+        assert!(swapped.ciphertext.len() > 4);
+        let swapped_request = request_of(&swapped);
+        let bad_head = &swapped.ciphertext[4..];
+        let bad_tail = &swapped.ciphertext[..4];
+        let good_head = &swapped.ciphertext[..4];
+        let good_tail = &swapped.ciphertext[4..];
+        for frame in [
+            outer_cipher_block(0x2321, &[0x72], &swapped.header, bad_head, 0, true),
+            outer_cipher_block(0x2322, &[0x72], &swapped.header, bad_tail, 1, false),
+            outer_cipher_block(0x2323, &[0x72], &swapped.header, good_head, 0, true),
+        ] {
+            socket.send_to(&frame, dest).await.unwrap();
+            assert!(silence(&socket).await.is_empty());
+            assert_eq!(hits.load(Ordering::Relaxed), 3);
+        }
+        let fixed = outer_cipher_block(0x2324, &[0x72], &swapped.header, good_tail, 1, false);
+        let fixed_reply = exchange(&socket, dest, &fixed).await;
+        assert_reused_nonce(&fixed_reply, &[0x72], 0x2324);
+        assert_eq!(
+            opened_plaintext(&client, &swapped_request, &fixed_reply)
+                .1
+                .payload,
+            b"AB"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+
+        let hole = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"AB")
+            .unwrap();
+        assert!(hole.ciphertext.len() > 4);
+        for frame in [
+            outer_cipher_block(0x2331, &[0x73], &hole.header, &hole.ciphertext[..4], 0, true),
+            outer_cipher_block(0x2332, &[0x73], &hole.header, &hole.ciphertext[4..], 2, false),
+        ] {
+            socket.send_to(&frame, dest).await.unwrap();
+            assert!(silence(&socket).await.is_empty());
+            assert_eq!(hits.load(Ordering::Relaxed), 4);
+        }
+
+        let left = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"AB")
+            .unwrap();
+        let right = client
+            .seal_request(CODE_POST, &WireOptions::default(), b"CD")
+            .unwrap();
+        assert!(left.ciphertext.len() > 4);
+        assert!(right.ciphertext.len() > 4);
+        let right_request = request_of(&right);
+        for frame in [
+            outer_cipher_block(0x2341, &[0x74], &left.header, &left.ciphertext[..4], 0, true),
+            outer_cipher_block(0x2342, &[0x74], &right.header, &right.ciphertext[4..], 1, false),
+        ] {
+            socket.send_to(&frame, dest).await.unwrap();
+            assert!(silence(&socket).await.is_empty());
+            assert_eq!(hits.load(Ordering::Relaxed), 4);
+        }
+        let right_head =
+            outer_cipher_block(0x2343, &[0x74], &right.header, &right.ciphertext[..4], 0, true);
+        let right_reply = exchange(&socket, dest, &right_head).await;
+        assert_reused_nonce(&right_reply, &[0x74], 0x2343);
+        assert_eq!(
+            opened_plaintext(&client, &right_request, &right_reply)
+                .1
+                .payload,
+            b"CD"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
         server.shutdown().await;
     }
 }
