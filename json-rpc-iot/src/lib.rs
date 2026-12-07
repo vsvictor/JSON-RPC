@@ -17,7 +17,9 @@
 //! section after the transfer list: constructor `0x75`, a uint32 length, and
 //! the bytes. An empty body writes no section. One attach carries source
 //! `0x28` and target `0x29` addresses, str8 or null `0x40`, after name,
-//! handle, role, and two null settle modes. The WebSocket
+//! handle, role, and two null settle modes. A list that does not fit in
+//! list8 is list32 `0xd0`. A string that does not fit in str8 is str32
+//! `0xb1`. The WebSocket
 //! variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
