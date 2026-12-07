@@ -671,6 +671,257 @@ fn push_publish_remaining_length(frame: &mut Vec<u8>, mut remaining: usize) -> R
     }
 }
 
+/// Write one MQTT 5.0 SUBSCRIBE.
+///
+/// The fixed header is `0x82`. A `$share/` filter carries one Subscription
+/// Identifier `0x0B`. Any other filter carries a property length of `0`.
+/// Subscription Options stay `0x00`. The frame holds one filter. The function
+/// does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT subscribe packet id is rejected` when `packet_id`
+/// is `0`, `MQTT subscribe filter is empty` when `filter` is empty,
+/// `MQTT subscribe filter is rejected` when the filter contains a zero byte or
+/// its ShareName is not accepted, and `MQTT subscribe frame is too long` when
+/// the filter does not fit in a `u16`. `MQTT subscription identifier is
+/// rejected` when the identifier is absent on `$share/`, present on another
+/// filter, `0`, or above `268_435_455`. The error text does not include the
+/// filter, the packet id, or the identifier.
+pub fn encode_subscribe_frame(
+    packet_id: u16,
+    filter: &str,
+    subscription_id: Option<u32>,
+) -> Result<Vec<u8>, TransportError> {
+    if packet_id == 0 {
+        return Err(TransportError::new("MQTT subscribe packet id is rejected"));
+    }
+    let shared = shared_subscription_filter(filter)?;
+    let identifier = match (shared, subscription_id) {
+        (true, Some(identifier)) => Some(checked_subscription_identifier(identifier)?),
+        (false, None) => None,
+        _ => return Err(subscribe_identifier_rejected()),
+    };
+    let mut properties = Vec::new();
+    if let Some(identifier) = identifier {
+        properties.push(0x0b);
+        push_variable_byte_integer(&mut properties, identifier);
+    }
+    let property_len = u8::try_from(properties.len())
+        .map_err(|_| TransportError::new("MQTT subscribe frame is too long"))?;
+    let filter_len = u16::try_from(filter.len())
+        .map_err(|_| TransportError::new("MQTT subscribe frame is too long"))?;
+    let mut variable = Vec::with_capacity(8 + filter.len());
+    variable.extend_from_slice(&packet_id.to_be_bytes());
+    variable.push(property_len);
+    variable.extend_from_slice(&properties);
+    variable.extend_from_slice(&filter_len.to_be_bytes());
+    variable.extend_from_slice(filter.as_bytes());
+    variable.push(0x00);
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0x82);
+    push_subscribe_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+/// Read the Subscription Identifier from one MQTT 5.0 SUBSCRIBE.
+///
+/// `Some` is the single `0x0B` value. `None` is an empty property block.
+/// The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT subscribe is empty` when `bytes` is empty.
+/// `MQTT subscribe frame is too long` when the property-length byte is above
+/// 127. `MQTT subscribe filter is empty` and `MQTT subscribe filter is
+/// rejected` name the same filter failures as [`encode_subscribe_frame`].
+/// `MQTT subscription identifier is rejected` when the property block is not
+/// the one identifier the filter requires. `MQTT subscribe is rejected` names
+/// a header, length, packet id, options byte, or trailing byte that is not one
+/// SUBSCRIBE.
+pub fn decode_subscribe_frame(bytes: &[u8]) -> Result<Option<u32>, TransportError> {
+    if bytes.is_empty() {
+        return Err(TransportError::new("MQTT subscribe is empty"));
+    }
+    if bytes[0] != 0x82 {
+        return Err(subscribe_rejected());
+    }
+    let (remaining, length_bytes) = read_subscribe_remaining_length(&bytes[1..])?;
+    let header = 1 + length_bytes;
+    if bytes.len() < header || bytes.len() - header != remaining || remaining == 0 {
+        return Err(subscribe_rejected());
+    }
+    let body = &bytes[header..];
+    if body.len() < 3 {
+        return Err(subscribe_rejected());
+    }
+    if u16::from_be_bytes([body[0], body[1]]) == 0 {
+        return Err(subscribe_rejected());
+    }
+    let property_len = usize::from(body[2]);
+    if property_len > 127 {
+        return Err(TransportError::new("MQTT subscribe frame is too long"));
+    }
+    let properties_end = 3 + property_len;
+    if body.len() < properties_end + 3 {
+        return Err(subscribe_rejected());
+    }
+    let subscription_id = read_subscription_property(&body[3..properties_end])?;
+    let rest = &body[properties_end..];
+    let filter_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    let filter_end = 2 + filter_len;
+    if rest.len() != filter_end + 1 {
+        return Err(subscribe_rejected());
+    }
+    if rest[filter_end] != 0x00 {
+        return Err(subscribe_rejected());
+    }
+    let filter = std::str::from_utf8(&rest[2..filter_end]).map_err(|_| subscribe_filter_rejected())?;
+    let shared = shared_subscription_filter(filter)?;
+    match (shared, subscription_id) {
+        (true, Some(identifier)) => Ok(Some(identifier)),
+        (false, None) => Ok(None),
+        _ => Err(subscribe_identifier_rejected()),
+    }
+}
+
+fn subscribe_rejected() -> TransportError {
+    TransportError::new("MQTT subscribe is rejected")
+}
+
+fn subscribe_identifier_rejected() -> TransportError {
+    TransportError::new("MQTT subscription identifier is rejected")
+}
+
+fn subscribe_filter_rejected() -> TransportError {
+    TransportError::new("MQTT subscribe filter is rejected")
+}
+
+fn checked_subscription_identifier(identifier: u32) -> Result<u32, TransportError> {
+    if identifier == 0 || identifier > 268_435_455 {
+        return Err(subscribe_identifier_rejected());
+    }
+    Ok(identifier)
+}
+
+/// `Ok(true)` is one accepted `$share/` filter. `Ok(false)` is any other filter.
+fn shared_subscription_filter(filter: &str) -> Result<bool, TransportError> {
+    if filter.is_empty() {
+        return Err(TransportError::new("MQTT subscribe filter is empty"));
+    }
+    if filter.as_bytes().contains(&0) {
+        return Err(subscribe_filter_rejected());
+    }
+    if u16::try_from(filter.len()).is_err() {
+        return Err(TransportError::new("MQTT subscribe frame is too long"));
+    }
+    let prefix = b"$share/";
+    if !filter.as_bytes().starts_with(prefix) {
+        return Ok(false);
+    }
+    let Some((share_name, topic)) = filter[prefix.len()..].split_once('/') else {
+        return Err(subscribe_filter_rejected());
+    };
+    if share_name.is_empty() || topic.is_empty() || share_name.contains('+') || share_name.contains('#')
+    {
+        return Err(subscribe_filter_rejected());
+    }
+    Ok(true)
+}
+
+fn read_subscription_property(properties: &[u8]) -> Result<Option<u32>, TransportError> {
+    if properties.is_empty() {
+        return Ok(None);
+    }
+    if properties[0] != 0x0b {
+        return Err(subscribe_identifier_rejected());
+    }
+    let (value, used) = read_bounded_vbi(&properties[1..])?;
+    if used + 1 != properties.len() {
+        return Err(subscribe_identifier_rejected());
+    }
+    checked_subscription_identifier(value).map(Some)
+}
+
+fn push_variable_byte_integer(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut encoded = (value % 128) as u8;
+        value /= 128;
+        if value > 0 {
+            encoded |= 0x80;
+        }
+        out.push(encoded);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
+fn read_bounded_vbi(bytes: &[u8]) -> Result<(u32, usize), TransportError> {
+    let mut value: u32 = 0;
+    let mut multiplier: u32 = 1;
+    for index in 0..4 {
+        let Some(&byte) = bytes.get(index) else {
+            return Err(subscribe_rejected());
+        };
+        let Some(part) = u32::from(byte & 0x7f).checked_mul(multiplier) else {
+            return Err(subscribe_identifier_rejected());
+        };
+        let Some(sum) = value.checked_add(part) else {
+            return Err(subscribe_identifier_rejected());
+        };
+        value = sum;
+        if byte & 0x80 == 0 {
+            return Ok((value, index + 1));
+        }
+        let Some(next) = multiplier.checked_mul(128) else {
+            return Err(subscribe_rejected());
+        };
+        multiplier = next;
+    }
+    Err(subscribe_rejected())
+}
+
+fn push_subscribe_remaining_length(
+    frame: &mut Vec<u8>,
+    mut remaining: usize,
+) -> Result<(), TransportError> {
+    if remaining > 268_435_455 {
+        return Err(TransportError::new("MQTT subscribe frame is too long"));
+    }
+    loop {
+        let mut encoded = (remaining % 128) as u8;
+        remaining /= 128;
+        if remaining > 0 {
+            encoded |= 0x80;
+        }
+        frame.push(encoded);
+        if remaining == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn read_subscribe_remaining_length(bytes: &[u8]) -> Result<(usize, usize), TransportError> {
+    let mut value: usize = 0;
+    let mut multiplier: usize = 1;
+    for index in 0..4 {
+        let Some(&byte) = bytes.get(index) else {
+            return Err(subscribe_rejected());
+        };
+        value = value.saturating_add(usize::from(byte & 0x7f).saturating_mul(multiplier));
+        if byte & 0x80 == 0 {
+            if value > 268_435_455 {
+                return Err(TransportError::new("MQTT subscribe frame is too long"));
+            }
+            return Ok((value, index + 1));
+        }
+        multiplier = multiplier.saturating_mul(128);
+    }
+    Err(subscribe_rejected())
+}
+
 /// Will QoS in bits 4–3 and Will Retain in bit 5. Clean Start and Will Flag stay set.
 fn will_connect_flags(qos: u8, retain: bool) -> Result<u8, TransportError> {
     let qos_bits = match qos {
@@ -1881,6 +2132,171 @@ mod tests {
         let long = encode_publish_topic_alias(&long_topic, 1).unwrap_err();
         assert_eq!(long.to_string(), "MQTT publish frame is too long");
         assert!(!long.to_string().contains(&long_topic));
+    }
+
+    #[test]
+    fn mqtt5_share_frame_matches_the_vectors() {
+        let share = "$share/group/rpc";
+        let identifier_1 = encode_subscribe_frame(1, share, Some(1)).unwrap();
+        let golden = [
+            0x82, 0x18, 0x00, 0x01, 0x02, 0x0b, 0x01, 0x00, 0x10, 0x24, 0x73, 0x68, 0x61, 0x72,
+            0x65, 0x2f, 0x67, 0x72, 0x6f, 0x75, 0x70, 0x2f, 0x72, 0x70, 0x63, 0x00,
+        ];
+        assert_eq!(identifier_1, golden);
+        assert_eq!(decode_subscribe_frame(&identifier_1).unwrap(), Some(1));
+        let packet_2 = encode_subscribe_frame(2, share, Some(1)).unwrap();
+        let mut expected_2 = golden;
+        expected_2[2] = 0x00;
+        expected_2[3] = 0x02;
+        assert_eq!(packet_2, expected_2);
+
+        let identifier_128 = encode_subscribe_frame(1, share, Some(128)).unwrap();
+        assert_eq!(
+            identifier_128,
+            [
+                0x82, 0x19, 0x00, 0x01, 0x03, 0x0b, 0x80, 0x01, 0x00, 0x10, 0x24, 0x73, 0x68, 0x61,
+                0x72, 0x65, 0x2f, 0x67, 0x72, 0x6f, 0x75, 0x70, 0x2f, 0x72, 0x70, 0x63, 0x00,
+            ]
+        );
+        assert_eq!(decode_subscribe_frame(&identifier_128).unwrap(), Some(128));
+
+        let identifier_max = encode_subscribe_frame(1, share, Some(268_435_455)).unwrap();
+        assert_eq!(
+            identifier_max,
+            [
+                0x82, 0x1b, 0x00, 0x01, 0x05, 0x0b, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x10, 0x24, 0x73,
+                0x68, 0x61, 0x72, 0x65, 0x2f, 0x67, 0x72, 0x6f, 0x75, 0x70, 0x2f, 0x72, 0x70, 0x63,
+                0x00,
+            ]
+        );
+        assert_eq!(
+            decode_subscribe_frame(&identifier_max).unwrap(),
+            Some(268_435_455)
+        );
+
+        let plain = encode_subscribe_frame(1, "rpc/a", None).unwrap();
+        assert_eq!(
+            plain,
+            [
+                0x82, 0x0b, 0x00, 0x01, 0x00, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x00,
+            ]
+        );
+        assert_eq!(decode_subscribe_frame(&plain).unwrap(), None);
+
+        let nested = encode_subscribe_frame(1, "$share/gro/up/rpc", Some(1)).unwrap();
+        assert_eq!(decode_subscribe_frame(&nested).unwrap(), Some(1));
+        let wildcard_topic = encode_subscribe_frame(1, "$share/group/rpc/+", Some(1)).unwrap();
+        assert_eq!(decode_subscribe_frame(&wildcard_topic).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn mqtt5_share_filter_and_identifier_are_rejected() {
+        let share = "$share/group/rpc";
+        let packet = encode_subscribe_frame(0, share, Some(1)).unwrap_err();
+        assert_eq!(packet.to_string(), "MQTT subscribe packet id is rejected");
+        assert!(!packet.to_string().contains('0'));
+
+        let zero = encode_subscribe_frame(1, share, Some(0)).unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT subscription identifier is rejected");
+        assert!(!zero.to_string().contains('0'));
+        let above = encode_subscribe_frame(1, share, Some(268_435_456)).unwrap_err();
+        assert_eq!(above.to_string(), "MQTT subscription identifier is rejected");
+        assert!(!above.to_string().contains("268435456"));
+
+        let missing = encode_subscribe_frame(1, share, None).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "MQTT subscription identifier is rejected"
+        );
+        let present = encode_subscribe_frame(1, "rpc/a", Some(7)).unwrap_err();
+        assert_eq!(
+            present.to_string(),
+            "MQTT subscription identifier is rejected"
+        );
+        assert!(!present.to_string().contains('7'));
+
+        let empty = encode_subscribe_frame(1, "", None).unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT subscribe filter is empty");
+        let nul_filter = "zz\0yy";
+        let nul = encode_subscribe_frame(1, nul_filter, None).unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT subscribe filter is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("zz"));
+        let long_filter = "t".repeat(usize::from(u16::MAX) + 1);
+        let long = encode_subscribe_frame(1, &long_filter, None).unwrap_err();
+        assert_eq!(long.to_string(), "MQTT subscribe frame is too long");
+        assert!(!long.to_string().contains(&long_filter));
+
+        for filter in [
+            "$share/group",
+            "$share//rpc",
+            "$share/group/",
+            "$share/+group/rpc",
+            "$share/gro#up/rpc",
+        ] {
+            let error = encode_subscribe_frame(1, filter, Some(1)).unwrap_err();
+            assert_eq!(error.to_string(), "MQTT subscribe filter is rejected");
+            assert!(!error.to_string().contains(filter));
+        }
+        let other_case = encode_subscribe_frame(1, "$Share/group/rpc", None).unwrap();
+        assert_eq!(decode_subscribe_frame(&other_case).unwrap(), None);
+
+        let two = decode_subscribe_frame(&[
+            0x82, 0x1a, 0x00, 0x01, 0x04, 0x0b, 0x01, 0x0b, 0x02, 0x00, 0x10, 0x24, 0x73, 0x68,
+            0x61, 0x72, 0x65, 0x2f, 0x67, 0x72, 0x6f, 0x75, 0x70, 0x2f, 0x72, 0x70, 0x63, 0x00,
+        ])
+        .unwrap_err();
+        assert_eq!(two.to_string(), "MQTT subscription identifier is rejected");
+        assert!(!two.to_string().contains("01"));
+        assert!(!two.to_string().contains("02"));
+
+        assert_eq!(
+            decode_subscribe_frame(&[]).unwrap_err().to_string(),
+            "MQTT subscribe is empty"
+        );
+        assert_eq!(
+            decode_subscribe_frame(&[0x82, 0x00]).unwrap_err().to_string(),
+            "MQTT subscribe is rejected"
+        );
+        let mut other_header = encode_subscribe_frame(1, share, Some(1)).unwrap();
+        other_header[0] = 0x80;
+        assert_eq!(
+            decode_subscribe_frame(&other_header).unwrap_err().to_string(),
+            "MQTT subscribe is rejected"
+        );
+        let mut zero_packet = encode_subscribe_frame(1, share, Some(1)).unwrap();
+        zero_packet[2] = 0x00;
+        zero_packet[3] = 0x00;
+        assert_eq!(
+            decode_subscribe_frame(&zero_packet).unwrap_err().to_string(),
+            "MQTT subscribe is rejected"
+        );
+        let golden = encode_subscribe_frame(1, share, Some(1)).unwrap();
+        assert_eq!(
+            decode_subscribe_frame(&golden[..golden.len() - 1])
+                .unwrap_err()
+                .to_string(),
+            "MQTT subscribe is rejected"
+        );
+        let mut extra = golden.clone();
+        extra.push(0x00);
+        assert_eq!(
+            decode_subscribe_frame(&extra).unwrap_err().to_string(),
+            "MQTT subscribe is rejected"
+        );
+        let mut options = golden;
+        let last = options.len() - 1;
+        options[last] = 0x01;
+        assert_eq!(
+            decode_subscribe_frame(&options).unwrap_err().to_string(),
+            "MQTT subscribe is rejected"
+        );
+        assert_eq!(
+            decode_subscribe_frame(&[0x82, 0x03, 0x00, 0x01, 0x80])
+                .unwrap_err()
+                .to_string(),
+            "MQTT subscribe frame is too long"
+        );
     }
 
     #[tokio::test]

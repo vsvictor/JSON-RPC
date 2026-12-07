@@ -6,6 +6,8 @@
 //! one AUTH frame (`0xF0`, reason `0x00`, `0x18`, or `0x19`, Authentication Method `0x15`),
 //! Receive Maximum `0x21` from 1, and a pure quota that decreases on each call,
 //! one QoS 0 PUBLISH with Topic Alias `0x23`,
+//! and one SUBSCRIBE: `$share/` carries Subscription Identifier `0x0B` from 1,
+//! and a filter without `$share/` carries no property,
 //! and reads a CONNACK reason code. The linked AMQP client stays 0-9-1.
 //! Feature `amqp1` encodes the protocol header and the open, begin, attach,
 //! flow, transfer, disposition, detach, end, and close frames. The WebSocket
@@ -53,8 +55,8 @@ pub use coap_udp::{
 pub use coap_ws::{WebSocketCoapClientTransport, serve_ws_coap};
 pub use mqtt::{
     MqttClientTransport, MqttConfig, MqttConnectVersion, WebSocketMqttClientTransport,
-    decode_auth_frame, decode_connack_v5, encode_auth_frame, encode_connect_frame,
-    encode_publish_topic_alias, spend_receive_quota,
+    decode_auth_frame, decode_connack_v5, decode_subscribe_frame, encode_auth_frame,
+    encode_connect_frame, encode_publish_topic_alias, encode_subscribe_frame, spend_receive_quota,
 };
 
 /// `connect` text when this crate is built without feature `mqtt`.
