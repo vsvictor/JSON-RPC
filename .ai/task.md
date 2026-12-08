@@ -2,7 +2,82 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 14 плану `.ai/plan_risk.md`. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 14 плану `.ai/plan_risk.md`. Бюджет асоціації
+
+Відкрито. Крок 13 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 15–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма дроту цим кроком не змінюється. Ліміт асоціації не підміняє RFC 4340 і RFC 6458: датаграма відкритої сесії не відкидається замість нового виклику, і опція SCTP не вигадується. Ім’я `SCTP_EXPLICIT_EOR` тримає крок 22. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається.
+
+Пункти реєстру цього кроку: 58, 59, 60, 61, 62, 63, 64, 65, 206, 207, 218, 224.
+
+### Суть
+
+Один новий файл `tools/lock-14-association.py` лише читає шість прийнятих файлів і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-14-association.py`.
+
+Хеші:
+
+- `json-rpc-transport/src/admission.rs` `a544f9cab5d4793af9e3426946fe516b4de454019f19f0cb21058b5c44240f0d`
+- `json-rpc-transport/src/server_transport.rs` `b57fafd092b07c5cffbaa94f450e70a3b0db3a40f319d7a48c92f8c5af387af6`
+- `json-rpc-datagram/src/pump.rs` `17d64b54d094e2551cf95410a3891eeb8054f1e12f67ac65778edbc6d370d17e`
+- `json-rpc-websockets/src/server/transports/sctp.rs` `5a178ae3d1f07977e338dfa30c3e8e59cb431cf3424488133e075f5314b3e3ec`
+- `json-rpc-websockets/src/server/transports/srt.rs` `ff6905c140455c39a96bfd2b51dd5d4fcd8181a987f2cfee586a6a4b35c2a453`
+- `json-rpc-server/src/lib.rs` `62659c0c98fcf9235c954dcd871779d1e4995940ee8408d6e5a522e6ff9cb1ca`
+
+Хеш `json-rpc-server/src/lib.rs` збігається з хешем, який прийняли кроки 11, 12 і 13.
+
+Ці байти тримають таке. `AssociationPermit::vacant` слота не тримає. `hold` кладе ресурс, який падає разом із дозволом. `AcceptHook::new` бере `Fn()` без сервера і без реєстру методів. Порожній гак повертає `AssociationLease::empty`. `SessionSet::track` лишає ручки за `!is_finished` і потім кладе `abort_handle`. Окремого фонового прибиральника немає. `AdmittedSession::open` кличе `try_admit`, і лише після дозволу `session_opened`. `None` означає, що `session_opened` не кликалось. `Drop` кличе `session_closed`. Типовий `JsonRpcProtocol::try_admit` повертає `AssociationPermit::vacant`.
+
+`ServerLimits` тримає `max_connections` і `max_concurrent_requests` окремими полями. Типові числа лишаються 4096 і 1024. `RpcServer::new_with_limits` будує два семафори: `connections` з `max_connections` і `permits` з `max_concurrent_requests`. `try_admit` бере `connections`. `handle_message` цей бюджет не читає.
+
+`run_bound` кличе `try_admit` лише коли `prepared.open` є `Some`. `take_open` віддає контекст, доки `announced` несправжній, і потім ставить `announced`. Наступний пакет того вузла має `open: None` і `try_admit` не кличе. `accept_dccp` `try_admit` не кличе: один слот Linux DCCP бере `run_bound` на першому документі. Відмова гака кидає сокет і йде далі. `serve_dccp` і `serve_ws_dccp` передають `AcceptHook::empty`. `serve_ws_sctp` лишається з двома аргументами, `listener` і `protocol`, і кличе `serve_ws_sctp_with_hook` з `AcceptHook::empty`. `serve_srt` і `serve_ws_srt` теж передають порожній гак. `PeerBook` у `Drop` кличе `finish`: той кличе `session_closed` і відпускає дозвіл. `close_session` знімає діалект сесії. `Reservation` у `Drop` знімає спробу `InFlight`.
+
+### Свідок
+
+`python3 tools/lock-14-association.py`
+
+Код виходу 0. Друк: `lock-14-association: 6 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-14-association.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0.
+
+`python3 tools/lock-12-dialect.py` завершується кодом 0.
+
+`python3 tools/lock-13-idempotency.py` завершується кодом 0.
+
+### Заборона
+
+Шість файлів вище, `json-rpc-server/src/idempotency.rs`, `json-rpc-tcp/src/sctp_profile.rs`, файли графа Cargo і `RFCS.md` у диф не входять. Ліміт на кожен датаграмний пакет відкритої сесії не ставиться. Другий слот на один Linux DCCP, окремо на `accept` і в `pump`, не додається. Переривання завдання повз `Drop` діалект сесії і спробу `InFlight` не лишає. Гак реєстр методів не бачить і інший диспетчер не підставляє. Спільний семафор із `max_concurrent_requests` не з’являється. Зрізання за самим фактом `abort` не замінює критерій `is_finished`. Окремий фоновий прибиральник не додається. Сигнатура `serve_ws_sctp` не змінюється. Опція SCTP не вигадується: ім’я `SCTP_EXPLICIT_EOR` тримає крок 22. Ключ ідемпотентності не змінюється: його тримає крок 13. Ребро графа не додається: його тримає крок 1. Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці шість файлів не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін на пристрої цим кроком не запускати.
 
 ## Крок 13 плану `.ai/plan_risk.md`. Ідемпотентність
 
