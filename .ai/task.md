@@ -2,7 +2,63 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 10 плану `.ai/plan_risk.md`. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 10 плану `.ai/plan_risk.md`. Контролер за замовчуванням
+
+Відкрито. Крок 9 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 11–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 9438. Типовий контролер лишається Cubic. BBR є `draft-ietf-ccwg-bbr-07` (Experimental, опублікована 2026-11-02, спливає 2027-05-06) і RFC не є. ACK frequency є `draft-ietf-quic-ack-frequency-14` (прострочений 2026-08-09) і чинного RFC не має. Типовий профіль кадр і параметр `0xff04de1b` не шле. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Вікно 4800 і коефіцієнти в тисячних тримає крок 11.
+
+Пункти реєстру цього кроку: 302.
+
+### Суть
+
+Один новий файл `tools/lock-10-cubic.py` лише читає один прийнятий файл і завершується кодом 0, коли SHA-256 дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-10-cubic.py`.
+
+Хеш:
+
+- `json-rpc-quic/src/profile.rs` `88cb172ae1840e1f1968107f6dcfabd58eb49729a3213feb85391833ff188756`
+
+Ці байти тримають таке. `QuicProfile::default` має `congestion: QuicCongestion::Cubic`, `bbr: false` і `ack_frequency: false`. `apply_quic_profile` будує `AckFrequencyConfig` лише коли `profile.ack_frequency` істинний. Гілка `profile.bbr` ставить `BbrConfig`. Інакша гілка для `Cubic` і для поля `Bbr` при вимкненому перемикачі ставить `CubicConfig`. `ack_frequency_config` кличеться лише коли конфігурація зібрана.
+
+### Свідок
+
+`python3 tools/lock-10-cubic.py`
+
+Код виходу 0. Друк: `lock-10-cubic: 1 file SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-10-cubic.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+### Заборона
+
+`json-rpc-quic/src/profile.rs`, `vendor/quinn-proto/src/congestion/bbr`, `RFCS.md` і файл кроку 11 у диф не входять. Типові `bbr` і `ack_frequency` не стають `true`. Типовий контролер не перестає бути Cubic. Типове з’єднання кадр `0xaf`, кадр `0x1f` і параметр `0xff04de1b` не отримує. Чернетка BBR типовим контролером не стає. Вікно 4800 і коефіцієнти в тисячних не переписуються. Другий шлях у дифі не є цим кроком. Якщо читач червоний, файл профілю не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін QUIC на пристрої цим кроком не запускати.
 
 ## Крок 9 плану `.ai/plan_risk.md`. Автомат шляху
 
