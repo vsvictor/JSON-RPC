@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Read eighteen accepted broker files. Exit 0 only when each SHA-256 matches."""
+
+import hashlib
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EXPECTED = (
+    (
+        "json-rpc/Cargo.toml",
+        "a33dc847fc3fc2fe28fa7d7e3a656f578d6e85db78fc2e205f61da4001fa95dd",
+    ),
+    (
+        "json-rpc-runtime/Cargo.toml",
+        "9528dbf3fff1145c0854da328ba746a09592abadbe70d7af8825233bc818df8c",
+    ),
+    (
+        "json-rpc-cli/Cargo.toml",
+        "e7eb57b9823cb17ff188de7f322f6ba3df0f9685f0358dc5beab49f1c0ab7004",
+    ),
+    (
+        "json-rpc-ffi/Cargo.toml",
+        "13d8b2ce5642893add8d677dc429e7b58d9966d98be28449ccc5d18aa8d365ac",
+    ),
+    (
+        "json-rpc-iot/Cargo.toml",
+        "5730378d9253eb371ce218d491712b61629cd588529cf8d90a092fc9046dc1fb",
+    ),
+    (
+        "json-rpc-runtime/src/listen.rs",
+        "32ff3dab4ab764f3f7bc76b57064f2b3088c2bc86dbdfd9ad27928be68f0db9c",
+    ),
+    (
+        "json-rpc-ffi/src/listen.rs",
+        "a53a05bc518f5aafc832d3d58475610c63054d9f02a7d566ab7067c1a4fa98d6",
+    ),
+    (
+        "json-rpc-cli/src/main.rs",
+        "7822dd6dca052430aec223fd742da12976d31f1743546a33618584cacb27dd41",
+    ),
+    (
+        "json-rpc-backend/src/builder.rs",
+        "14fa79cedac07d7e4fc23f8e45ea8034fb9fddc4869662ac1893149466f6164f",
+    ),
+    (
+        "json-rpc-config/src/lib.rs",
+        "b87a9de1f9324c956488675f3bfee5fe8bef0df0848fe62aa4bb1c8a6e1327fc",
+    ),
+    (
+        "json-rpc-iot/src/lib.rs",
+        "cf272d4d7c4270494ef5148aeaada5fd9054038fbda860e124e171e27db937fb",
+    ),
+    (
+        "json-rpc-iot/tests/brokers/compose.yaml",
+        "e6a6787b05f0c6048855a60576d1d912ec26d95f08f7df8c6ad8d00a4933eb43",
+    ),
+    (
+        "json-rpc-iot/tests/brokers/mosquitto.conf",
+        "c512f8dbe3ea4935057e1e839ace68624b58aae3d88cfc0f87bd1a0851cadce4",
+    ),
+    (
+        "json-rpc-iot/tests/brokers.rs",
+        "c661709f2e77cdb6ff1b7edb5e1c33945e94c40aa2713646ae1c95c048f66183",
+    ),
+    (
+        "json-rpc/tests/broker_image_pins.rs",
+        "4f8b3fb5e96eb1cff29a0b8834d0853c9fc8ecf77bdc96b2134543de49e96acc",
+    ),
+    (
+        "json-rpc/tests/dialects_on_brokers.rs",
+        "32158081d9d066bbe8a7865c03a4638580a3b19441162b4c835e43a86c5d6063",
+    ),
+    (
+        ".github/workflows/brokers.yml",
+        "7533af1347d4f49f8f91a8ecc868e6f5335900c941242ad396bbacee34faaba4",
+    ),
+    (
+        ".github/workflows/ci.yml",
+        "f6001a404a3cd79404097d17050a5ad84b22d969db9f8d65ad8e9b3ae5808ba6",
+    ),
+)
+
+
+def main():
+    mismatches = []
+    for relative, expected in EXPECTED:
+        path = ROOT / relative
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as error:
+            print(f"{relative}: {error}", file=sys.stderr)
+            raise SystemExit(1)
+        if digest != expected:
+            mismatches.append(f"{relative}: SHA-256 {digest}")
+    if mismatches:
+        print("\n".join(mismatches), file=sys.stderr)
+        raise SystemExit(1)
+    print("lock-16-broker: 18 files SHA-256 held")
+
+
+if __name__ == "__main__":
+    main()
