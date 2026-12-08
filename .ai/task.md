@@ -2,7 +2,62 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 6 плану `.ai/plan_risk.md`. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 6 плану `.ai/plan_risk.md`. TLS 1.3, 0-RTT і довіра QUIC
+
+Відкрито. Крок 5 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 7–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 9001 і RFC 8446. QUIC несе лише TLS 1.3. Окремого TLS 1.2 на цьому ALPN немає. 0-RTT є ранніми даними. Типове `zero_rtt` лишається `false`. `max_early_data_size` 0 ранні дані не приймає. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Перевірку шляху тримає крок 9. Рядок ліцензії тримає крок 2.
+
+Пункти реєстру цього кроку: 24, 29, 30, 87, 88, 89, 90, 91, 161, 191, 192, 193, 194, 195, 212, 213, 222, 241, 265, 298.
+
+### Суть
+
+Один новий файл `tools/lock-06-quic-tls.py` лише читає вісім прийнятих файлів і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-06-quic-tls.py`.
+
+Хеші:
+
+- `json-rpc-quic/src/profile.rs` `88cb172ae1840e1f1968107f6dcfabd58eb49729a3213feb85391833ff188756`
+- `json-rpc-quic/src/client_trust.rs` `f77dc5705a3c284f70d909629d5a899cefcb24a5ebef8de0e2a1376d1c99c90b`
+- `json-rpc-quic/src/identity.rs` `1cedc138c7ec324657ed4279753abf8bcd59b26b6c71ac5a0a45c01417c48e1d`
+- `json-rpc-quic/src/client/transports/quic.rs` `164568ef69f2fc552f6b2953f346881ee97a9008a4cd878c18d8c955cd0b2361`
+- `json-rpc-quic/src/server/transports/quic.rs` `6d59897c8428615a0d35a36f6dcdbcc5ecdf386b96a8dcd7c1783ccf1a31568f`
+- `json-rpc-ffi/src/bind.rs` `a81f67eedb5b60fbac0b84e7f4bcdc699486561178b6d85e3d155311c8e0fd75`
+- `json-rpc-quic/Cargo.toml` `fbdbacf9182cae548cfb77be26d38a9486befd08fb523fe393cfe9efe487f8e7`
+- `vendor/quinn-proto/src/connection/mod.rs` `3de56fe7d0490da152083b0544ab4007e281141cd6f4a175b8c442405776a287`
+
+Ці байти тримають таке. `QuicProfile::default` має `zero_rtt: false`. `QuicProfileError::keep_alive` лишається приватним. `QuicClientTrust::endpoint` ставить `with_protocol_versions` лише на TLS 1.3, `with_root_certificates` прийнятого набору і `enable_early_data = true` лише всередині `if profile.zero_rtt`. `apply_quic_profile` у цьому конструкторі один, до `Endpoint::new`. Порожні корені дають `empty PEM` до сокета, навіть коли особа клієнта вже стоїть. `new` не читає системне сховище. `replace_roots` записує набір лише після повного розбору. `load_native_roots` лишається за `feature = "native-roots"`. `quic_endpoint_with_alpn` кличе `with_no_client_auth` і TLS 1.3. `early_data_limit` дає 0, коли `zero_rtt` вимкнений, і `u32::MAX`, коли увімкнений. `open_profiled_server` кличе `apply_quic_profile` один раз до `Endpoint::new`. Порожній `roots_pem` у `quic_endpoint_with_client_roots` повертає `empty PEM` до сокета. `QuicClientTransport::connect` кличе `connect_with` з `QuicProfile::default`. `into_0rtt` стоїть лише в гілці `profile.zero_rtt`. `serve` кличе `serve_with` з `false`. `into_0rtt` на сервері стоїть лише коли аргумент `zero_rtt` істинний. `connect_quic_family` будує `QuicClientTrust::new`, кличе `replace_roots` і `endpoint` з `QuicProfile::default`. `Endpoint::client` у `bind.rs` немає. `json-rpc-quic/Cargo.toml` не має типової фічі `native-roots`. Залежність `rustls-native-certs` опційна. `rustls` зібраний з `default-features = false` і фічами `ring`, `std`. Окремого платформного верифікатора в маніфесті немає. У `connection/mod.rs` присвоєння `accepted_0rtt` стоїть у гілці `self.side.is_client()`. Серверна гілка цей прапор не присвоює.
+
+### Свідок
+
+`python3 tools/lock-06-quic-tls.py`
+
+Код виходу 0. Друк: `lock-06-quic-tls: 8 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-06-quic-tls.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+### Заборона
+
+Вісім файлів вище, решта `vendor/quinn-proto`, TCP, кеш ідемпотентності, тести пари кінцевих точок, `RFCS.md` і рядок ліцензії в диф не входять. 0-RTT типово не вмикається. `enable_early_data` не стає безумовним. `connect` на `into_0rtt` не переводиться. Гілка ранніх даних, яка працює лише коли профіль просить 0-RTT, не видаляється. Клієнтська гілка `accepted_0rtt` не переписується. `Endpoint::client` і другий `apply_quic_profile` поза конструктором не додаються. Конструктор `QuicProfileError` назовні не виставляється. `dangerous()`, системні корені і типова фіча `native-roots` не вмикаються. Частковий PEM поверх старого набору не записується. Особа клієнта замість CA не приймається. Платформний верифікатор не підкладається. TCP не змінюється. Свідок ідемпотентності прогоном QUIC не замінюється. Перевірка шляху не переписується. Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці вісім файлів не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін QUIC на пристрої цим кроком не запускати.
 
 ## Крок 5 плану `.ai/plan_risk.md`. Кадр і пакет QUIC
 
