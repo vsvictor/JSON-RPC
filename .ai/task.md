@@ -2,7 +2,76 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 11 плану `.ai/plan_risk.md`. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 11 плану `.ai/plan_risk.md`. Золоті кадри
+
+Відкрито. Крок 10 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 12–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 3550, RFC 3551 і RFC 8866 для RTP і SDP. MQTT 3.1.1 і AMQP 0-9-1 є специфікаціями OASIS, не RFC. BBR є `draft-ietf-ccwg-bbr-07` і RFC не є. Прийнятий кадр `WSU2` лишається кадром `WSU2` і RFC 6455 не є. Прийнятий RTP лишається версією 2 з payload type 96. Токен `RTP/SAVP` у тексті SDP є текстом RFC 8866. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Типовий профіль Cubic тримає крок 10.
+
+Пункти реєстру цього кроку: 26, 77, 111, 117, 274, 310, 311, 313.
+
+### Суть
+
+Один новий файл `tools/lock-11-goldens.py` лише читає дванадцять прийнятих файлів і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-11-goldens.py`.
+
+Хеші:
+
+- `json-rpc-iot/src/mqtt.rs` `395e52116051221bb838caa51a69f2eb7cc38869d1a10c20789d13feddb2d273`
+- `json-rpc-iot/src/amqp1.rs` `c127e50d98e619a5d0eff64e6f2b0088aba3871474aaf5ba179f9aa91ca250f9`
+- `json-rpc-server/src/sdp.rs` `3e7a64f2c14b89d222a32fe4b64196e6cb6948e3890f358736798ae5dc939934`
+- `vendor/quinn-proto/src/congestion/bbr/mod.rs` `7e58e19354a6d1d4d6c13a0d566706c00a6fb9f595edd1a705913e536d5d3b4a`
+- `json-rpc-datagram/src/codec.rs` `67a4af189ca0be0552c0450b93c7f8f6d8f7442e478e7987e05b6800436c4792`
+- `json-rpc-iot/src/wsu2.rs` `7bcea12a34d4f017edf7fa30e00d1392000d84fd4b6cac198042847aff378a8d`
+- `json-rpc-iot/src/wire.rs` `e2652395af0d807996f1b7db4a78cd73d5052efdfb8f776aa9110ee0080ebfb2`
+- `json-rpc-iot/src/amqp.rs` `dfe51f393c8de47186146c1ef222f9ef5489fdaf1c005b83c8efdbc86554d534`
+- `json-rpc-iot/src/broker_server.rs` `15dd78d93d9a16351f4cc17b79abb9eb5973db045b17bb6997f886e38dcfcc6c`
+- `json-rpc-iot/Cargo.toml` `5730378d9253eb371ce218d491712b61629cd588529cf8d90a092fc9046dc1fb`
+- `json-rpc-server/src/lib.rs` `62659c0c98fcf9235c954dcd871779d1e4995940ee8408d6e5a522e6ff9cb1ca`
+- `json-rpc-transport/src/session.rs` `397009667922694aa023282a2e56b6c693ed0c338ea2de5157bfaa87e4c51f63`
+
+Ці байти тримають таке. Золотий CONNECT 3.1.1 для `rpc-a` лишається `10 11 00 04 4d 51 54 54 04 02 00 0f 00 05 72 70 63 2d 61`. `spawn_io` бере `rumqttc::AsyncClient`. `rumqttc::v5::AsyncClient` у файлі немає. Заголовок викликача лишається `AMQP\x00\x01\x00\x00`. Зв’язаний клієнт лишається AMQP 0-9-1. Шість рядків SDP із CRLF лишаються `v=0`, `o=- 0 0 IN IP4 127.0.0.1`, `s=-`, `c=IN IP4 127.0.0.1`, `t=0 0`, `m=audio 9 RTP/AVP 96`. Успіх повертає той самий текст. Помилка лишається `-32602` `Invalid params` без `data`. Читання SDP сокета не відкриває і `serve_rtp` не кличе. Текст `RTP/SAVP` пакет не шифрує. `encode_rtp` пише перший байт `0x80` і другий байт 96. `RTCP_APP_LEN` лишається 20. Складений контроль лишається 28 байтів. Окремий кадр із 20 байтів цілим контролем не приймається. Магія `WSU2` лишається `WSU2`, версія 1. `amqp_publication` на `Kind::Open` кадр `WSU2` не збирає: тіло готує `prepare_body`, а виклик іде з `websocket: false`. `encode_open` із `websocket: true` цей `WSU2` віддає, і наявний шлях `serve_mqtt` його бачить. `encode_mqtt`, `write_mqtt_notify` і `write_amqp_notify` кадр `Kind::Push` не переписують. `try_notify` лишає текст про 32 документи. `STREAM_BUFFER` лишається 32. У `json-rpc-iot/Cargo.toml` фічі є `mqtt`, `amqp` і `amqp1 = []`. Фічі `mqtt5` немає. Вікно BBR на cwnd 100 лишається 4800. Підлога `send_quantum` лишається `2 * SMSS`. Приріст стелі ProbeBW_UP лишається `2 * SMSS`. Фази ProbeBW беруться лише коли зібрано `ProbeBwNumbers`. Порівняння лишаються `900.0/1000.0` і `1000.0/1000.0`. Запис без чисел лишає `K_PACING_GAIN`.
+
+### Свідок
+
+`python3 tools/lock-11-goldens.py`
+
+Код виходу 0. Друк: `lock-11-goldens: 12 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-11-goldens.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+### Заборона
+
+Дванадцять файлів вище, `json-rpc-quic/src/profile.rs`, `RFCS.md`, `vendor/quinn-proto/src/congestion/bbr/bw_estimation.rs` і `vendor/quinn-proto/src/congestion/bbr/min_max.rs` у диф не входять. Золотий CONNECT, заголовок AMQP, шість рядків SDP і вікно 4800 не переписуються. Типовий MQTT не перестає бути 3.1.1. `spawn_io` на `rumqttc::v5::AsyncClient` не перемикається. Фіча `mqtt5` не з’являється. Типовий AMQP не перестає бути 0-9-1. `WSU2` на RFC 6455 не перейменовується. `RTP/SAVP` пакет не шифрує. Payload type не перестає бути 96. Ємність 32 і текст `try_notify` не змінюються. `encode_mqtt`, `amqp_publication`, `write_mqtt_notify`, `write_amqp_notify` і кадр `Kind::Push` не переписуються. Хибний предикат, що лишає відправника в DOWN, у файл BBR не вписується. Коефіцієнти в тисячних не переписуються. Чернетка BBR типовим контролером не стає і RFC не стає. Типові `bbr` і `ack_frequency` не стають `true`. Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці дванадцять файлів не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін на пристрої цим кроком не запускати.
 
 ## Крок 10 плану `.ai/plan_risk.md`. Контролер за замовчуванням
 
