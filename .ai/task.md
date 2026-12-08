@@ -2,7 +2,51 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 2 плану `.ai/plan_risk.md`. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 2 плану `.ai/plan_risk.md`. Ліцензія і `publish`
+
+Відкрито. Крок 1 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 3–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норми IETF для рядка `license` і `cargo publish` немає. Крок кадр протоколу не змінює. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається.
+
+Пункти реєстру цього кроку: 127, 253, 275, 280, 304. Пункти 253 і 280 закриваються тим, що дерево не публікується і рядок ліцензії не переписується.
+
+### Суть
+
+Один новий файл `tools/lock-02-publish.py` лише читає прийняті маніфести і завершується кодом 0, коли вони збігаються з цим контрактом. Код виходу інший, коли читання розходиться. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-02-publish.py`.
+
+Читач звіряє:
+
+- у `Cargo.toml` робочого простору `version = "0.1.0"` і `publish = false`;
+- у двадцяти членах робочого простору рядок `publish.workspace = true`;
+- у `json-rpc-server/fuzz/Cargo.toml` рядок `publish = false`;
+- у `vendor/tstrans-srt-sys/Cargo.toml` рядок `license = "MIT OR Apache-2.0"` і рядок `version = "0.8.0"` пакета `tstrans-srt-sys`;
+- перше речення `NOTICE`: `vendor/tstrans-srt-sys/vendor/srt is covered by the Mozilla Public License Version 2.0.`;
+- речення `NOTICE`: `The license field of vendor/tstrans-srt-sys/Cargo.toml stays "MIT OR Apache-2.0".`;
+- перше речення `docs/crates-publication.md`: `This text has not been submitted to crates.io.`
+
+### Свідок
+
+`python3 tools/lock-02-publish.py`
+
+Код виходу 0.
+
+`git diff --name-only` продукту — рівно `tools/lock-02-publish.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+### Заборона
+
+Маніфести, `vendor/`, `NOTICE`, `docs/crates-publication.md` і заявка IANA в диф не входять. Рядок `license` не переписується, зокрема так, щоб він назвав MPL. `publish = true` не з’являється. `cargo publish` не запускається. Версія робочого простору лишається `0.1.0`. Версія `tstrans-srt-sys` лишається `0.8.0`. Дерево SRT лишається MPL-2.0. Другий шлях у дифі не є цим кроком. Якщо читач червоний, маніфести не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити.
 
 ## Крок 1 плану `.ai/plan_risk.md`. Межа графа
 
