@@ -2,7 +2,91 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 15 плану `.ai/plan_risk.md`. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 15 плану `.ai/plan_risk.md`. Сповіщення на дуплексі
+
+Відкрито. Крок 14 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 16–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 9114 §6.1 і RFC 9000. Сервер на з’єднанні HTTP/3 сирий двонапрямний потік не відкриває: це `H3_STREAM_CREATION_ERROR`. JSON-RPC лишається на вже прийнятому одному двонапрямному потоці. Односпрямований потік QUIC як другий сеанс JSON-RPC не з’являється. RFC 9000 такий потік дозволяє як потік QUIC, не як цей сеанс. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка лишається «частково» або «немає RFC».
+
+Пункти реєстру цього кроку: 66, 67, 68, 69, 71, 72, 73, 78, 108, 109, 110, 112, 114, 115, 116, 208, 219, 220, 233, 238.
+
+### Суть
+
+Один новий файл `tools/lock-15-events.py` лише читає дев’ять прийнятих файлів і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-15-events.py`.
+
+Хеші:
+
+- `json-rpc-quic/src/server/transports/http3.rs` `b4b2ab0666017e1947130d9385406f5f02a9ca4690111da7f909c9488a116d15`
+- `json-rpc-quic/src/server/transports/quic.rs` `6d59897c8428615a0d35a36f6dcdbcc5ecdf386b96a8dcd7c1783ccf1a31568f`
+- `json-rpc-server/src/lib.rs` `62659c0c98fcf9235c954dcd871779d1e4995940ee8408d6e5a522e6ff9cb1ca`
+- `json-rpc-runtime/src/listen.rs` `32ff3dab4ab764f3f7bc76b57064f2b3088c2bc86dbdfd9ad27928be68f0db9c`
+- `json-rpc-ext/src/lib.rs` `0d3a9299a64554fba7b4ef40edc7acbb45ff046db0906b117a8dc68741aba3f5`
+- `json-rpc-tcp/src/duplex.rs` `abc16ba2e8bf49b4d1baed07efaeb272c3718ee75bbf8812e921a843b3870156`
+- `json-rpc-iot/src/coap_udp.rs` `3689deb3950b3b456246e3ab70d5f1b953ab22cb3ac45a8995b097086e533e49`
+- `json-rpc-iot/src/coap_ws.rs` `f14ab65d75e1101b485b82ff0a3710aba9cb8442b95cfd36c21b241a532f594e`
+- `json-rpc-iot/src/broker_server.rs` `15dd78d93d9a16351f4cc17b79abb9eb5973db045b17bb6997f886e38dcfcc6c`
+
+Хеш `json-rpc-server/src/lib.rs` збігається з хешем, який прийняли кроки 11, 12, 13 і 14. Хеш `json-rpc-runtime/src/listen.rs` збігається з хешем, який прийняв крок 5. Хеш `json-rpc-iot/src/broker_server.rs` збігається з хешем, який прийняв крок 11.
+
+Ці байти тримають таке. У `http3.rs` немає `open_bi`, `open_uni` і `read_to_end`. `GET /.well-known/json-rpc/notify` пише документи через `send_data` на потік, який відкрив клієнт. `serve_notify` кличе `bind_notify` і диспетчер не кличе. Другий такий запит, поки тіло відкрите, лишається 409. `quic.rs`: потік виклику лишається за `Egress`. `open_notify_stream` відкриває один двонапрямний потік, кличе `bind_notify` і пише документ рядками. `read_to_end` на цьому потоці сповіщення немає: він стоїть на потоці виклику. `write_push` лишається окремим `open_uni` для `RunningQuic::push` і сповіщенням JSON-RPC не є.
+
+`try_notify` кличе `try_send`. Повна черга дає `NotifyRefusal::Full`. Закрита або відсутня дає `Unbound`. Найстаріший документ не знімається. Текст лишає 32 документи. `listen_with_events` реєструє `bind_direct`, і замикання кличе `try_notify`. Відмова повертає `false` і отримувача не рахує. `listen` сервера подій не має. `Outbound::Direct` кличе функцію одразу.
+
+`write_loop` на помилці `encode_document` виходить із циклу і закриває записувач. Один завеликий TCP-документ наступний документ не пропускає. Невдалий `split_body` у `send_notify` CoAP UDP повертає `NotifyStep::Stop`. У `coap_ws` він повертає `false`. Завдання запису на цій помилці не йде далі.
+
+`write_mqtt_notify` і `write_amqp_notify` порожній `push_to` пропускають і `fail` не кличуть. Помилка `prepare_body`, кодування чи `publish` кличе `fail` і виходить. Повторного `publish` немає. `fail` шле один ключ. `close_key` знімає лише цю сесію і відпускає її дозвіл. Сусід лишається. `eventloop.poll` і `consumer.next` створюються до внутрішнього циклу. Гілка ключа той future не кидає. Слот звільняється, поки брокер мовчить.
+
+`STREAM_BUFFER` лишається 32 у `json-rpc-transport/src/session.rs`. Цей читач той файл не хешує: його тримає крок 11. `encode_mqtt`, `amqp_publication` і `Kind::Push` цей крок не змінює. Їхні файли кадрів теж тримає крок 11.
+
+### Свідок
+
+`python3 tools/lock-15-events.py`
+
+Код виходу 0. Друк: `lock-15-events: 9 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-15-events.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0.
+
+`python3 tools/lock-12-dialect.py` завершується кодом 0.
+
+`python3 tools/lock-13-idempotency.py` завершується кодом 0.
+
+`python3 tools/lock-14-association.py` завершується кодом 0.
+
+### Заборона
+
+Дев’ять файлів вище, `json-rpc-iot/src/mqtt.rs`, `json-rpc-iot/src/amqp.rs`, `json-rpc-iot/src/wire.rs`, `json-rpc-transport/src/session.rs` і `RFCS.md` у диф не входять. Найстаріший документ черги не викидається. Сповіщення в потік чужого виклику не пишеться. HTTP/3 `open_bi` не додає. Сповіщення JSON-RPC на `open_uni` не переноситься. `read_to_end` на потік сповіщення QUIC не ставиться. `continue` після невдалого `split_body` отримувача не рахує. Завеликий TCP-документ записувач цілком не лишає живим. Повторний `publish` після помилки не з’являється. Порожній `push_to` сесію не закриває. `poll` і `next` на ключі не створюються наново. Кадри `encode_mqtt`, `amqp_publication` і `Kind::Push` не змінюються: їх тримає крок 11. Ребро графа не додається: його тримає крок 1. Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці дев’ять файлів не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін на пристрої цим кроком не запускати.
 
 ## Крок 14 плану `.ai/plan_risk.md`. Бюджет асоціації
 
