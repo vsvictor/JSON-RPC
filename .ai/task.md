@@ -2,7 +2,80 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 13 плану `.ai/plan_risk.md`. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 13 плану `.ai/plan_risk.md`. Ідемпотентність
+
+Відкрито. Крок 12 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 14–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норми IETF для ключа ідемпотентності немає. Крок не вигадує їй номер RFC. Коди специфікації JSON-RPC 2.0 лишаються на своїх умовах: вільний ключ не отримує `-32602`, бо це Invalid params, а ключ уже вільний і має виконатися. Унарний виклик потокового методу без ключа лишається `-32005`. Конфлікт іншого тіла того самого ключа лишається `-32602` з `data.reason` `idempotency_conflict`. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається.
+
+Пункти реєстру цього кроку: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 155, 156, 157, 158, 159, 160, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 227, 254, 255, 256, 257, 258, 259, 269, 270, 277, 295.
+
+### Суть
+
+Один новий файл `tools/lock-13-idempotency.py` лише читає чотири прийняті файли і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-13-idempotency.py`.
+
+Хеші:
+
+- `json-rpc-server/src/idempotency.rs` `029954681f365586dca198a446ee1c22c62a554fc951362adb1f56ece78059a9`
+- `json-rpc-server/src/lib.rs` `62659c0c98fcf9235c954dcd871779d1e4995940ee8408d6e5a522e6ff9cb1ca`
+- `json-rpc-server/src/observe.rs` `020ec4f08da9321db430be5b470641d924c87e4f83c408632950a928f96b7b73`
+- `json-rpc-core/src/dialect.rs` `29cf17f3e0febcb30fb0943644732a98013125112ceea8ad73af0b05ecdda290`
+
+Хеш `json-rpc-server/src/lib.rs` збігається з хешем, який прийняли кроки 11 і 12. Хеш `json-rpc-core/src/dialect.rs` збігається з хешем, який прийняв крок 12.
+
+Ці байти тримають таке. Карта ключується `IdempotencyKey`. `connection_id` у ключ не входить. `IdempotencyKey` лишається 1..=128 байтів видимого ASCII `0x21..=0x7E`. Пара `(connection_id, IdempotencyKey)` не з’являється. `Cache::new` тримає `file: None`. Файл відкриває лише `RpcServer::with_idempotency_file`. `new` і `new_with_limits` шлях не читають і з оточення не беруть. Батьківський каталог не створюється. Відсутній або порожній файл лишається нествореним. Зіпсований документ дає `IdempotencyFileError::Corrupt` і байти цілі не замінює. У файл пишуться лише `Stored`: `key`, `method`, `params`, `stored_ms`, `body`, `version` 1. `InFlight`, `connection_id` і `Instant` у файл не кладуться. `TTL` лишається 60 с. `CAPACITY` лишається 1024. `purge` знімає лише `Stored`. `make_room` витісняє найстарший `Stored`. Коли всі слоти `InFlight`, `begin` повертає `Full`. `finish` і `abandon` пишуть лише номер своєї спроби. Замок файлу береться на читанні й заміні і відпускається до повернення. `json-rpc-store` не з’являється.
+
+`cached_terminal` чекає поза замком сесії і перед `permit`. Замок кеша через `.await` не тримається. Замок `sessions` відпускається до замка кеша. Виклик без ключа або без живого `session_opened` у кеш не пускається. `handle_bytes` аргумента `connection_id` не має. `handle_message_with_context` кладе `connection_id` у `cache_id` лише для `http1` і `http3`, і цей ідентифікатор лише перевіряє сесію. `close_session` кеш не стирає. `finish` і `abandon` від наявності сесії не залежать. `publish` забирає `Reservation` до `Drop`. `Drop` без `remember` кличе `abandon`. `duplicate_id` у `Stored` не записується: повернення йде до `publish`. Вільний ключ отримує `Lead`. Конфлікт іншого тіла дає `idempotency_reason("idempotency_conflict")`, а той лишається `RpcError::invalid_params()`. Унарний потік без ключа дає `stream_unsupported`, а `WireKind::StreamUnsupported` лишається `-32005`. Потік із ключем дає `idempotency_stream` і в кеш не пишеться. Константа `-32602` лишається в `json-rpc-core/src/lib.rs`, який тримає крок 12. Цей читач той файл не хешує.
+
+`observe::emit` на `info` пише `dialect`, `method`, `rpc_id` і, коли вони є, `trace_id`, `seq`, `error_code`. Ключ ідемпотентності і тіло відповіді в цей запис не входять. `debug` ріже тіло `params` після редагування.
+
+`cancel_gate` лишається `cfg(test)` у `json-rpc-server/src/lib.rs`. `Closed` тримає браму до `Drop`. `wait` перечитує `OPEN` після створення `notified`. Звільнення кличе `notify_waiters`. `notify_one` не з’являється. Публічного хука брами немає.
+
+### Свідок
+
+`python3 tools/lock-13-idempotency.py`
+
+Код виходу 0. Друк: `lock-13-idempotency: 4 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-13-idempotency.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0.
+
+`python3 tools/lock-12-dialect.py` завершується кодом 0.
+
+### Заборона
+
+Чотири файли вище, `json-rpc-core/src/lib.rs`, `json-rpc-server/src/tests.rs`, `json-rpc-quic/src/profile.rs` і `RFCS.md` у диф не входять. Ключ `(connection_id, IdempotencyKey)` не з’являється. `connection_id` у `handle_bytes` і в ключ кеша не передається. Новий м’ютекс навколо сесії і навколо `on_message` не додається. `InFlight` заради місткості 1024 не витісняється. `remember` чужий номер спроби не приймає. Ранній вихід `remember`, коли сесії лідера вже немає, не лишається. `finish` і `abandon` через відсутню сесію не зупиняються. Виклик без `session_opened` у кеш не пускається. Замок кеша через `.await` не тримається. Ключ і тіло відповіді в лог не пишуться. `observe.rs` заради запису в лог не відкривається. Тест 60 с не спить. `new` і `new_with_limits` шлях не читають. Файл у каталог репозиторія не пишеться. Батьківські каталоги не створюються. Зіпсований файл порожнім кешем не замінюється. `json-rpc-store` не повертається. Замок між двома живими серверами на весь час їхнього життя не додається: наявний замок лишається лише на читанні й заміні. `zero_rtt` не вмикається: той прапор тримає крок 6. Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці чотири файли не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін на пристрої цим кроком не запускати.
 
 ## Крок 12 плану `.ai/plan_risk.md`. Діалект і пакет викликів
 
