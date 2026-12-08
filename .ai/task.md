@@ -2,7 +2,88 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 19 плану `.ai/plan_risk.md`. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 19 плану `.ai/plan_risk.md`. Observe
+
+Відкрито. Крок 18 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 20–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 7641. Реєстрація є Observe 0, зняття є Observe 1. Номер спостереження має 24 біти. Вікно прийому в байтах лишається `0x007F_FFFF`, тобто `2^23 - 1`. Старіший номер відкидається. Втрата за вікном чергу без кінця не тримає (§3.4). Observe на звичайний POST і на кожен POST не ставиться. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка лишається «частково» або «немає RFC».
+
+Пункти реєстру цього кроку: 198, 199, 200, 201, 202, 228, 296.
+
+### Суть
+
+Один новий файл `tools/lock-19-observe.py` лише читає два прийняті файли і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-19-observe.py`.
+
+Хеші:
+
+- `json-rpc-iot/src/coap_udp.rs` `3689deb3950b3b456246e3ab70d5f1b953ab22cb3ac45a8995b097086e533e49`
+- `json-rpc-iot/src/coap.rs` `f6405405c01fcaf22d5efbc786f98e26dfb717789c3c0e5b8a94e87fb9152331`
+
+Обидва хеші збігаються з хешами, які прийняли кроки 17 і 18. Ті кроки тримають розклад, NON і збірку Block. Цей крок тримає реєстрацію і вікно в тих самих байтах.
+
+Ці байти тримають таке. Опція Observe лишається номером 6. `OBSERVE_REGISTER` лишається 0, `OBSERVE_CANCEL` лишається 1, `OBSERVE_MASK` лишається `0x00FF_FFFF`, `OBSERVE_WINDOW` лишається `0x007F_FFFF`. Порожній token `registration_value` не реєструє. Observe 0 на непорожньому token ставить `engaged` і для нового слота повертає 0. Observe 1 знімає цей token. Інше значення не реєструє і не знімає. `notify_targets` у зареєстрованого сусіда без token документ новим token не шле.
+
+`reorder_observe` ключує token. Перший номер віддає документ. Той самий номер повторно дає порожній список. Наступний номер віддає його і суцільний хвіст. Номер усередині вікна лишається в `pending`, доки дірка не закриється. Номер за вікном, коли черга порожня, відкидається. Стрибок за вікно віддає збережене і новий документ, потім чистить `pending`. Тести `observe_gap_waits_until_the_missing_number`, `observe_number_behind_the_window_is_discarded` і `observe_loss_past_the_window_releases_the_queue` це тримають. `observe_cancel_stops_the_next_notice` після зняття той самий документ новим token не видає.
+
+Реєстрація в `idempotency.rs` і у файл не пишеться: у `coap_udp.rs` цих викликів немає. Файл ідемпотентності тримає крок 13. Цей читач його не хешує. `json-rpc-iot/src/coap_ws.rs` тримає крок 15. `json-rpc-iot/src/oscore.rs` цей читач не хешує.
+
+### Свідок
+
+`python3 tools/lock-19-observe.py`
+
+Код виходу 0. Друк: `lock-19-observe: 2 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-19-observe.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0.
+
+`python3 tools/lock-12-dialect.py` завершується кодом 0.
+
+`python3 tools/lock-13-idempotency.py` завершується кодом 0.
+
+`python3 tools/lock-14-association.py` завершується кодом 0.
+
+`python3 tools/lock-15-events.py` завершується кодом 0.
+
+`python3 tools/lock-16-broker.py` завершується кодом 0.
+
+`python3 tools/lock-17-coap.py` завершується кодом 0.
+
+`python3 tools/lock-18-block.py` завершується кодом 0.
+
+### Заборона
+
+Два файли вище, `json-rpc-iot/src/oscore.rs`, `json-rpc-iot/src/coap_ws.rs`, `json-rpc-server/src/idempotency.rs` і `RFCS.md` у диф не входять. `OBSERVE_WINDOW` на `2^23` без мінус одиниці не переписується. Observe на звичайний POST не ставиться. Шлях нового token без реєстрації не з’являється. Буфер без межі вікна не з’являється. Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці два файли не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін на пристрої цим кроком не запускати.
 
 ## Крок 18 плану `.ai/plan_risk.md`. Block
 
