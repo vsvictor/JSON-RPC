@@ -2,7 +2,99 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 22 плану `.ai/plan_risk.md` прийнятий. Крок 21 плану `.ai/plan_risk.md` прийнятий. Крок 20 плану `.ai/plan_risk.md` прийнятий. Крок 19 плану `.ai/plan_risk.md` прийнятий. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 23 плану `.ai/plan_risk.md`. Крок 22 плану `.ai/plan_risk.md` прийнятий. Крок 21 плану `.ai/plan_risk.md` прийнятий. Крок 20 плану `.ai/plan_risk.md` прийнятий. Крок 19 плану `.ai/plan_risk.md` прийнятий. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 23 плану `.ai/plan_risk.md`. Журнал CLI
+
+Відкрито. Крок 22 плану `.ai/plan_risk.md` прийнятий і не переробляється. Крок 24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норми протоколу цей крок не стосується. Журнал CLI лишається поза дротом. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка лишається «частково» або «немає RFC». Клітинку читає крок 3. Журнали пристрою читає крок 4.
+
+Пункти реєстру цього кроку: 92, 93, 94, 95, 96, 214, 215.
+
+### Суть
+
+Один новий файл `tools/lock-23-cli-log.py` лише читає один прийнятий файл і завершується кодом 0, коли SHA-256 дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-23-cli-log.py`.
+
+Хеш:
+
+- `json-rpc-cli/src/main.rs` `7822dd6dca052430aec223fd742da12976d31f1743546a33618584cacb27dd41`
+
+Цей самий рядок уже тримає `tools/lock-16-broker.py`. Читач кроку 23 звіряє письменника журналу. Другий файл він не хешує.
+
+Ці байти тримають таке. `execute` кличе `init_tracing` до `tokio::runtime::Builder::new_current_thread`. `LOG_QUEUE` лишається `1024`. Відсутній `RUST_LOG`, порожній рядок і рядок із самих пропусків стають `"off"`. Інше значення йде в `EnvFilter::try_new` як є. Помилка фільтра лишається помилкою `init_tracing`. `NonBlockingBuilder` лишає `buffered_lines_limit(LOG_QUEUE)`, `lossy(true)` і `finish(std::io::stderr())`. `fmt` лишає `with_env_filter` і `with_writer`, далі `try_init`. Типовий рівень debug не вмикається. `with_max_level` і `Level::DEBUG` у файлі немає.
+
+`Drop` для `LogGuard` спершу кидає `worker`, потім читає `dropped_lines`. Рядок `log queue dropped {lost}` пишеться `eprintln!` лише коли рахунок більший за 0. Це прямий запис після зупинки потоку. Письменник є `tracing_appender::non_blocking`. Тест `a_blocked_consumer_does_not_hold_the_producer` тримає `LOG_QUEUE == 1024` і `std::thread::spawn`. Завданням tokio на `current_thread` цей потік не є. `tokio::spawn` у файлі немає.
+
+`zero_losses_write_nothing` при нулі втрат нічого не пише. `losses_write_one_stderr_line` лишає рівно один рядок stderr, що починається з `log queue dropped `, і рахунок більший за 0. Той текст на stdout не з’являється. `println!("{line}")` лишається рядком результату CLI на stdout. `report` пише текст помилки процесу через `eprintln!`. Це не рядок втрат черги.
+
+Слів `password` і `idempotency` у файлі немає. Пароль, ключ ідемпотентності і тіло відповіді в журнал не входять. `json-rpc-server/src/observe.rs` цей читач не хешує: його тримає крок 13. Там `info` лишає `dialect`, `method`, `rpc_id` і, коли вони є, `trace_id`, `seq`, `error_code`. `params` і `result` на `info` лишаються відсутні.
+
+Файл протоколу, `json-rpc-cli/tests/call.rs`, `observe.rs`, `RFCS.md` і журнали цей читач не хешує.
+
+### Свідок
+
+`python3 tools/lock-23-cli-log.py`
+
+Код виходу 0. Друк: `lock-23-cli-log: 1 file SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-23-cli-log.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0.
+
+`python3 tools/lock-12-dialect.py` завершується кодом 0.
+
+`python3 tools/lock-13-idempotency.py` завершується кодом 0.
+
+`python3 tools/lock-14-association.py` завершується кодом 0.
+
+`python3 tools/lock-15-events.py` завершується кодом 0.
+
+`python3 tools/lock-16-broker.py` завершується кодом 0.
+
+`python3 tools/lock-17-coap.py` завершується кодом 0.
+
+`python3 tools/lock-18-block.py` завершується кодом 0.
+
+`python3 tools/lock-19-observe.py` завершується кодом 0.
+
+`python3 tools/lock-20-ws-coap.py` завершується кодом 0.
+
+`python3 tools/lock-21` у дереві немає: крок 21 диф не писав.
+
+`python3 tools/lock-22-sctp.py` завершується кодом 0.
+
+### Заборона
+
+`json-rpc-cli/src/main.rs`, `json-rpc-cli/tests/call.rs`, `json-rpc-server/src/observe.rs`, файл протоколу, `RFCS.md` і журнали у диф не входять. Журнал лишається на stderr. Відсутній і порожній `RUST_LOG` лишаються `off`. Debug типово не вмикається. Рядок кількості втрат лишається прямим `eprintln!` після зупинки потоку. Письменник лишається потоком операційної системи. `params` на `info` не з’являються. `observe.rs` не послаблюється. Кадр протоколу цей крок не змінює. Пароль, ключ ідемпотентності і тіло відповіді в журнал не виводяться. Другий шлях у дифі не є цим кроком. Якщо читач червоний, `main.rs` і `observe.rs` не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін на пристрої цим кроком не запускати.
 
 ## Крок 22 плану `.ai/plan_risk.md`. Ім’я `SCTP_EXPLICIT_EOR`
 
