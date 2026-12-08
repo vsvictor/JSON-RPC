@@ -2,7 +2,61 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Черга порожня. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 7 плану `.ai/plan_risk.md`. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 7 плану `.ai/plan_risk.md`. Версія QUIC
+
+Відкрито. Крок 6 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 8–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 9369 §4.1. Перший Initial лишається версією 1. Версія 2 `0x6b3343cf` на цей перший політ не ставиться. `0x709a50c4` версією RFC 9369 не є: профіль її не оголошує і `interpret_version` її не приймає. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка RFC 9369 лишається «частково».
+
+Пункти реєстру цього кроку: 33.
+
+### Суть
+
+Один новий файл `tools/lock-07-quic-version.py` лише читає п’ять прийнятих файлів і завершується кодом 0, коли SHA-256 кожного дорівнює рядку нижче. Код виходу інший, коли байти інші. Запису в дерево в тексті файлу немає.
+
+### Що змінюється
+
+Лише `tools/lock-07-quic-version.py`.
+
+Хеші:
+
+- `vendor/quinn-proto/src/endpoint.rs` `586725a46edefac66bae90771ddd584829a550efe42c2d7750cb9d2d448e88ba`
+- `vendor/quinn-proto/src/lib.rs` `675ab2057c25543c2003aa32a38ffa73370573649c2b4720cb854e54441e03c3`
+- `vendor/quinn-proto/src/crypto/rustls.rs` `8a2b33d593b5ee057cf0c18b45f092f5bdcd9b3a63efa4e276bee9331414acc5`
+- `vendor/quinn-proto/src/config/transport.rs` `f3210ffb469c551f87990b3c0e88405c91bcbb3c75dcf6adf561906046ef7c11`
+- `json-rpc-quic/src/profile.rs` `88cb172ae1840e1f1968107f6dcfabd58eb49729a3213feb85391833ff188756`
+
+Ці байти тримають таке. У `Endpoint::connect`, коли `supported_versions` містить `0x6b3343cf`, `wire_version` першого з’єднання є `QUIC_VERSION_1` (`0x00000001`). `tls_version` при цьому є `QUIC_VERSION_2`. Поле версії першого Initial є `wire_version`. `QUIC_VERSION_2` дорівнює `0x6b3343cf`. `DEFAULT_SUPPORTED_VERSIONS` не містить ні `0x6b3343cf`, ні `0x709a50c4`. `interpret_version` відображає `0x6b3343cf` на `Version::V2`, а `0x709a50c4` дає помилку. `TransportConfig::default` ставить `send_version_information: false`. `QuicProfile::default` має `version_2: true` і `compatible_version_negotiation: true`. `apply_quic_profile` кличе `transport.send_version_information(profile.compatible_version_negotiation)`. `advertised_versions` завжди кладе `QUIC_VERSION_1` і кладе `QUIC_VERSION_2` лише коли `version_2` увімкнений.
+
+### Свідок
+
+`python3 tools/lock-07-quic-version.py`
+
+Код виходу 0. Друк: `lock-07-quic-version: 5 files SHA-256 held`.
+
+`git diff --name-only` продукту — рівно `tools/lock-07-quic-version.py`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+### Заборона
+
+П’ять файлів вище, `RFCS.md`, решта `vendor/quinn-proto` і файл іншого кроку в диф не входять. Перший Initial не отримує `0x6b3343cf`. `0x709a50c4` не оголошується і `interpret_version` його не приймає. Типове поле `TransportConfig` `send_version_information: false` не змінюється. Типові `version_2: true` і `compatible_version_negotiation: true` не змінюються. Виклик `send_version_information(profile.compatible_version_negotiation)` не змінюється. Клітинка не піднімається до «відповідає». Другий шлях у дифі не є цим кроком. Якщо читач червоний, ці п’ять файлів не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід читача і `git diff --name-only`. Коміт не робити. `cargo test`, CI і прогін QUIC на пристрої цим кроком не запускати.
 
 ## Крок 6 плану `.ai/plan_risk.md`. TLS 1.3, 0-RTT і довіра QUIC
 
