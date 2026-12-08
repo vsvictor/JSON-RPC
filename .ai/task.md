@@ -2,7 +2,87 @@
 
 Черга живе в цьому файлі. Кодер бере перший відкритий пункт зверху.
 
-Крок 20 плану `.ai/plan_risk.md` прийнятий. Крок 19 плану `.ai/plan_risk.md` прийнятий. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+Відкрито крок 21 плану `.ai/plan_risk.md`. Крок 20 плану `.ai/plan_risk.md` прийнятий. Крок 19 плану `.ai/plan_risk.md` прийнятий. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
+
+## Крок 21 плану `.ai/plan_risk.md`. OSCORE і зовнішній Block
+
+Відкрито. Крок 20 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроки 22–24 плану `.ai/plan_risk.md` не є поточним пунктом. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
+
+Норма — RFC 8613 §4.1.3.4.2 і §8.2.1 разом із нумерацією RFC 7959. Зовнішній Block1 ріже один ciphertext. Один AEAD іде після повного ряду NUM від 0 до кінця. Дірка ряду документом не є. Вікно повтору комітиться лише після успішного AEAD. RFC 7967, опція 258, цим кроком не виконується. Group OSCORE сюди не входить. Вигаданий hex Appendix B RFC 8613 нормою не є. OSCORE поверх HTTP не додається. SIP (RFC 3261) не додається. Типовий `serve_coap` без OSCORE лишається Content за RFC 7252. `RFCS.md` у diff немає. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка лишається «частково» або «немає RFC». Клітинку читає крок 3.
+
+Пункти реєстру цього кроку: 197, 312, 316, 317, 318, 319, 320, 321, 322, 323, 324, 325.
+
+### Суть
+
+Диф продукту порожній. Свідок уже в дереві. Новий файл не додається. `json-rpc-iot/src/coap_udp.rs` цей крок не отримує.
+
+### Що змінюється
+
+Жоден файл продукту.
+
+Ці байти вже тримають таке. У збірку `join_outer_ciphertext` входить кадр, коли є опція 9, немає Block2 і `block1.szx == 6`. Інший `szx` падає в `open_oscore`, а той при `block1` або `block2` повертає `None`: AEAD не кличеться, вікно не рухається, відповіді немає. Це не перевірка довжини шматка. Шматок 4 байти при `szx` 6 приймається тестом `outer_block_joins_one_ciphertext`. Зовнішня нарізка є ciphertext.
+
+Кадр `blocked` у `oscore_protected_post_rejects_replay_and_keeps_echo_outer` лишається message id `0x0104`, token `[0xa1]`, NUM 0, `more: false`, `szx` 4, цілим ciphertext печатки з Partial IV `05`. Він лишається тишею, hits лишаються 0. Наступний `good5` відкриває `PING_DOC` і піднімає hits до 1. Винятку на цей token і цей message id немає.
+
+Перший зовнішній кадр із `M=1` і `szx` 6 лишається тишею. Порожній ACK цей кадр не отримує. Невдалий AEAD вікно не комітить: пошкоджений ciphertext лишається тишею, а наступний справний кадр тієї печатки відкривається. Дірка ряду NUM документом не є. Внутрішній шлях `left-right` лишається двома `seal_request`: перша відповідь — порожній ACK, тіло другої — `left-right`.
+
+Типовий `serve_coap` на POST `{}` лишає Content. Опція 9 на цьому сервері лишається тишею. Відповіді 4.01 на цей шлях немає. `serve_coap` захист не вмикає.
+
+### Свідок
+
+`cargo test -p json-rpc-iot --offline --lib -- --test-threads=1 outer_block_joins_one_ciphertext oscore_protected_post_rejects_replay_and_keeps_echo_outer`
+
+Обидва тести в бінарнику `json-rpc-iot` зелені, failed 0. Рядок `0 passed` з іншого бінарника за успіх не рахується. `--exact` з голим ім’ям тесту не використовувати.
+
+`git diff --name-only` продукту порожній. Єдиний відстежуваний бруд — `.ai/result.md`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py` завершується кодом 0.
+
+`python3 tools/lock-03-rfcs.py` завершується кодом 0.
+
+`python3 tools/lock-04-journals.py` завершується кодом 0.
+
+`python3 tools/lock-05-quic-frame.py` завершується кодом 0.
+
+`python3 tools/lock-06-quic-tls.py` завершується кодом 0.
+
+`python3 tools/lock-07-quic-version.py` завершується кодом 0.
+
+`python3 tools/lock-08-quic-grease.py` завершується кодом 0.
+
+`python3 tools/lock-09-quic-path.py` завершується кодом 0.
+
+`python3 tools/lock-10-cubic.py` завершується кодом 0.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0.
+
+`python3 tools/lock-12-dialect.py` завершується кодом 0.
+
+`python3 tools/lock-13-idempotency.py` завершується кодом 0.
+
+`python3 tools/lock-14-association.py` завершується кодом 0.
+
+`python3 tools/lock-15-events.py` завершується кодом 0.
+
+`python3 tools/lock-16-broker.py` завершується кодом 0.
+
+`python3 tools/lock-17-coap.py` завершується кодом 0.
+
+`python3 tools/lock-18-block.py` завершується кодом 0.
+
+`python3 tools/lock-19-observe.py` завершується кодом 0.
+
+`python3 tools/lock-20-ws-coap.py` завершується кодом 0.
+
+### Заборона
+
+`json-rpc-iot/src/coap_udp.rs`, `json-rpc-iot/src/oscore.rs`, `json-rpc-iot/src/coap.rs`, `json-rpc-iot/src/coap_ws.rs`, файли SCTP і `RFCS.md` у диф не входять. Жоден інший файл продукту теж. `block1.szx == 6` перевіркою довжини шматка не замінюється. Кадр `blocked` не латати. Порожній ACK на зовнішній кадр із `M=1` не ставиться. Номер опції 258, Group OSCORE, hex Appendix B, OSCORE поверх HTTP і SIP не додаються. Відповідь 4.01 на типовий `serve_coap` не ставиться. Клітинка не піднімається. Журнал пристрою зеленим не називається. Якщо тести червоні, продукт не лагодити: здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати вивід двох тестів і що диф продукту порожній. Коміт не робити. Решту `cargo test`, CI і прогін на пристрої цим кроком не запускати. Локальний macOS зеленим CI не є.
 
 ## Крок 20 плану `.ai/plan_risk.md`. `ws-coap`
 
