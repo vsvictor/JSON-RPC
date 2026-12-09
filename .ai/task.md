@@ -4,6 +4,64 @@
 
 Крок 24 плану `.ai/plan_risk.md` прийнятий. Крок 23 плану `.ai/plan_risk.md` прийнятий. Крок 22 плану `.ai/plan_risk.md` прийнятий. Крок 21 плану `.ai/plan_risk.md` прийнятий. Крок 20 плану `.ai/plan_risk.md` прийнятий. Крок 19 плану `.ai/plan_risk.md` прийнятий. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`. Позачергові ризики 103, 218 і 175 прийняті.
 
+## Позачергово. Ризик 328
+
+Відкрито. Кодер бере цей пункт. Ризики 103, 218 і 175 прийняті і не переробляються. Кроку 25 плану немає. Це не крок плану.
+
+Власник наказав закрити критичний розрив збірки. Ризики 127, 304 і 240 цей пункт не отримує. `publish` лишається `false`. Рядок `license` не змінюється. Типовий `multipath` лишається `false`. JSON-RPC лишається на path 0.
+
+### Суть
+
+`json-rpc-tcp` збирається для `x86_64-pc-windows-msvc`. Журнал прогону `47695644531` лишається червоним записом: job `check` — failure, перша помилка `json-rpc-tcp\src\profile.rs:10`, `unresolved import std::os::fd`. Цей файл не переписується і зеленим не називається.
+
+Сокет як і раніше створює ядро через `socket2` 0.6. Нового парсера TCP немає.
+
+### Що змінюється
+
+Дозволений файл: `json-rpc-tcp/src/profile.rs`.
+
+`json-rpc-tcp/src/sctp.rs` і `json-rpc-tcp/src/sctp_profile.rs` входять у диф лише якщо `cargo check` цілі Windows падає в них. Тоді в `tools/lock-22-sctp.py` змінюється лише дайджест зміненого файлу. Зараз обидва тримають `std::os::fd` усередині `cfg(unix)`. Якщо перевірка їх не чіпає, байт і дайджести lock-22 лишаються.
+
+### Контракт
+
+`use std::os::fd::AsRawFd` на рядку 10 `profile.rs` не компілюється для Windows. Ім'я `std::os::fd` і виклик `as_raw_fd` у цьому крейті лишаються лише під `cfg(unix)`.
+
+`set_tcp_int` кличе `libc::setsockopt`, `libc::IPPROTO_TCP` і `libc::socklen_t`. Ця функція не входить у збірку Windows. Шлях Linux і macOS для fast open лишається тим самим викликом. Номери опцій, TCP-AO і розбір `tcp_info` не змінюються.
+
+`read_mss` на Linux і macOS і далі читає `Socket::tcp_mss`. На Windows, якщо цього методу в `socket2` немає, функція повертає `None`, як гілка redox і wasi.
+
+`connect_pending` лишає `ErrorKind::WouldBlock` ознакою незавершеного connect. Ім'я `libc::EINPROGRESS` не входить у збірку Windows, якщо крейт `libc` для цієї цілі його не має.
+
+SCTP на Windows і далі повертає `SCTP is not available` до сокета. Слот DCCP і `try_admit` цей пункт не отримує.
+
+### Свідок
+
+`cargo check -p json-rpc-tcp --offline`
+
+`cargo check -p json-rpc-tcp --offline --target x86_64-pc-windows-msvc`
+
+Якщо цілі немає в локальному rustup, кодер додає лише її: `rustup target add x86_64-pc-windows-msvc`. Новий прогін GitHub не запускається. Хост `149.5.209.27` не чіпається.
+
+`python3 tools/lock-22-sctp.py` завершується кодом 0 і друкує `lock-22-sctp: 2 files SHA-256 held`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py`, `lock-03-rfcs.py`, `lock-04-journals.py`, `lock-05-quic-frame.py`, `lock-11-goldens.py`, `lock-14-association.py` і `lock-16-broker.py` завершуються кодом 0.
+
+### Заборона
+
+`tools/plan-after-9-windows.txt`, `tools/phase-13-*.txt` і інші журнали не редагуються. Прогін `47695644531` зеленим не називається. Прогін `47695644546` проходженням SRT на пристрої не називається.
+
+`RFCS.md` не редагується. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка лишається «частково» або «немає RFC».
+
+`default = ["full"]` і `full = ["mqtt", "amqp", "srt"]` не змінюються. `publish` лишається `false`. `tstrans-srt-sys` лишається `0.8.0`. Типовий `QuicProfile` не змінюється. `#[ignore]` не знімається. `cargo publish` не запускається. CI, Docker і прогін на пристрої цим пунктом не запускаються. Локальний macOS зеленим CI не є.
+
+Читач, який почервонів на файлі поза цим пунктом, не лагодити. Здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати список файлів дифу і вивід двох `cargo check`. Коміт не робити.
+
 ## Позачергово. Ризики 103, 218 і 175
 
 Прийнято рев’ю [APPROVED], 10/10. Не переробляти. Блокерів, major, minor і патча немає. Продукт — `d3d94f6`, повний хеш `d3d94f6aebc03db3d976c34408ea6521e2d14a91`. Черга була `8652e3a`, повний хеш `8652e3a1e7206607403ca8479e575e88dbefbbe6`. Крок 24 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроку 25 немає. Це не крок плану. Прийняті замки, яких цей пункт не називає, лишаються.
