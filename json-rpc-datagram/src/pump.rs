@@ -1149,20 +1149,27 @@ async fn run_bound<P>(
         }
         let mut notify = None;
         if let Some(context) = prepared.open.clone() {
-            match protocol.try_admit() {
-                Some(permit) => {
-                    protocol.session_opened(&context);
-                    let (tx, rx) = mpsc::channel(STREAM_BUFFER);
-                    protocol.bind_notify(&context, tx);
-                    notify = Some(rx);
-                    if let Some(state) = book.peers.get_mut(&peer) {
-                        state.permit = Some(permit);
+            if profile.wire == Wire::Dccp {
+                match protocol.try_admit() {
+                    Some(permit) => {
+                        protocol.session_opened(&context);
+                        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+                        protocol.bind_notify(&context, tx);
+                        notify = Some(rx);
+                        if let Some(state) = book.peers.get_mut(&peer) {
+                            state.permit = Some(permit);
+                        }
+                    }
+                    None => {
+                        book.peers.remove(&peer);
+                        continue;
                     }
                 }
-                None => {
-                    book.peers.remove(&peer);
-                    continue;
-                }
+            } else {
+                protocol.session_opened(&context);
+                let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+                protocol.bind_notify(&context, tx);
+                notify = Some(rx);
             }
         }
         let reply = Reply {

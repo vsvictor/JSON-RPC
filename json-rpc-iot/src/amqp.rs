@@ -20,7 +20,6 @@ const DEFAULT_URL: &str = "amqp://guest:guest@127.0.0.1:5672/%2f";
 #[derive(Clone, PartialEq, Eq)]
 pub struct AmqpConfig {
     /// `amqp://` or `amqps://`. Printed as `<redacted>`.
-    /// Empty selects `amqp://guest:guest@127.0.0.1:5672/%2f`.
     pub broker_url: String,
     /// Request queue on the default exchange. The default is `json-rpc.requests`.
     pub request_queue: String,
@@ -421,6 +420,9 @@ pub(crate) fn validate(config: &AmqpConfig) -> Result<(), TransportError> {
     if config.prefetch == 0 {
         return Err(TransportError::new("invalid AMQP prefetch"));
     }
+    if config.broker_url.trim().is_empty() {
+        return Err(TransportError::new("AMQP URL is empty"));
+    }
     let url = resolved_url(config);
     if !(url.starts_with("amqp://") || url.starts_with("amqps://")) {
         return Err(TransportError::new("AMQP URL must use amqp:// or amqps://"));
@@ -429,11 +431,7 @@ pub(crate) fn validate(config: &AmqpConfig) -> Result<(), TransportError> {
 }
 
 pub(crate) fn resolved_url(config: &AmqpConfig) -> String {
-    if config.broker_url.is_empty() {
-        DEFAULT_URL.to_owned()
-    } else {
-        config.broker_url.clone()
-    }
+    config.broker_url.clone()
 }
 
 #[cfg(feature = "amqp")]
@@ -468,6 +466,7 @@ impl Engine {
     }
 
     async fn start(self: &Arc<Self>) -> Result<(), TransportError> {
+        validate(&self.config)?;
         let old = self.state.write().await.take();
         if let Some(old) = old {
             let _ = self.publish_kind(&old, Kind::Close).await;
@@ -948,7 +947,32 @@ pub(crate) async fn publish_publication(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use json_rpc_transport::{
+        Egress, JsonRpcProtocol, ProtocolFuture, SessionFuture, SessionProtocol, TransportContext,
+    };
+
     use super::*;
+
+    struct Quiet;
+
+    impl JsonRpcProtocol for Quiet {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            Box::pin(async { None })
+        }
+    }
+
+    impl SessionProtocol for Quiet {
+        fn on_message<'a>(
+            &'a self,
+            _input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            Box::pin(async { Ok(None) })
+        }
+    }
 
     #[test]
     fn debug_redacts_the_url_and_the_password() {
@@ -975,6 +999,42 @@ mod tests {
                 .contains("s3cret"),
             false
         );
+    }
+
+    #[tokio::test]
+    async fn empty_amqp_url_does_not_become_guest() {
+        for broker_url in ["", " ", "\t", " \n "] {
+            let config = AmqpConfig {
+                broker_url: broker_url.to_owned(),
+                ..AmqpConfig::default()
+            };
+            let url = resolved_url(&config);
+            assert!(!url.contains("guest"), "{url}");
+            assert_ne!(url, DEFAULT_URL);
+            let text = validate(&config).unwrap_err().to_string();
+            assert_eq!(text, "AMQP URL is empty");
+            assert!(!text.contains("guest"));
+            let text = AmqpClientTransport::connect_with_config(config.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                text == "AMQP URL is empty" || text == crate::AMQP_NOT_LINKED,
+                "{text}"
+            );
+            assert!(!text.contains("guest"));
+            assert_ne!(text, "AMQP broker connection failed");
+            let text = crate::serve_amqp(config, Arc::new(Quiet))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                text == "AMQP URL is empty" || text == crate::AMQP_NOT_LINKED,
+                "{text}"
+            );
+            assert!(!text.contains("guest"));
+            assert_ne!(text, "AMQP broker connection failed");
+        }
     }
 
     #[tokio::test]

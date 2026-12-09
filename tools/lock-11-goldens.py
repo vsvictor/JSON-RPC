@@ -37,7 +37,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/src/amqp.rs",
-        "dfe51f393c8de47186146c1ef222f9ef5489fdaf1c005b83c8efdbc86554d534",
+        "d03447a74d1ff1d0834e62c2e44f9c11396388a03e3c0355503142e7aa94f612",
     ),
     (
         "json-rpc-iot/src/broker_server.rs",

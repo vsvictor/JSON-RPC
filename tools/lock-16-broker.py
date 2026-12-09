@@ -73,7 +73,7 @@ EXPECTED = (
     ),
     (
         ".github/workflows/brokers.yml",
-        "7533af1347d4f49f8f91a8ecc868e6f5335900c941242ad396bbacee34faaba4",
+        "97b3acd9e992eb51235fb33489cbea705ffe13690caeca03f6ff27aef5886be4",
     ),
     (
         ".github/workflows/ci.yml",

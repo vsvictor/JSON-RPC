@@ -20,7 +20,12 @@ jobs:
       - name: Start brokers
         run: docker compose -f json-rpc-iot/tests/brokers/compose.yaml up -d
       - name: Mosquitto binary banner
-        run: docker compose -f json-rpc-iot/tests/brokers/compose.yaml run --rm --no-deps --entrypoint /usr/sbin/mosquitto mosquitto -h || true
+        run: |
+          set +e
+          banner=$(docker compose -f json-rpc-iot/tests/brokers/compose.yaml run --rm --no-deps --entrypoint /usr/sbin/mosquitto mosquitto -h 2>&1)
+          set -e
+          printf '%s\n' "$banner"
+          grep -q '^mosquitto version' <<< "$banner"
       - name: Wait until both broker ports accept TCP
         run: |
           start=$SECONDS

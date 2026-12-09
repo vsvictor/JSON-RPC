@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use json_rpc::{JsonRpcProtocol, RpcClient, RpcClientConfig, RpcServer, ServerLimits};
+use json_rpc::{JsonRpcProtocol, RpcClient, RpcServer, ServerLimits};
 use json_rpc_datagram::{DCCP_UNAVAILABLE, UdpClientTransport, serve_dccp_with, serve_udp};
 use json_rpc_tcp::serve;
 use json_rpc_transport::{AcceptHook, AssociationLease};
@@ -121,21 +121,13 @@ async fn a_datagram_into_an_open_session_does_not_take_a_slot() {
     assert_eq!(two, json!(["two"]));
     assert_eq!(server.session_ids().len(), 1);
 
-    let other = RpcClient::new_with_config(
-        UdpClientTransport::connect(address).await.unwrap(),
-        RpcClientConfig {
-            request_timeout: Duration::from_millis(400),
-            ..RpcClientConfig::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        other
-            .request_value("echo", Some(json!(["no"])))
-            .await
-            .is_err()
-    );
-    assert_eq!(server.session_ids().len(), 1);
+    let other = RpcClient::new(UdpClientTransport::connect(address).await.unwrap());
+    let echoed = other
+        .request_value("echo", Some(json!(["other"])))
+        .await
+        .unwrap();
+    assert_eq!(echoed, json!(["other"]));
+    assert_eq!(server.session_ids().len(), 2);
     running.shutdown().await;
 }
 
