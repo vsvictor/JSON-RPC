@@ -435,6 +435,18 @@ pub(crate) fn resolved_url(config: &AmqpConfig) -> String {
 }
 
 #[cfg(feature = "amqp")]
+async fn settle_timed_out_io_loop() {
+    // lapin 4.13 names its IO thread `lapin-io-loop` and sleeps 25ms on this
+    // runtime until the attempt is Closing, Closed, or Error. Dropping the
+    // timed-out connect leaves that sleep registered. Stay here for several
+    // polls so the thread returns before the runtime ends.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(feature = "amqp")]
 struct Engine {
     config: AmqpConfig,
     websocket: bool,
@@ -478,11 +490,19 @@ impl Engine {
         if url.starts_with("amqps://") {
             crate::tls::install_ring();
         }
-        let opened = bounded(
+        let opened = match bounded(
             self.config.operation_timeout,
             open_broker(&self.config, &url),
         )
-        .await?;
+        .await
+        {
+            Ok(opened) => opened,
+            Err(error) if error.to_string() == "broker operation timed out" => {
+                settle_timed_out_io_loop().await;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let meta = SessionMeta {
             id: opened.client_id,
             push_to: opened.reply_to.clone(),
@@ -1065,6 +1085,45 @@ mod tests {
         assert_eq!(error.to_string(), crate::AMQP_NOT_LINKED);
         let error = RpcClientTransport::close(&socket).await.unwrap_err();
         assert_eq!(error.to_string(), crate::AMQP_NOT_LINKED);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "amqp")]
+    async fn broker_operation_timeout_does_not_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = AmqpConfig {
+            broker_url: format!("amqp://{address}/%2f"),
+            operation_timeout: Duration::from_millis(200),
+            ..AmqpConfig::default()
+        };
+        let text = AmqpClientTransport::connect_with_config(config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(text, "broker operation timed out");
+        let accepted = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("accept only after the timeout error");
+        accepted.expect("queued socket");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "amqp")]
+    async fn refused_broker_stays_connection_failed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = AmqpConfig {
+            broker_url: format!("amqp://{address}/%2f"),
+            operation_timeout: Duration::from_secs(2),
+            ..AmqpConfig::default()
+        };
+        let text = AmqpClientTransport::connect_with_config(config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(text, "AMQP broker connection failed");
     }
 
     #[tokio::test]
