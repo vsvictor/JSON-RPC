@@ -1,0 +1,5 @@
+[env]
+# rustc's aarch64-apple-ios spec links as ios 10.0. The iPhone SDK and
+# aws-lc objects are 17.0, so the bare iOS build otherwise misses
+# `___chkstk_darwin`. `tools/build-ios.sh` exports the same value.
+IPHONEOS_DEPLOYMENT_TARGET = "17.0"
