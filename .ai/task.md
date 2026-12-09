@@ -23,13 +23,11 @@
 
 ### Доопрацювання
 
-Рев’ю не прийняло диф. `Engine::start` після `broker operation timed out` кличе `settle_timed_out_io_loop`. `lock-11` на поточному `amqp.rs` завершився кодом 0. Тести `broker_operation_timeout_does_not_panic` і `refused_broker_stays_connection_failed` з `--features amqp` теж завершились кодом 0. Цього мало.
+Рев’ю знову не прийняло диф. `amqp.rs` і дайджест lock-11 лишаються. Слухач у тесті неприйнятий до повернення помилки. Перевірок паніки всередині `TransportError` немає. `lock-11` і обидва тести з `--features amqp` завершились кодом 0. `main.rs`, `profile.rs`, `sctp.rs`, `broker_server.rs`, `lock-16` і `lock-23` збігаються з HEAD.
 
-Блокер. У дереві змінені файли цього пункту не отримує: `json-rpc-cli/src/main.rs`, `json-rpc-tcp/src/profile.rs`, `tools/lock-16-broker.py`, `tools/lock-23-cli-log.py`. Їх повернути на `1aea54dccb6f1d1656f36dfb164899365fcbfb34` до будь-якої іншої правки. Пріоритет 2 і ризик 328 цим пунктом не закриваються.
+Блокер. У дереві лишився патч пріоритету 4: `Cargo.toml` додає `vendor/webrtc-util` в `exclude` і в `[patch.crates-io]`, `Cargo.lock` знімає `source` і `checksum` пакета `webrtc-util` 0.17.3, каталог `vendor/webrtc-util/` невідстежуваний. Їх прибрати до будь-якої іншої правки. `amqp.rs` і lock-11 не чіпати цим прибиранням. Пріоритет 4 цим пунктом не закривається.
 
-Свідок. `assert!(!text.contains("lapin-io-loop"))` дивиться в `TransportError`. Цей текст складається як `broker operation timed out` і паніки потоку не містить. Слухач у тесті не приймати до повернення помилки. Доказ відсутності паніки — stderr процесу наявного `json-rpc-cli`, зібраного вже після повернення чотирьох файлів: рядок `broker operation timed out`, код виходу 1, без `lapin-io-loop`, без `A Tokio 1.x context was found, but it is being shutdown` і без `panic`. Швидка відмова лишається `AMQP broker connection failed`.
-
-Після правки тесту в `tools/lock-11-goldens.py` оновлюється лише дайджест `json-rpc-iot/src/amqp.rs`. `python3 tools/lock-11-goldens.py` має завершитись кодом 0. Коміт не робити.
+Свідок CLI повторити вже після прибирання патча. stderr наявного `json-rpc-cli`: рядок `broker operation timed out`, код виходу 1, без `lapin-io-loop`, без `A Tokio 1.x context was found, but it is being shutdown` і без `panic`. Швидка відмова лишається `AMQP broker connection failed`. Коміт не робити.
 
 Коли операція брокера вичерпує `JSON_RPC_AMQP_OPERATION_TIMEOUT_MS`, процес друкує `broker operation timed out` і завершується без паніки. У виводі немає рядка `lapin-io-loop` і немає `A Tokio 1.x context was found, but it is being shutdown`. Швидка відмова і далі є текстом `AMQP broker connection failed`. Кадр AMQP 0-9-1 і `serve_amqp` не змінюються. Android з `full` і далі виходить у брокер на `amqp`. Відмова `AMQP_NOT_LINKED` лишається лише для збірки без фічі.
 
