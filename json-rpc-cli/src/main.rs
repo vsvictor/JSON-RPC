@@ -875,15 +875,19 @@ async fn connect_transport(
             observe(transport, method, params, config).await
         }
         TransportKind::Sctp => {
-            let transport = json_rpc::SctpClientTransport::connect(address)
-                .await
-                .map_err(show)?;
+            let transport = connect_sctp(
+                config.request_timeout,
+                json_rpc::SctpClientTransport::connect(address),
+            )
+            .await?;
             observe(transport, method, params, config).await
         }
         TransportKind::WebSocketSctp => {
-            let transport = json_rpc::WsSctpClientTransport::connect(address)
-                .await
-                .map_err(show)?;
+            let transport = connect_sctp(
+                config.request_timeout,
+                json_rpc::WsSctpClientTransport::connect(address),
+            )
+            .await?;
             observe(transport, method, params, config).await
         }
         TransportKind::Mqtt => connect_mqtt(address, method, params, process, config, false).await,
@@ -896,6 +900,21 @@ async fn connect_transport(
         }
         TransportKind::Srt => connect_srt(address, method, params, config, false).await,
         TransportKind::WebSocketSrt => connect_srt(address, method, params, config, true).await,
+    }
+}
+
+async fn connect_sctp<T>(
+    timeout: Duration,
+    connect: impl std::future::Future<Output = Result<T, json_rpc::TransportError>>,
+) -> Result<T, String> {
+    // The association wait sits inside connect. `request_timeout` otherwise
+    // starts only after the socket is up. Dropping this future cancels that wait.
+    match tokio::time::timeout(timeout, connect).await {
+        Ok(result) => result.map_err(show),
+        Err(_elapsed) => Err(format!(
+            "SCTP connect timed out after {}ms",
+            timeout.as_millis()
+        )),
     }
 }
 
@@ -1471,5 +1490,40 @@ mod log_queue {
             .expect("loss count");
         assert!(lost > 0, "{stderr}");
         assert!(!stdout.contains("log queue dropped"), "{stdout}");
+    }
+}
+
+#[cfg(test)]
+mod sctp_deadline {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn deadline_returns_and_a_ready_error_stays() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let error = runtime
+            .block_on(super::connect_sctp(
+                timeout,
+                std::future::pending::<Result<(), json_rpc::TransportError>>(),
+            ))
+            .unwrap_err();
+        assert_eq!(error, "SCTP connect timed out after 50ms");
+        assert!(started.elapsed() < Duration::from_secs(2), "{error}");
+
+        let started = Instant::now();
+        let error = runtime
+            .block_on(super::connect_sctp(
+                Duration::from_secs(20),
+                std::future::ready(Err::<(), json_rpc::TransportError>(
+                    json_rpc::TransportError::new("Protocol not available (os error 92)"),
+                )),
+            ))
+            .unwrap_err();
+        assert_eq!(error, "Protocol not available (os error 92)");
+        assert!(started.elapsed() < Duration::from_millis(500), "{error}");
     }
 }
