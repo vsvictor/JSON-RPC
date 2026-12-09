@@ -4,6 +4,100 @@
 
 Крок 24 плану `.ai/plan_risk.md` прийнятий. Крок 23 плану `.ai/plan_risk.md` прийнятий. Крок 22 плану `.ai/plan_risk.md` прийнятий. Крок 21 плану `.ai/plan_risk.md` прийнятий. Крок 20 плану `.ai/plan_risk.md` прийнятий. Крок 19 плану `.ai/plan_risk.md` прийнятий. Крок 18 плану `.ai/plan_risk.md` прийнятий. Крок 17 плану `.ai/plan_risk.md` прийнятий. Крок 16 плану `.ai/plan_risk.md` прийнятий. Крок 15 плану `.ai/plan_risk.md` прийнятий. Крок 14 плану `.ai/plan_risk.md` прийнятий. Крок 13 плану `.ai/plan_risk.md` прийнятий. Крок 12 плану `.ai/plan_risk.md` прийнятий. Крок 11 плану `.ai/plan_risk.md` прийнятий. Крок 10 плану `.ai/plan_risk.md` прийнятий. Крок 9 плану `.ai/plan_risk.md` прийнятий. Крок 8 плану `.ai/plan_risk.md` прийнятий. Крок 7 плану `.ai/plan_risk.md` прийнятий. Крок 6 плану `.ai/plan_risk.md` прийнятий. Крок 5 плану `.ai/plan_risk.md` прийнятий. Крок 4 плану `.ai/plan_risk.md` прийнятий. Крок 3 плану `.ai/plan_risk.md` прийнятий. Крок 2 плану `.ai/plan_risk.md` прийнятий. Крок 1 плану `.ai/plan_risk.md` прийнятий. Крок 24 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 23 плану `.ai/plane_iot.md` прийняте. Крок 23 плану `.ai/plane_iot.md` прийнятий. Крок 22 плану `.ai/plane_iot.md` прийнятий. Крок 21 плану `.ai/plane_iot.md` прийнятий. Крок 20 плану `.ai/plane_iot.md` прийнятий. Крок 19 плану `.ai/plane_iot.md` прийнятий. Крок 18 плану `.ai/plane_iot.md` прийнятий. Крок 17 плану `.ai/plane_iot.md` прийнятий. Крок 16 плану `.ai/plane_iot.md` прийнятий. Крок 15 плану `.ai/plane_iot.md` прийнятий. Крок 14 плану `.ai/plane_iot.md` прийнятий. Крок 13 плану `.ai/plane_iot.md` прийнятий. Крок 12 плану `.ai/plane_iot.md` прийнятий. Крок 11 плану `.ai/plane_iot.md` прийнятий. Крок 10 плану `.ai/plane_iot.md` прийнятий. Крок 9 плану `.ai/plane_iot.md` прийнятий. Крок 8 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 8 прийняте. Крок 7 плану `.ai/plane_iot.md` прийнятий. Крок 6 плану `.ai/plane_iot.md` прийнятий. Доопрацювання кроку 6 прийняте. Крок 5 плану `.ai/plane_iot.md` прийнятий. Крок 4 плану `.ai/plane_iot.md` прийнятий. Крок 3 плану `.ai/plane_iot.md` прийнятий. Крок 2 плану `.ai/plane_iot.md` прийнятий. Крок 1 плану `.ai/plane_iot.md` прийнятий. Кроки 1, 2, 3, 4, 5, 6, 7, 8 і 9 плану після `.ai/plane_other.md` прийняті. Банер mosquitto прийнятий. Крок 4.1 окремим пунктом не є. Кроку 10 плану після `.ai/plane_other.md` немає. Кроку 25 плану `.ai/plane_iot.md` немає. Кроки 1, 2, 2.1, 3, 3.1, 4, 5, 6, 7, 8, 9, 10, 11, 11.1, 12, 13, 14, 15, 15.1 і 16 плану `.ai/plane_other.md` прийняті. Кроку 17 плану `.ai/plane_other.md` немає. Кроки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 і 14 прийняті. Фази A, A.1, B, B.1, C, C.1, D, E, F, G, G.1, H, H.1, I, I.1, J, J.1, K, L, M, N, O, P, Q, R, S, T, U, V, W, X і Y прийняті. Типовий діалект — `"4.0"`.
 
+## Позачергово. Ризики 103, 218 і 175
+
+Відкрито. Кодер бере цей пункт. Крок 24 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроку 25 немає. Це не крок плану. Прийняті замки, яких цей пункт не називає, лишаються.
+
+Власник наказав виправити три ризики зі звіту QA. Інші FAIL, дірки і пари 239 та 301 цей пункт не отримує.
+
+### Суть
+
+Три розриви контракту, три місця.
+
+1. Ризик 103. Порожній або пробільний `broker_url` не стає адресою з користувачем `guest`. З’єднання з такою адресою не відкривається.
+2. Ризик 218. Датаграма без з’єднання не бере слот `max_connections` і не відкидає пакет нового піра. Виклик лишається на ліміті викликів. DCCP і далі бере один слот асоціації.
+3. Ризик 175. Крок банера Mosquitto зелений лише коли у виводі є рядок, що починається з `mosquitto version`. Відсутність цього рядка валить крок. Голий `|| true`, який ковтає будь-яку помилку, з цього кроку зникає.
+
+### Що змінюється
+
+Дозволені файли:
+
+- `json-rpc-iot/src/amqp.rs`
+- `json-rpc-datagram/src/pump.rs`
+- `json-rpc/tests/admission.rs`
+- `.github/workflows/brokers.yml`
+- `tools/lock-11-goldens.py` — лише дайджест файлу, який цей пункт реально змінив
+- `tools/lock-14-association.py` — лише дайджест `json-rpc-datagram/src/pump.rs`
+- `tools/lock-16-broker.py` — лише дайджест `.github/workflows/brokers.yml`
+
+`json-rpc-iot/src/broker_server.rs` входить у диф лише якщо після правки `amqp.rs` порожній URL усе ще доходить до `Connection::connect`. Тоді в `tools/lock-11-goldens.py` змінюється і його дайджест. Інші дайджести цих трьох читачів не змінюються.
+
+### Контракт 103
+
+`resolved_url` і будь-який інший шлях у `amqp.rs` не підставляють сталу гостьову адресу замість порожнього чи пробільного `broker_url`. Пробіли за краями — теж порожній URL, як `reject_empty_broker_urls` у `listen.rs`.
+
+`serve_amqp` з увімкненою фічею `amqp` повертає помилку до сокета і до `Connection::connect`. Текст помилки не містить `guest`. Фіча вимкнена і далі повертає `AMQP_NOT_LINKED` без сокета.
+
+`AmqpConfig::default()` може лишати явну сталу адресу у полі. Це не порожній рядок. Коментар поля не каже, що порожній URL обирає гостя.
+
+`listen.rs` цей пункт не отримує. Він уже повертає `AMQP URL is empty`.
+
+Свідок у `json-rpc-iot`: тест `empty_amqp_url_does_not_become_guest`. Порожній URL і URL із самих пропусків дають помилку. Текст помилки не містить `guest`. Сокет не відкривається.
+
+### Контракт 218
+
+У `run_bound` виклик `try_admit` лишається одним місцем і виконується лише для `Wire::Dccp`. Це `dccp` і `ws-dccp`. Один прийнятий сокет DCCP і далі тримає один слот. Дозвіл кладеться в стан піра і відпускається при закритті, як зараз.
+
+Для решти профілів цього сокета (`udp`, `rtp`, `rudp`, `udplite`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`) новий пір не кличе `try_admit` і не забирає `max_connections`. Сесія відкривається. Пакет іде в уже наявний обробник. Повний ліміт викликів лишається на `permit` сервера. Другий лімітер не додається. Закриття такого піра не відпускає дозвіл асоціації, якого не брали.
+
+`json-rpc-server/src/lib.rs` цей пункт не отримує. Його дайджест у lock-11 і lock-14 лишається `62659c0c98fcf9235c954dcd871779d1e4995940ee8408d6e5a522e6ff9cb1ca`.
+
+Свідок `a_datagram_into_an_open_session_does_not_take_a_slot` у `json-rpc/tests/admission.rs`. Сервер із `max_connections` 1. Два виклики того самого UDP-клієнта лишаються успішними, і `session_ids` для них лишається 1. Другий `UdpClientTransport` на ту саму адресу теж отримує echo, а `session_ids` стає 2. Транспортної помилки через ліміт асоціацій немає.
+
+### Контракт 175
+
+Крок `Mosquitto binary banner` лишається після `Start brokers` і перед очікуванням портів. Команда лишається `docker compose -f json-rpc-iot/tests/brokers/compose.yaml run --rm --no-deps --entrypoint /usr/sbin/mosquitto mosquitto -h`.
+
+Крок завершується кодом 0 лише коли вивід містить рядок, що починається з `mosquitto version`. Немає цього рядка — код виходу не нуль. Ненульовий код самого `mosquitto -h` після надрукованої версії крок не валить.
+
+Голий `|| true` наприкінці цього кроку зникає. `set -e` не ховає відсутність бінарника. Крок `Broker tests` і далі виходить із кодом тесту.
+
+Пін `eclipse-mosquitto:2.1.4-alpine` і `rabbitmq:3.13.7` лишаються. `compose.yaml`, `mosquitto.conf` і `ci.yml` цей пункт не отримує. `chown`, `user mosquitto` і пароль фікстури у workflow не з’являються. Новий прогін GitHub цей пункт не запускає.
+
+### Свідок
+
+`cargo test -p json-rpc-iot --offline --lib -- --test-threads=1 empty_amqp_url_does_not_become_guest`
+
+`cargo test -p json-rpc --offline --test admission -- --test-threads=1 a_datagram_into_an_open_session_does_not_take_a_slot`
+
+`--exact` з голим ім’ям не використовувати. Повний `cargo test` не запускати.
+
+`python3 tools/lock-11-goldens.py` завершується кодом 0 і друкує `lock-11-goldens: 12 files SHA-256 held`.
+
+`python3 tools/lock-14-association.py` завершується кодом 0 і друкує `lock-14-association: 6 files SHA-256 held`.
+
+`python3 tools/lock-16-broker.py` завершується кодом 0 і друкує `lock-16-broker: 18 files SHA-256 held`.
+
+`python3 tools/check-architecture.py` друкує `Architecture boundaries verified for 20 workspace crates.`
+
+`python3 tools/lock-02-publish.py`, `lock-03-rfcs.py`, `lock-04-journals.py`, `lock-05-quic-frame.py`, `lock-06-quic-tls.py`, `lock-07-quic-version.py`, `lock-08-quic-grease.py`, `lock-09-quic-path.py`, `lock-10-cubic.py`, `lock-12-dialect.py`, `lock-13-idempotency.py`, `lock-15-events.py`, `lock-17-coap.py`, `lock-18-block.py`, `lock-19-observe.py`, `lock-20-ws-coap.py`, `lock-22-sctp.py` і `lock-23-cli-log.py` завершуються кодом 0. Файлів `lock-21` і `lock-24` немає.
+
+### Заборона
+
+`default = ["full"]` і `full = ["mqtt", "amqp", "srt"]` на чотирьох крейтах не змінюються. `amqp1` лишається `[]` і поза `full`. `srt-bonding` лишається поза `full`. Типовий MQTT лишається 3.1.1. Зв’язаний AMQP лишається 0-9-1. `serve_amqp` не стає AMQP 1.0.
+
+`connection_id` у ключ ідемпотентності не входить. `ws-coap` не повертається на `WSU2` і не стає `Unary`. `RFCS.md` не редагується. Слово «відповідає» не пишеться. Дата читання `2026-12-02` лишається. Клітинка лишається «частково» або «немає RFC».
+
+Типовий `QuicProfile` не змінюється. `multipath`, `bbr`, `ack_frequency` і `zero_rtt` лишаються `false`. JSON-RPC лишається на path 0. `0x709a50c4` лишається відхиленим. `publish` лишається `false`. `tstrans-srt-sys` лишається `0.8.0`.
+
+Журнали `tools/phase-13-*.txt`, `tools/plan-after-9-*.txt` і журнали хоста не переписуються. Прогін `47695644531` зеленим не називається. Прогін `47695644546` проходженням SRT на пристрої не називається. `#[ignore]` не знімається. `cargo publish` не запускається. Заявка IANA не подається. CI, Docker і прогін на пристрої цим пунктом не запускаються. Локальний macOS зеленим CI не є.
+
+Читач, який почервонів на файлі поза цим пунктом, не лагодити. Здати розбіжність у `.ai/result.md`.
+
+### Результат
+
+У `.ai/result.md` записати список файлів дифу, вивід двох іменованих тестів і вивід трьох читачів lock-11, lock-14 і lock-16. Коміт не робити.
+
 ## Крок 24 плану `.ai/plan_risk.md`. Межа плану
 
 Прийнято рев’ю [APPROVED], 10/10. Не переробляти. Блокерів, major, minor і патча немає. Продукт не змінювався. Останній продукт — `d947ac8`, повний хеш `d947ac8c83d962e00ac79250a297a895ec1318db`. Черга була `dd3a2e9`, повний хеш `dd3a2e94bbeb0498f1aa4ddabc83b6b27a8a7509`. Крок 23 плану `.ai/plan_risk.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plan_risk.md` немає. Крок 24 плану `.ai/plane_iot.md` прийнятий і не переробляється. Кроку 25 плану `.ai/plane_iot.md` немає.
