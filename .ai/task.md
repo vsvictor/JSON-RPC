@@ -19,7 +19,17 @@
 
 ## Позачергово. Пріоритет 1. Паніка AMQP
 
-Відкрито. Кодер бере цей пункт. Пріоритети 2, 3 і 4 не є поточними. Кроку 25 плану немає. Це не крок плану.
+Відкрито. Повернуто на доопрацювання. Кодер бере цей пункт. Пріоритети 2, 3 і 4 не є поточними і в цей диф не входять. Кроку 25 плану немає. Це не крок плану.
+
+### Доопрацювання
+
+Рев’ю не прийняло диф. `Engine::start` після `broker operation timed out` кличе `settle_timed_out_io_loop`. `lock-11` на поточному `amqp.rs` завершився кодом 0. Тести `broker_operation_timeout_does_not_panic` і `refused_broker_stays_connection_failed` з `--features amqp` теж завершились кодом 0. Цього мало.
+
+Блокер. У дереві змінені файли цього пункту не отримує: `json-rpc-cli/src/main.rs`, `json-rpc-tcp/src/profile.rs`, `tools/lock-16-broker.py`, `tools/lock-23-cli-log.py`. Їх повернути на `1aea54dccb6f1d1656f36dfb164899365fcbfb34` до будь-якої іншої правки. Пріоритет 2 і ризик 328 цим пунктом не закриваються.
+
+Свідок. `assert!(!text.contains("lapin-io-loop"))` дивиться в `TransportError`. Цей текст складається як `broker operation timed out` і паніки потоку не містить. Слухач у тесті не приймати до повернення помилки. Доказ відсутності паніки — stderr процесу наявного `json-rpc-cli`, зібраного вже після повернення чотирьох файлів: рядок `broker operation timed out`, код виходу 1, без `lapin-io-loop`, без `A Tokio 1.x context was found, but it is being shutdown` і без `panic`. Швидка відмова лишається `AMQP broker connection failed`.
+
+Після правки тесту в `tools/lock-11-goldens.py` оновлюється лише дайджест `json-rpc-iot/src/amqp.rs`. `python3 tools/lock-11-goldens.py` має завершитись кодом 0. Коміт не робити.
 
 Коли операція брокера вичерпує `JSON_RPC_AMQP_OPERATION_TIMEOUT_MS`, процес друкує `broker operation timed out` і завершується без паніки. У виводі немає рядка `lapin-io-loop` і немає `A Tokio 1.x context was found, but it is being shutdown`. Швидка відмова і далі є текстом `AMQP broker connection failed`. Кадр AMQP 0-9-1 і `serve_amqp` не змінюються. Android з `full` і далі виходить у брокер на `amqp`. Відмова `AMQP_NOT_LINKED` лишається лише для збірки без фічі.
 
