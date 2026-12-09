@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -958,6 +959,7 @@ fn clamp_queue(queue: u32) -> libc::c_int {
     queue.min(max) as libc::c_int
 }
 
+#[cfg(unix)]
 fn set_tcp_int(
     socket: &socket2::Socket,
     option: libc::c_int,
@@ -982,11 +984,11 @@ fn set_tcp_int(
 }
 
 fn read_mss(socket: &socket2::Socket) -> Option<u32> {
-    #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
+    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "windows")))]
     {
         socket.tcp_mss().ok()
     }
-    #[cfg(any(target_os = "redox", target_os = "wasi"))]
+    #[cfg(any(target_os = "redox", target_os = "wasi", target_os = "windows"))]
     {
         let _ = socket;
         None
