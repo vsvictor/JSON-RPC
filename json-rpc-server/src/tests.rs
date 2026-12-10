@@ -2468,7 +2468,7 @@ async fn corrupt_idempotency_file_is_rejected() {
 }
 
 #[test]
-fn handler_runs_while_the_file_lock_is_held() {
+fn handler_waits_while_the_idempotency_lock_is_held() {
     let scratch = Scratch::new();
     let path = scratch.join("cache.json");
     let seed = br#"{"version":1,"entries":[]}"#;
@@ -2490,20 +2490,13 @@ fn handler_runs_while_the_file_lock_is_held() {
         let bytes = runtime.block_on(session_bytes(&worker_server, &worker_ctx, SAME_ID_1));
         tx.send(bytes).expect("send");
     });
-    let start = std::time::Instant::now();
-    while calls.load(Ordering::SeqCst) == 0 {
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "handler did not run"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let watch = std::time::Instant::now();
     while watch.elapsed() < Duration::from_millis(200) {
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read(&path).expect("target"), seed);
         assert!(
             rx.try_recv().is_err(),
-            "write finished while the lock was held"
+            "handler finished while the lock was held"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2514,6 +2507,8 @@ fn handler_runs_while_the_file_lock_is_held() {
     let written = fs::read(&path).expect("written");
     assert_ne!(written, seed);
     let text = String::from_utf8(written).expect("utf8");
+    assert!(text.contains("retry-1"));
+    assert!(!text.contains("InFlight"));
     assert!(!text.contains("conn-lock"));
     assert!(!text.contains("connection_id"));
     assert_eq!(value_of(&bytes)["result"]["n"], 1);

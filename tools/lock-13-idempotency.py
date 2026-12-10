@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-server/src/idempotency.rs",
-        "029954681f365586dca198a446ee1c22c62a554fc951362adb1f56ece78059a9",
+        "3790a6b5c251e58ffc4ab44af91c70d356cde5c0f52058c3b141e95d77c3d4cd",
     ),
     (
         "json-rpc-server/src/lib.rs",
