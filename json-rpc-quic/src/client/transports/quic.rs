@@ -108,11 +108,12 @@ impl QuicClientTransport {
 
     /// Connect with `profile` and start reading unidirectional pushes.
     ///
-    /// The default profile does not call [`quinn::Connecting::into_0rtt`].
-    /// When `profile.zero_rtt` is set and session resumption has early-data keys,
-    /// one allowed document may be written before the handshake finishes. A
-    /// rejection writes that same document once more after the handshake. A
-    /// disallowed buffer waits until the handshake is confirmed.
+    /// The typical profile calls [`quinn::Connecting::into_0rtt`]. When session
+    /// resumption has early-data keys, one allowed document may be written
+    /// before the handshake finishes. A rejection writes that same document
+    /// once more after the handshake. A disallowed buffer waits until the
+    /// handshake is confirmed. The first flight has no ticket, so `into_0rtt`
+    /// returns the connecting future and early data is not attempted.
     ///
     /// # Errors
     ///

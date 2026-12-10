@@ -661,7 +661,7 @@ async fn quic_datagrams_disabled_still_echoes() {
         );
         assert!(!report.unsupported().contains(&QuicExtension::Version2));
         assert!(!report.unsupported().contains(&QuicExtension::Multipath));
-        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
+        assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
         let address = endpoint.local_addr().unwrap();
         let running = serve(endpoint, Arc::new(server)).unwrap();
         let transport =

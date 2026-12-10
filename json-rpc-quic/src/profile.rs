@@ -130,7 +130,7 @@ impl Default for QuicProfile {
             congestion: QuicCongestion::Cubic,
             spin: true,
             keep_alive: None,
-            zero_rtt: false,
+            zero_rtt: true,
             version_2: true,
             compatible_version_negotiation: true,
             multipath: true,
@@ -593,7 +593,7 @@ mod tests {
         assert!(profile.datagrams);
         assert!(profile.spin);
         assert!(profile.keep_alive.is_none());
-        assert!(!profile.zero_rtt);
+        assert!(profile.zero_rtt);
         assert!(profile.version_2);
         assert!(profile.compatible_version_negotiation);
         assert!(profile.multipath);
@@ -616,9 +616,7 @@ mod tests {
         assert!(versions.contains(&QUIC_VERSION_2));
         assert_eq!(versions.len(), 2 + GREASE_VERSIONS.len());
         assert_eq!(report.versions(), versions.as_slice());
-        let mut expected = FIXED_UNSUPPORTED.to_vec();
-        expected.push(QuicExtension::ZeroRtt);
-        assert_eq!(report.unsupported(), expected.as_slice());
+        assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         assert!(
             !report
                 .unsupported()
@@ -626,7 +624,7 @@ mod tests {
         );
         assert!(!report.unsupported().contains(&QuicExtension::Version2));
         assert!(!report.unsupported().contains(&QuicExtension::Multipath));
-        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
+        assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
         assert!(!report.unsupported().contains(&QuicExtension::Datagram));
         assert!(!report.unsupported().contains(&QuicExtension::GreaseQuicBit));
         assert!(!report.unsupported().contains(&QuicExtension::SpinBit));
@@ -734,7 +732,6 @@ mod tests {
         assert!(!report.grease_quic_bit());
         assert!(!report.datagrams());
         let mut expected = FIXED_UNSUPPORTED.to_vec();
-        expected.push(QuicExtension::ZeroRtt);
         expected.push(QuicExtension::Datagram);
         expected.push(QuicExtension::GreaseQuicBit);
         assert_eq!(report.unsupported(), expected.as_slice());
@@ -757,7 +754,7 @@ mod tests {
         let transport_text = format!("{transport:?}");
         assert!(transport_text.contains("initial_max_path_id: Some(1)"));
         assert!(!report.unsupported().contains(&QuicExtension::Multipath));
-        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
+        assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
 
         let refused = QuicProfile {
             multipath: true,
@@ -873,9 +870,7 @@ mod tests {
         let mut transport = TransportConfig::default();
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
         assert_eq!(report.congestion(), QuicCongestion::Bbr);
-        let mut expected = FIXED_UNSUPPORTED.to_vec();
-        expected.push(QuicExtension::ZeroRtt);
-        assert_eq!(report.unsupported(), expected.as_slice());
+        assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         let _ = (endpoint, transport);
     }
 
@@ -903,9 +898,7 @@ mod tests {
         let mut endpoint = EndpointConfig::default();
         let mut transport = TransportConfig::default();
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
-        let mut expected = FIXED_UNSUPPORTED.to_vec();
-        expected.push(QuicExtension::ZeroRtt);
-        assert_eq!(report.unsupported(), expected.as_slice());
+        assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         assert!(format!("{transport:?}").contains("ack_frequency_config: Some"));
         let _ = endpoint;
     }
@@ -921,7 +914,6 @@ mod tests {
         let mut transport = TransportConfig::default();
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
         let mut expected = FIXED_UNSUPPORTED.to_vec();
-        expected.push(QuicExtension::ZeroRtt);
         expected.push(QuicExtension::Qlog);
         assert_eq!(report.unsupported(), expected.as_slice());
         let _ = (endpoint, transport);
@@ -937,9 +929,7 @@ mod tests {
         let mut endpoint = EndpointConfig::default();
         let mut transport = TransportConfig::default();
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
-        let mut expected = FIXED_UNSUPPORTED.to_vec();
-        expected.push(QuicExtension::ZeroRtt);
-        assert_eq!(report.unsupported(), expected.as_slice());
+        assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         assert!(!report.unsupported().contains(&QuicExtension::Qlog));
         let _ = (endpoint, transport);
     }

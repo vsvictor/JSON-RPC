@@ -9,23 +9,23 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "fc3504e4a151c2dd4bbe033cc6f0858c11f82f04e113be75342c598e0cc68f56",
+        "1e180862fa9876bc9e2cd065114fca7055452dc991e618eadb885687e9b82539",
     ),
     (
         "json-rpc-quic/src/client_trust.rs",
-        "2ef43e768ecc1cf937c6648d0cab60314a3c282d5d7261e20f07057125993c3e",
+        "166ba5995169b0d73ae335d8cf036fb7775f83e49938010096b607f260a11771",
     ),
     (
         "json-rpc-quic/src/identity.rs",
-        "1cedc138c7ec324657ed4279753abf8bcd59b26b6c71ac5a0a45c01417c48e1d",
+        "6b7983f3fd055c02b7a9fbb83a9262e7e24803e306b21d123f9ed3070911b400",
     ),
     (
         "json-rpc-quic/src/client/transports/quic.rs",
-        "164568ef69f2fc552f6b2953f346881ee97a9008a4cd878c18d8c955cd0b2361",
+        "5dced8ffb60544fef15eab212832cbef747ca7a92e20659da916f0d8ed88cf62",
     ),
     (
         "json-rpc-quic/src/server/transports/quic.rs",
-        "6d59897c8428615a0d35a36f6dcdbcc5ecdf386b96a8dcd7c1783ccf1a31568f",
+        "4f13784fd9213cca0711e56392f99f4f0e459ab46addc6fc4a91b8c2aa717e77",
     ),
     (
         "json-rpc-ffi/src/bind.rs",

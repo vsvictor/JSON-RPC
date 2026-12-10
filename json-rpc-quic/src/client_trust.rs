@@ -282,7 +282,7 @@ mod tests {
         assert!(error.to_string().contains("keep-alive"), "{error}");
 
         let (_endpoint, report) = trust.endpoint(QUIC_ALPN, &QuicProfile::default()).unwrap();
-        assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
+        assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
         assert!(!report.unsupported().contains(&QuicExtension::Multipath));
     }
 

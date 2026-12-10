@@ -76,9 +76,9 @@ pub fn quic_endpoint(
 /// Bind `addr` and build a server [`quinn::Endpoint`] that advertises `alpn`.
 ///
 /// [`apply_quic_profile`] runs with [`QuicProfile::default`] before
-/// [`quinn::Endpoint::new`]. That profile leaves early data off, so the TLS
-/// config sets `max_early_data_size` to 0. `u32::MAX` is used only when the
-/// profile that builds the endpoint has `zero_rtt` set. TLS 1.3 is the only
+/// [`quinn::Endpoint::new`]. That profile turns early data on, so the TLS
+/// config sets `max_early_data_size` to [`u32::MAX`]. The limit is 0 when
+/// `zero_rtt` is clear. TLS 1.3 is the only
 /// protocol version. The socket is a nonblocking [`std::net::UdpSocket`]
 /// passed to [`quinn::Endpoint::new`].
 ///
@@ -117,8 +117,8 @@ pub fn quic_endpoint_with_alpn(
 /// `WebPkiClientVerifier` on the `ring` provider and TLS 1.3 only.
 /// `allow_unauthenticated` is not called, so a client without a certificate
 /// does not finish the handshake. [`apply_quic_profile`] runs once with
-/// [`QuicProfile::default`] before [`quinn::Endpoint::new`]. Early data stays
-/// off. The PEM bytes are not copied into the error.
+/// [`QuicProfile::default`] before [`quinn::Endpoint::new`]. Early data is on:
+/// `max_early_data_size` is [`u32::MAX`]. The PEM bytes are not copied into the error.
 ///
 /// # Errors
 ///
@@ -247,11 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_sets_early_data_limit_to_zero() {
+    fn default_profile_sets_early_data_limit_to_the_maximum() {
         let profile = QuicProfile::default();
-        assert!(!profile.zero_rtt);
-        assert_eq!(early_data_limit(profile.zero_rtt), 0);
-        assert_eq!(early_data_limit(true), u32::MAX);
+        assert!(profile.zero_rtt);
+        assert_eq!(early_data_limit(profile.zero_rtt), u32::MAX);
+        assert_eq!(early_data_limit(false), 0);
     }
 
     #[test]

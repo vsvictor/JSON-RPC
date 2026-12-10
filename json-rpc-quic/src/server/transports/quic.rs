@@ -165,21 +165,21 @@ pub fn serve<P>(endpoint: Endpoint, protocol: Arc<P>) -> std::io::Result<Running
 where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
-    serve_with(endpoint, protocol, false)
+    serve_with(endpoint, protocol, true)
 }
 
 /// Accept connections on `endpoint` until [`RunningQuic::shutdown`].
 ///
-/// `serve` passes `false`, so a default listener does not take early data.
-/// `serve_with(..., true)` is for an endpoint whose profile set `zero_rtt`
-/// and whose TLS `max_early_data_size` is [`u32::MAX`]. An allowed document
-/// is handed to the dispatcher once, including before confirmation. A
-/// disallowed document waits until the handshake is confirmed, then is handed
-/// over once. The server ignores [`quinn::ZeroRttAccepted`]'s bool: quinn-proto
-/// sets `accepted_0rtt` only on the client, so the server future finishes
-/// `false` on a successful handshake. Confirmation is that future finishing
-/// while [`quinn::Connection::close_reason`] is empty. Rejected early data
-/// never reaches `accept_bi`.
+/// [`serve`] passes `true`, because the typical profile turned early data on.
+/// An endpoint whose TLS `max_early_data_size` is 0 does not deliver early
+/// data. An allowed document is handed to the dispatcher once, including
+/// before confirmation. A disallowed document waits until the handshake is
+/// confirmed, then is handed over once. The server ignores
+/// [`quinn::ZeroRttAccepted`]'s bool: quinn-proto sets `accepted_0rtt` only on
+/// the client, so the server future finishes `false` on a successful
+/// handshake. Confirmation is that future finishing while
+/// [`quinn::Connection::close_reason`] is empty. Rejected early data never
+/// reaches `accept_bi`.
 ///
 /// # Errors
 ///
@@ -633,5 +633,215 @@ impl HandshakeGate {
             return;
         }
         notify.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use json_rpc_transport::{
+        Egress, JsonRpcProtocol, ProtocolFuture, RpcClientTransport, RuntimeMetrics, SessionFuture,
+        SessionProtocol, TransportContext,
+    };
+    use tokio::sync::mpsc;
+
+    use super::{HandshakeGate, drive_exchange};
+    use crate::{
+        QUIC_ALPN, QuicClientTransport, QuicClientTrust, QuicProfile, quic_endpoint,
+        quic_identity_from_pem,
+    };
+
+    const KEYED: &[u8] =
+        br#"{"jsonrpc":"4.0","method":"charge","id":1,"options":{"idempotencyKey":"retry-1"}}"#;
+    const UNKEYED: &[u8] = br#"{"jsonrpc":"4.0","method":"charge","id":2}"#;
+
+    struct GateWatch {
+        gate: Arc<HandshakeGate>,
+        ran_while_pending: AtomicBool,
+    }
+
+    impl JsonRpcProtocol for GateWatch {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            Box::pin(async { None })
+        }
+    }
+
+    impl SessionProtocol for GateWatch {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let pending = !self.gate.confirmed.load(Ordering::Acquire);
+            let allowed = crate::profile::early_document_allowed(input);
+            self.ran_while_pending
+                .store(pending && allowed, Ordering::Release);
+            Box::pin(async {
+                Ok(Some(Bytes::from_static(
+                    br#"{"jsonrpc":"4.0","result":true,"id":1}"#,
+                )))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_document_leaves_before_finished_and_an_unkeyed_document_does_not() {
+        let result = tokio::time::timeout(Duration::from_secs(10), witness()).await;
+        assert!(result.is_ok(), "0-RTT witness timed out");
+    }
+
+    async fn witness() {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+        let identity = quic_identity_from_pem(
+            issued.cert.pem().as_bytes(),
+            issued.key_pair.serialize_pem().as_bytes(),
+        )
+        .expect("identity");
+        let server = quic_endpoint(SocketAddr::from(([127, 0, 0, 1], 0)), identity).expect("server");
+        let address = server.local_addr().expect("address");
+        let mut trust = QuicClientTrust::new();
+        trust
+            .replace_roots(issued.cert.pem().as_bytes())
+            .expect("roots");
+        let (client, report) = trust
+            .endpoint(QUIC_ALPN, &QuicProfile::default())
+            .expect("client");
+        assert!(!report.unsupported().contains(&crate::QuicExtension::ZeroRtt));
+        assert!(!report
+            .unsupported()
+            .contains(&crate::QuicExtension::Multipath));
+
+        let primer = client.clone();
+        let primed = tokio::spawn(async move {
+            let transport = QuicClientTransport::connect(primer, address, "localhost")
+                .await
+                .expect("prime connect");
+            assert!(!transport.attempted_early_data());
+            transport
+                .send(Bytes::from_static(
+                    br#"{"jsonrpc":"2.0","method":"charge","id":1}"#,
+                ))
+                .await
+                .expect("prime send")
+        });
+        let prime_connection = reply_after_handshake(&server).await;
+        assert!(primed.await.expect("prime join").is_some());
+        drop(prime_connection);
+
+        let early_client = client.clone();
+        let early = tokio::spawn(async move {
+            let transport = QuicClientTransport::connect(early_client, address, "localhost")
+                .await
+                .expect("keyed connect");
+            assert!(transport.attempted_early_data());
+            transport
+                .send(Bytes::from_static(KEYED))
+                .await
+                .expect("keyed send")
+        });
+        let keyed_connection = read_keyed_while_the_gate_is_pending(&server).await;
+        assert!(early.await.expect("keyed join").is_some());
+        drop(keyed_connection);
+        println!("witness keyed: is_0rtt true, handshake gate pending, idempotencyKey present");
+
+        let late_client = client.clone();
+        let late = tokio::spawn(async move {
+            let transport = QuicClientTransport::connect(late_client, address, "localhost")
+                .await
+                .expect("unkeyed connect");
+            assert!(transport.attempted_early_data());
+            transport
+                .send(Bytes::from_static(UNKEYED))
+                .await
+                .expect("unkeyed send")
+        });
+        let unkeyed_connection = read_unkeyed_after_the_handshake(&server).await;
+        assert!(late.await.expect("unkeyed join").is_some());
+        drop(unkeyed_connection);
+        println!("witness unkeyed: is_0rtt false");
+    }
+
+    async fn reply_after_handshake(endpoint: &quinn::Endpoint) -> quinn::Connection {
+        let incoming = endpoint.accept().await.expect("prime incoming");
+        let connection = incoming
+            .accept()
+            .expect("prime accept")
+            .await
+            .expect("prime handshake");
+        let (mut send, mut recv) = connection.accept_bi().await.expect("prime stream");
+        let _request = recv
+            .read_to_end(json_rpc_core::MAX_MESSAGE_BYTES)
+            .await
+            .expect("prime read");
+        send.write_all(br#"{"jsonrpc":"2.0","result":true,"id":1}"#)
+            .await
+            .expect("prime write");
+        send.finish().expect("prime finish");
+        connection
+    }
+
+    async fn read_keyed_while_the_gate_is_pending(endpoint: &quinn::Endpoint) -> quinn::Connection {
+        let incoming = endpoint.accept().await.expect("keyed incoming");
+        let (connection, accepted) = incoming
+            .accept()
+            .expect("keyed accept")
+            .into_0rtt()
+            .expect("server early data");
+        let gate = HandshakeGate::pending();
+        let (send, recv) = connection.accept_bi().await.expect("keyed stream");
+        assert!(recv.is_0rtt());
+        assert!(!gate.confirmed.load(Ordering::Acquire));
+        let watch = Arc::new(GateWatch {
+            gate: Arc::clone(&gate),
+            ran_while_pending: AtomicBool::new(false),
+        });
+        let (resets, _resets_rx) = mpsc::channel(4);
+        drive_exchange(
+            send,
+            recv,
+            Arc::clone(&watch),
+            TransportContext {
+                transport: "quic".to_owned(),
+                connection_id: "quic-witness".to_owned(),
+            },
+            Arc::new(RuntimeMetrics::new()),
+            resets,
+            Arc::clone(&gate),
+        )
+        .await;
+        assert!(watch.ran_while_pending.load(Ordering::Acquire));
+        assert!(!gate.confirmed.load(Ordering::Acquire));
+        let _ = accepted.await;
+        assert!(connection.close_reason().is_none());
+        connection
+    }
+
+    async fn read_unkeyed_after_the_handshake(endpoint: &quinn::Endpoint) -> quinn::Connection {
+        let incoming = endpoint.accept().await.expect("unkeyed incoming");
+        let (connection, accepted) = incoming
+            .accept()
+            .expect("unkeyed accept")
+            .into_0rtt()
+            .expect("server early data");
+        let (mut send, mut recv) = connection.accept_bi().await.expect("unkeyed stream");
+        assert!(!recv.is_0rtt());
+        let request = recv
+            .read_to_end(json_rpc_core::MAX_MESSAGE_BYTES)
+            .await
+            .expect("unkeyed read");
+        assert!(!crate::profile::early_document_allowed(&request));
+        let _ = accepted.await;
+        assert!(connection.close_reason().is_none());
+        send.write_all(br#"{"jsonrpc":"4.0","result":true,"id":2}"#)
+            .await
+            .expect("unkeyed write");
+        send.finish().expect("unkeyed finish");
+        connection
     }
 }
