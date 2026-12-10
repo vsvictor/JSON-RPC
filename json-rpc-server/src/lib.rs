@@ -1002,6 +1002,10 @@ impl RpcServer {
                 trace,
                 with_reason(RpcError::internal_error(), "idempotency_full"),
             ))),
+            idempotency::Begin::Storage => Some(Gate::Done(self.finish_error(
+                trace,
+                RpcError::for_dialect(trace.dialect, WireKind::Storage),
+            ))),
         }
     }
 

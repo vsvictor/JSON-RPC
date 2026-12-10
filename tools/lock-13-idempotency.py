@@ -9,11 +9,11 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-server/src/idempotency.rs",
-        "3790a6b5c251e58ffc4ab44af91c70d356cde5c0f52058c3b141e95d77c3d4cd",
+        "b5b680d34db1a120b10d3fc92dd7bed3587bf1bbe76d0931bcfced8f0fa7275c",
     ),
     (
         "json-rpc-server/src/lib.rs",
-        "62659c0c98fcf9235c954dcd871779d1e4995940ee8408d6e5a522e6ff9cb1ca",
+        "db5a3c632783f65bdb36ba6fec2477ee3c5d619f11117d9b0172beab01619200",
     ),
     (
         "json-rpc-server/src/observe.rs",

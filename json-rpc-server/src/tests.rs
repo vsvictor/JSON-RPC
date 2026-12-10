@@ -2515,7 +2515,61 @@ fn handler_waits_while_the_idempotency_lock_is_held() {
 }
 
 #[tokio::test]
-async fn expired_file_entry_runs_again() {
+async fn full_map_and_expired_key_do_not_run_the_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let server = gating_charge(Arc::clone(&calls), gate_rx);
+    let ctx = context("conn-full");
+    server.session_opened(&ctx);
+    let mut tasks = Vec::with_capacity(1024);
+    for index in 0..1024 {
+        let server = server.clone();
+        let ctx = ctx.clone();
+        let body = format!(
+            r#"{{"jsonrpc":"3.0","method":"charge","params":{{"a":1}},"id":{index},"options":{{"idempotencyKey":"k{index}"}}}}"#
+        );
+        tasks.push(tokio::spawn(async move {
+            session_bytes(&server, &ctx, body.as_bytes()).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while calls.load(Ordering::SeqCst) < 1024 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("1024 handlers entered");
+    let overflow = value_of(
+        &session_bytes(
+            &server,
+            &ctx,
+            br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2000,"options":{"idempotencyKey":"overflow"}}"#,
+        )
+        .await,
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1024);
+    assert_eq!(overflow["error"]["code"], -32603);
+    assert_eq!(overflow["error"]["data"]["reason"], "idempotency_full");
+    assert_eq!(overflow["id"], 2000);
+    gate_tx.send(true).expect("release");
+    for task in tasks {
+        task.await.expect("join");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1024);
+    let stored_full = value_of(
+        &session_bytes(
+            &server,
+            &ctx,
+            br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2001,"options":{"idempotencyKey":"after-full"}}"#,
+        )
+        .await,
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1024);
+    assert_eq!(stored_full["error"]["code"], -32100);
+    assert_eq!(stored_full["error"]["data"]["reason"], "storage");
+    assert_eq!(stored_full["id"], 2001);
+    assert!(stored_full.get("result").is_none());
+
     let scratch = Scratch::new();
     let path = scratch.join("cache.json");
     let now_ms = SystemTime::now()
@@ -2545,18 +2599,38 @@ async fn expired_file_entry_runs_again() {
         ]
     });
     fs::write(&path, serde_json::to_vec(&document).expect("document")).expect("write");
-    let server = RpcServer::with_idempotency_file(&path).expect("server");
-    let calls = Arc::new(AtomicUsize::new(0));
-    bind_charge(&server, Arc::clone(&calls));
-    let ctx = context("conn-age");
-    server.session_opened(&ctx);
+    let seeded = fs::read(&path).expect("seeded");
+    let file_calls = Arc::new(AtomicUsize::new(0));
+    let file_server = RpcServer::with_idempotency_file(&path).expect("server");
+    bind_charge(&file_server, Arc::clone(&file_calls));
+    let file_ctx = context("conn-age");
+    file_server.session_opened(&file_ctx);
     let fresh = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":2,"options":{"idempotencyKey":"retry-fresh"}}"#;
     let old = br#"{"jsonrpc":"3.0","method":"charge","params":{"a":1},"id":1,"options":{"idempotencyKey":"retry-old"}}"#;
-    let replay = session_bytes(&server, &ctx, fresh).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let replay = session_bytes(&file_server, &file_ctx, fresh).await;
+    assert_eq!(file_calls.load(Ordering::SeqCst), 0);
     assert_eq!(replay, fresh_body.as_bytes());
-    let ran = session_bytes(&server, &ctx, old).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(value_of(&ran)["id"], 1);
-    assert_ne!(ran, expired_body.as_bytes());
+    let refused = session_bytes(&file_server, &file_ctx, old).await;
+    assert_eq!(file_calls.load(Ordering::SeqCst), 0);
+    let refused_json = value_of(&refused);
+    assert_eq!(refused_json["error"]["code"], -32100);
+    assert_eq!(refused_json["error"]["data"]["reason"], "storage");
+    assert_eq!(refused_json["id"], 1);
+    assert_ne!(refused, expired_body.as_bytes());
+    assert_eq!(fs::read(&path).expect("unchanged"), seeded);
+
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second = RpcServer::with_idempotency_file(&path).expect("second reader");
+    bind_charge(&second, Arc::clone(&second_calls));
+    let second_ctx = context("conn-age-2");
+    second.session_opened(&second_ctx);
+    let second_fresh = session_bytes(&second, &second_ctx, fresh).await;
+    assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(second_fresh, fresh_body.as_bytes());
+    let second_old = value_of(&session_bytes(&second, &second_ctx, old).await);
+    assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(second_old["error"]["code"], -32100);
+    assert_eq!(second_old["error"]["data"]["reason"], "storage");
+    assert_eq!(second_old["id"], 1);
+    assert_eq!(fs::read(&path).expect("still seeded"), seeded);
 }

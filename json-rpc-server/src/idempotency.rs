@@ -83,6 +83,9 @@ enum Slot {
         method: String,
         params: Option<String>,
         stored: Instant,
+        /// Wall age was already at least 60 s when this entry was read.
+        /// `stored` may be `now` when the monotonic clock cannot hold that age.
+        wall_expired: bool,
         bytes: Vec<u8>,
     },
 }
@@ -93,12 +96,15 @@ pub(crate) enum Begin {
     Lead(u64),
     /// Same body is already running. The handler must not run.
     Wait(oneshot::Receiver<Outcome>),
-    /// Same body is already stored. TTL is left unchanged.
+    /// Same body is already stored and younger than 60 s. TTL is left unchanged.
     Replay(Vec<u8>),
-    /// The key is taken by a different body.
+    /// The key is taken by a different body that is still inside 60 s.
     Conflict,
     /// Every slot is `InFlight`. The handler must not run.
     Full,
+    /// The key is 60 s old, or the map is full and holds a `Stored` entry.
+    /// Stored bytes are not returned. The handler must not run.
+    Storage,
 }
 
 /// Terminal bytes of the leader, or a lost attempt.
@@ -166,7 +172,7 @@ impl Cache {
         now: Instant,
     ) -> Begin {
         let purged = self.purge(now);
-        let begun = match self.lookup(&key, &method, &params) {
+        let begun = match self.lookup(&key, &method, &params, now) {
             Some(Found::SameStored(bytes)) => {
                 self.store_changed(purged);
                 Begin::Replay(bytes)
@@ -174,6 +180,10 @@ impl Cache {
             Some(Found::Other) => {
                 self.store_changed(purged);
                 Begin::Conflict
+            }
+            Some(Found::Expired) => {
+                self.store_changed(purged);
+                Begin::Storage
             }
             Some(Found::SameFlight) => self.park(key, method, params, purged, now),
             None => self.lead(key, method, params, purged, now),
@@ -205,7 +215,7 @@ impl Cache {
             self.store_changed(purged);
             Begin::Wait(rx)
         } else {
-            // The InFlight entry is gone. The key is free: `Lead`, or `Full`.
+            // The InFlight entry is gone. The key is free: `Lead`, `Full`, or `Storage`.
             self.lead(key, method, params, purged, now)
         }
     }
@@ -226,7 +236,10 @@ impl Cache {
             Claim::Refused => return closed_wait(),
             Claim::Acquired => {
                 self.reload_stored();
-                match self.lookup(&key, &method, &params) {
+                // The clock from before `acquire` is short by the sidecar wait.
+                // An entry whose wall age already reached 60 s would still replay.
+                let reloaded_at = Instant::now();
+                match self.lookup(&key, &method, &params, reloaded_at) {
                     Some(Found::SameStored(bytes)) => {
                         self.store_changed(purged);
                         return Begin::Replay(bytes);
@@ -234,6 +247,10 @@ impl Cache {
                     Some(Found::Other) => {
                         self.store_changed(purged);
                         return Begin::Conflict;
+                    }
+                    Some(Found::Expired) => {
+                        self.store_changed(purged);
+                        return Begin::Storage;
                     }
                     Some(Found::SameFlight) => {
                         return self.park(key, method, params, purged, now);
@@ -243,14 +260,17 @@ impl Cache {
             }
             Claim::Proceed => {}
         }
-        let evicted = match self.make_room() {
+        match self.make_room() {
             Room::Full => {
                 self.store_changed(purged);
                 return Begin::Full;
             }
-            Room::Evicted => true,
-            Room::Open => false,
-        };
+            Room::Storage => {
+                self.store_changed(purged);
+                return Begin::Storage;
+            }
+            Room::Open => {}
+        }
         let attempt = self.next_attempt;
         self.next_attempt = self.next_attempt.wrapping_add(1);
         self.map.insert(
@@ -262,8 +282,8 @@ impl Cache {
                 waiters: Vec::new(),
             },
         );
-        // A new `InFlight` is not stored. A purge or an eviction already changed `Stored`.
-        self.store_changed(purged || evicted);
+        // A new `InFlight` is not stored. Aged `Stored` stays in the map.
+        self.store_changed(purged);
         Begin::Lead(attempt)
     }
 
@@ -317,7 +337,13 @@ impl Cache {
         }
     }
 
-    fn lookup(&self, key: &IdempotencyKey, method: &str, params: &Option<String>) -> Option<Found> {
+    fn lookup(
+        &self,
+        key: &IdempotencyKey,
+        method: &str,
+        params: &Option<String>,
+        now: Instant,
+    ) -> Option<Found> {
         self.map.get(key).map(|slot| match slot {
             Slot::InFlight {
                 method: stored_method,
@@ -333,10 +359,13 @@ impl Cache {
             Slot::Stored {
                 method: stored_method,
                 params: stored_params,
+                stored,
+                wall_expired,
                 bytes,
-                ..
             } => {
-                if stored_method == method && stored_params == params {
+                if *wall_expired || now.saturating_duration_since(*stored) >= TTL {
+                    Found::Expired
+                } else if stored_method == method && stored_params == params {
                     Found::SameStored(bytes.clone())
                 } else {
                     Found::Other
@@ -402,6 +431,7 @@ impl Cache {
                 method,
                 params,
                 stored,
+                wall_expired: false,
                 bytes,
             },
         );
@@ -444,36 +474,26 @@ impl Cache {
         )
     }
 
-    /// `true` when a `Stored` entry was removed. `InFlight` stays.
-    fn purge(&mut self, now: Instant) -> bool {
-        let before = self.map.len();
-        self.map.retain(|_, slot| match slot {
-            Slot::InFlight { .. } => true,
-            Slot::Stored { stored, .. } => now.saturating_duration_since(*stored) < TTL,
-        });
-        self.map.len() != before
+    /// Aged `Stored` stays in the map. `InFlight` stays. Nothing is removed.
+    fn purge(&mut self, _now: Instant) -> bool {
+        false
     }
 
-    /// Makes one free slot by dropping the oldest `Stored` entry.
-    fn make_room(&mut self) -> Room {
+    /// `Open` when a slot is free. `Full` when every slot is `InFlight`.
+    /// `Storage` when the map is full and holds a `Stored` entry.
+    /// Nothing is removed.
+    fn make_room(&self) -> Room {
         if self.map.len() < CAPACITY {
             return Room::Open;
         }
-        let oldest = self
+        if self
             .map
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Stored { stored, .. } => Some((key.clone(), *stored)),
-                Slot::InFlight { .. } => None,
-            })
-            .min_by_key(|(_, stored)| *stored)
-            .map(|(key, _)| key);
-        match oldest {
-            Some(oldest) => {
-                self.map.remove(&oldest);
-                Room::Evicted
-            }
-            None => Room::Full,
+            .values()
+            .any(|slot| matches!(slot, Slot::Stored { .. }))
+        {
+            Room::Storage
+        } else {
+            Room::Full
         }
     }
 
@@ -483,7 +503,8 @@ impl Cache {
         }
     }
 
-    /// Writes `Stored` entries that are still inside the TTL. Disk errors stay here.
+    /// Writes every `Stored` entry, including one whose age reached 60 s.
+    /// Disk errors stay here.
     ///
     /// The caller already holds the cache mutex. The bytes go out through the
     /// sidecar this cache already holds. A second [`FileLock::acquire`] in this
@@ -515,20 +536,26 @@ impl Cache {
                 method,
                 params,
                 stored,
+                wall_expired,
                 bytes,
             } = slot
             else {
                 continue;
             };
-            let age = now.saturating_duration_since(*stored);
-            if age >= TTL {
-                continue;
+            let mut age = now.saturating_duration_since(*stored);
+            // The instant collapsed to `now`. Keep the file row at least 60 s old.
+            if *wall_expired && age < TTL {
+                age = TTL;
             }
             let Ok(body) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            let Some(stored_ms) = wall_millis(wall, age) else {
-                continue;
+            // An age the wall clock cannot express must not drop the row.
+            // Epoch milliseconds stay expired for the next reader.
+            let stored_ms = match wall_millis(wall, age) {
+                Some(stored_ms) => stored_ms,
+                None if *wall_expired => 0,
+                None => continue,
             };
             entries.push(FileEntry {
                 key: key.as_str().to_owned(),
@@ -571,11 +598,13 @@ enum Found {
     SameFlight,
     SameStored(Vec<u8>),
     Other,
+    /// Wall age reached 60 s. The body is not a returnable reply.
+    Expired,
 }
 
 enum Room {
     Open,
-    Evicted,
+    Storage,
     Full,
 }
 
@@ -609,19 +638,38 @@ fn accept_entry(
     let age = now_wall
         .duration_since(stored_at)
         .map_err(|_| IdempotencyFileError::Corrupt)?;
-    if age >= TTL {
-        return Ok(None);
-    }
-    let stored = now_instant.checked_sub(age).unwrap_or(now_instant);
+    let (stored, wall_expired) = place_wall_age(now_instant, age);
     Ok(Some((
         key,
         Slot::Stored {
             method: entry.method,
             params: entry.params,
             stored,
+            wall_expired,
             bytes: entry.body.into_bytes(),
         },
     )))
+}
+
+/// A wall age of at least 60 s stays expired. A failed `checked_sub` leaves
+/// `stored` at `now` and sets the flag, so `lookup` does not see age 0.
+fn place_wall_age(now: Instant, age: Duration) -> (Instant, bool) {
+    place_wall_age_with(now, age, now.checked_sub(age), now.checked_sub(TTL))
+}
+
+fn place_wall_age_with(
+    now: Instant,
+    age: Duration,
+    age_instant: Option<Instant>,
+    ttl_instant: Option<Instant>,
+) -> (Instant, bool) {
+    let wall_expired = age >= TTL;
+    let stored = if wall_expired {
+        age_instant.or(ttl_instant).unwrap_or(now)
+    } else {
+        age_instant.unwrap_or(now)
+    };
+    (stored, wall_expired)
 }
 
 fn read_entries(path: &Path) -> Result<Vec<FileEntry>, IdempotencyFileError> {
@@ -825,19 +873,52 @@ mod tests {
             cache.begin(key("overflow"), "charge".into(), None),
             Begin::Full
         ));
-        // `k0` took attempt 1. Storing it frees a slot. An in-flight neighbour stays.
+        // `k0` took attempt 1. Storing it does not free a slot.
         let stored = key("k0");
         assert!(cache.finish(&stored, 1, b"done".to_vec()).is_empty());
-        let Begin::Lead(_) = cache.begin(key("overflow"), "charge".into(), None) else {
-            panic!("stored entry frees one slot");
-        };
-        let Begin::Wait(_) = cache.begin(key("k1"), "charge".into(), None) else {
-            panic!("in-flight neighbour was evicted");
-        };
         assert!(matches!(
-            cache.begin(stored, "charge".into(), None),
-            Begin::Full
+            cache.begin(key("overflow"), "charge".into(), None),
+            Begin::Storage
         ));
+        let Begin::Wait(_) = cache.begin(key("k1"), "charge".into(), None) else {
+            panic!("in-flight neighbour was removed");
+        };
+        let Begin::Replay(bytes) = cache.begin(stored, "charge".into(), None) else {
+            panic!("stored key inside 60s");
+        };
+        assert_eq!(bytes, b"done");
+    }
+
+    #[test]
+    fn expired_entries_keep_their_slots() {
+        let mut cache = Cache::new();
+        let stored_at = Instant::now();
+        for index in 0..CAPACITY {
+            let stored = key(&format!("k{index}"));
+            let Begin::Lead(attempt) =
+                cache.begin_at(stored.clone(), "charge".into(), None, stored_at)
+            else {
+                panic!("lead {index}");
+            };
+            cache.finish_at(&stored, attempt, b"body".to_vec(), stored_at);
+        }
+        let younger = stored_at + Duration::from_secs(59);
+        let Begin::Replay(bytes) =
+            cache.begin_at(key("k0"), "charge".into(), None, younger)
+        else {
+            panic!("younger than 60s");
+        };
+        assert_eq!(bytes, b"body");
+        let later = stored_at + Duration::from_secs(60);
+        assert!(matches!(
+            cache.begin_at(key("k0"), "charge".into(), None, later),
+            Begin::Storage
+        ));
+        assert!(matches!(
+            cache.begin_at(key("overflow"), "charge".into(), None, later),
+            Begin::Storage
+        ));
+        assert_eq!(cache.map.len(), CAPACITY);
     }
 
     #[test]
@@ -863,13 +944,25 @@ mod tests {
             panic!("younger than 60s");
         };
         assert_eq!(bytes, b"kept");
-        let Begin::Lead(_) = cache.begin_at(
-            stored_key,
-            "charge".into(),
-            Some("{}".into()),
-            stored_at + Duration::from_secs(60),
-        ) else {
-            panic!("60s removes the stored entry");
+        let expired_at = stored_at + Duration::from_secs(60);
+        assert!(matches!(
+            cache.begin_at(
+                stored_key.clone(),
+                "charge".into(),
+                Some("{}".into()),
+                expired_at,
+            ),
+            Begin::Storage
+        ));
+        assert!(matches!(
+            cache.begin_at(stored_key.clone(), "other".into(), None, expired_at),
+            Begin::Storage
+        ));
+        assert!(cache.map.contains_key(&stored_key));
+        let Begin::Lead(_) =
+            cache.begin_at(key("other-key"), "charge".into(), None, expired_at)
+        else {
+            panic!("a free slot still leads");
         };
 
         let flight = key("flight");
@@ -885,6 +978,141 @@ mod tests {
         ) else {
             panic!("in flight was purged");
         };
+    }
+
+    #[test]
+    fn expired_file_entry_stays_storage_for_the_next_reader() {
+        let dir = ScratchDir::new();
+        let path = dir.join("cache.json");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis();
+        let stored_ms = u64::try_from(now_ms).expect("millis") - 60_000;
+        let document = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "key": "gone",
+                "method": "charge",
+                "params": null,
+                "stored_ms": stored_ms,
+                "body": "gone-body"
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&document).expect("document")).expect("seed");
+        let mut cache = Cache::load(&path).expect("load");
+        assert!(matches!(
+            cache.begin(key("gone"), "charge".into(), None),
+            Begin::Storage
+        ));
+        assert!(matches!(
+            cache.begin(key("gone"), "other".into(), Some("{}".into())),
+            Begin::Storage
+        ));
+        let fresh = key("fresh");
+        let Begin::Lead(attempt) = cache.begin(fresh.clone(), "charge".into(), None) else {
+            panic!("free key did not lead");
+        };
+        cache.finish(&fresh, attempt, b"fresh-body".to_vec());
+        let text = fs::read_to_string(&path).expect("rewritten");
+        assert!(text.contains("gone"));
+        assert!(text.contains("gone-body"));
+        assert!(text.contains("fresh"));
+        assert!(text.contains("fresh-body"));
+        let mut second = Cache::load(&path).expect("second reader");
+        assert!(matches!(
+            second.begin(key("gone"), "charge".into(), None),
+            Begin::Storage
+        ));
+        let Begin::Replay(bytes) = second.begin(fresh, "charge".into(), None) else {
+            panic!("fresh key did not replay");
+        };
+        assert_eq!(bytes, b"fresh-body");
+        assert_eq!(second.map.len(), 2);
+    }
+
+    #[test]
+    fn wall_age_the_clock_cannot_hold_stays_expired() {
+        let now = Instant::now();
+        let (stored, wall_expired) = place_wall_age_with(now, TTL, None, None);
+        assert!(wall_expired);
+        assert_eq!(stored, now);
+        let mut cache = Cache::new();
+        let gone = key("gone");
+        cache.map.insert(
+            gone.clone(),
+            Slot::Stored {
+                method: "charge".into(),
+                params: None,
+                stored,
+                wall_expired,
+                bytes: b"secret".to_vec(),
+            },
+        );
+        assert!(matches!(
+            cache.begin(gone.clone(), "charge".into(), None),
+            Begin::Storage
+        ));
+        assert!(matches!(
+            cache.begin(gone.clone(), "other".into(), None),
+            Begin::Storage
+        ));
+        assert!(cache.map.contains_key(&gone));
+
+        let dir = ScratchDir::new();
+        let path = dir.join("cache.json");
+        let document = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "key": "ancient",
+                "method": "charge",
+                "params": null,
+                "stored_ms": 0,
+                "body": "ancient-body"
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&document).expect("document")).expect("seed");
+        let mut loaded = Cache::load(&path).expect("load");
+        assert!(matches!(
+            loaded.begin(key("ancient"), "charge".into(), None),
+            Begin::Storage
+        ));
+        let fresh = key("fresh");
+        let Begin::Lead(attempt) = loaded.begin(fresh.clone(), "charge".into(), None) else {
+            panic!("free key did not lead");
+        };
+        loaded.finish(&fresh, attempt, b"fresh-body".to_vec());
+        let text = fs::read_to_string(&path).expect("rewritten");
+        assert!(text.contains("ancient-body"));
+        assert!(text.contains("fresh-body"));
+        let written: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let ancient = written["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["key"] == "ancient")
+            .expect("ancient entry");
+        let written_ms = ancient["stored_ms"].as_u64().expect("stored_ms");
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_millis(),
+        )
+        .expect("millis");
+        assert!(
+            now_ms.saturating_sub(written_ms) >= 60_000,
+            "rewrite made the expired row young: {written_ms}"
+        );
+        let mut second = Cache::load(&path).expect("second reader");
+        assert!(matches!(
+            second.begin(key("ancient"), "charge".into(), None),
+            Begin::Storage
+        ));
+        let Begin::Replay(bytes) = second.begin(fresh, "charge".into(), None) else {
+            panic!("fresh key did not replay");
+        };
+        assert_eq!(bytes, b"fresh-body");
     }
 
     #[test]
@@ -1082,6 +1310,7 @@ mod tests {
                 stored: Instant::now()
                     .checked_sub(Duration::from_secs(120))
                     .expect("instant"),
+                wall_expired: false,
                 bytes: b"old".to_vec(),
             },
         );
@@ -1111,15 +1340,21 @@ mod tests {
                     skew < Duration::from_millis(150),
                     "wait was added to Stored age: skew {skew:?} memory {memory_age:?} wall {wall_age:?}"
                 );
+                cache.finish(&fresh, attempt, b"fresh-body".to_vec());
                 let text = fs::read_to_string(&path).expect("rewritten");
-                assert!(!text.contains('\n'), "purged neighbour did not rewrite the file");
+                assert!(!text.contains('\n'), "finish did not rewrite the file");
                 assert!(text.contains("kept"));
+                assert!(text.contains("fresh"));
                 assert!(!text.contains("gone"));
                 assert!(!text.contains("InFlight"));
                 let written: serde_json::Value = serde_json::from_str(&text).expect("json");
                 let entries = written["entries"].as_array().expect("entries");
-                assert_eq!(entries.len(), 1);
-                let written_ms = entries[0]["stored_ms"].as_u64().expect("stored_ms");
+                assert_eq!(entries.len(), 2);
+                let live_entry = entries
+                    .iter()
+                    .find(|entry| entry["key"] == "live")
+                    .expect("live entry");
+                let written_ms = live_entry["stored_ms"].as_u64().expect("stored_ms");
                 assert!(
                     written_ms.abs_diff(stored_ms) < 150,
                     "rewrite shifted stored_ms by {} ms",
@@ -1129,7 +1364,6 @@ mod tests {
                     panic!("living key ran the handler");
                 };
                 assert_eq!(again, b"kept");
-                cache.abandon(&fresh, attempt);
             });
             let start = Instant::now();
             while !started.load(Ordering::SeqCst) {
@@ -1265,6 +1499,7 @@ mod tests {
             Begin::Wait(_) => panic!("follower waited inside one process"),
             Begin::Conflict => panic!("follower conflict"),
             Begin::Full => panic!("follower full"),
+            Begin::Storage => panic!("follower storage"),
         }
         fs::write(dir.join("follower.out"), b"handler=0 bytes=stored-body\n").expect("follower out");
     }
