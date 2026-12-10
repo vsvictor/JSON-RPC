@@ -1371,23 +1371,19 @@ where
     let mut ready: VecDeque<Bytes> = VecDeque::new();
     let mut handler_done = false;
     let mut tail: Option<Bytes> = None;
-    let mut first = true;
     let mut sent_any = false;
     loop {
         if let Some(frame) = ready.pop_front() {
-            let observe = if first { ack_observe } else { None };
-            if !send_content(ws, &token, &frame, observe, echo).await {
+            if !send_content(ws, &token, &frame, ack_observe, echo).await {
                 egress.cancel();
                 return false;
             }
-            first = false;
             sent_any = true;
             continue;
         }
         if handler_done && ready.is_empty() {
             if let Some(document) = tail.take() {
-                let observe = if first { ack_observe } else { None };
-                if !send_content(ws, &token, &document, observe, echo).await {
+                if !send_content(ws, &token, &document, ack_observe, echo).await {
                     egress.cancel();
                     return false;
                 }
@@ -1702,7 +1698,7 @@ mod tests {
         let first = content_is_json(&first_raw, &token, br#"{"n":1}"#);
         let second = content_is_json(&second_raw, &token, br#"{"n":2}"#);
         assert_eq!(first.observe, Some(0));
-        assert_eq!(second.observe, None);
+        assert_eq!(second.observe, Some(0));
         assert_eq!(first.token, token);
         assert_eq!(second.token, token);
         server.shutdown().await;

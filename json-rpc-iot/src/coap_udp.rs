@@ -15,7 +15,8 @@
 //! may ride the POST acknowledgement. Each later frame is a confirmable
 //! message with the same token and a larger message id. Observe is option 6.
 //! A confirmable POST with value 0 registers that non-empty token for the
-//! peer. The Content acknowledgement carries Observe. Later notifications of
+//! peer. The Content acknowledgement carries Observe, and each later frame of
+//! that registration carries the same value. Later notifications of
 //! an active token reuse it, one Observe value across every Block2 frame.
 //! Value 1 removes that token. An OSCORE registration is accepted only when
 //! inner and outer Observe are both 0, and a cancellation only when both are
@@ -2218,15 +2219,13 @@ async fn send_frame(
     let Some(payload) = frame_payload(frame, wsu2) else {
         return false;
     };
-    // The value is the one `registration_value` already returned. Only the
-    // first frame of this response carries it. Later frames stay on
-    // `document_options`, which leaves Observe empty. `split_body` copies
-    // these options onto every Block2 piece of this frame. Echo is included
-    // in that size, then removed from every piece after the first.
+    // The value is the one `registration_value` already returned. Every frame
+    // of this registration carries it. A cancel and a request without Observe
+    // pass `None`, so those frames stay without the option. `split_body`
+    // copies these options onto every Block2 piece of this frame. Echo is
+    // included in that size, then removed from every piece after the first.
     let mut options = document_options(frame);
-    if *first {
-        options.observe = ack_observe;
-    }
+    options.observe = ack_observe;
     options.echo = issued_echo(echo);
     if let Some(binding) = binding {
         let Some(ctx) = oscore else {
@@ -2853,7 +2852,7 @@ mod tests {
         br#"{"jsonrpc":"3.0","method":"once","id":1,"options":{"stream":true}}"#;
 
     #[tokio::test]
-    async fn stream_observe_register_ack_carries_zero_and_the_next_frame_does_not() {
+    async fn stream_observe_register_ack_and_the_next_frame_carry_zero() {
         let probe = Arc::new(StreamObserve::new());
         let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::clone(&probe))
             .await
@@ -2871,7 +2870,7 @@ mod tests {
         assert_eq!(second.ty, TYPE_CON);
         assert_eq!(second.code, CODE_CONTENT);
         assert_eq!(second.token, token);
-        assert_eq!(second.observe, None);
+        assert_eq!(second.observe, Some(0));
         assert_eq!(second.payload, br#"{"n":2}"#);
         let note = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
         probe.sender().send(note.to_vec()).await.unwrap();
@@ -2899,7 +2898,7 @@ mod tests {
         assert_eq!(first.code, CODE_CONTENT);
         assert_eq!(first.token, token);
         assert_eq!(first.observe, Some(0));
-        assert_eq!(second.observe, None);
+        assert_eq!(second.observe, Some(0));
         let note = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
         probe.sender().send(note.to_vec()).await.unwrap();
         let packets = collect_notify(&socket).await;
@@ -2917,7 +2916,7 @@ mod tests {
         assert_eq!(next.ty, TYPE_CON);
         assert_eq!(next.code, CODE_CONTENT);
         assert_eq!(next.token, token);
-        assert_eq!(next.observe, None);
+        assert_eq!(next.observe, Some(1));
         assert_eq!(next.payload, br#"{"n":2}"#);
         server.shutdown().await;
     }
@@ -2936,7 +2935,7 @@ mod tests {
         assert_eq!(ack.code, CODE_CONTENT);
         assert_eq!(ack.token, token);
         assert_eq!(ack.observe, Some(0));
-        assert_eq!(next.observe, None);
+        assert_eq!(next.observe, Some(0));
         let cancel = observe_packet(&token, 15, 1, STREAM_BODY, false);
         let (ack, next) = take_stream(&socket, server.local_addr(), &cancel).await;
         assert_eq!(ack.ty, TYPE_ACK);

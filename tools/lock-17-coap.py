@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-iot/src/coap_udp.rs",
-        "dc48894cdacbacb09eaff04dcea41ee4485eccfdb7ab02a5bad5a8d105dfd218",
+        "587597e3e425a98bc08588d008c26eba60f841d243beed75b5c0eaa33d4123b7",
     ),
     (
         "json-rpc-iot/src/coap.rs",
