@@ -113,15 +113,23 @@
 
 ## Позачергово. Пріоритет 6. Крок 6 плану `.ai/plane_last.md`. RFC 10069
 
-Відкрито. Кодер бере цей пункт. Пріоритети 7, 8, 9, 10, 11 і 12 не є поточними. Пріоритет 5 не переробляється. Кроку 25 плану немає. Це не крок плану `.ai/plan_risk.md`.
+Відкрито. Повернено на доопрацювання: звіт `Multipath` лежить поза `profile.rs`. Кодер бере цей пункт. Пріоритети 7, 8, 9, 10, 11 і 12 не є поточними. Пріоритет 5 не переробляється. Кроку 25 плану немає. Це не крок плану `.ai/plan_risk.md`.
 
 Норма — RFC 10069 (Managing Multiple Paths for a QUIC Connection, Standards Track, листопад 2026). Розділу про відкриття адрес і планувальник у документі немає. Цей пункт його не вигадує.
 
 Типовий `QuicProfile` оголошує `initial_max_path_id`. Поле `multipath` типового профілю стає `true`: параметр `0x3e` оголошується зі значенням 1, path 1 не відкривається. Автомат шляхів працює, коли обидва кінці параметр узгодили. JSON-RPC лишається на path 0. Міграція активного path id не переносить документ на інший path. Після PATH_ABANDON path 1 документ лишається на path 0. Адреса, якої стек не має, не створюється. З’єднання з peer без параметра не рветься через відсутність другого path. `zero_rtt`, `bbr` і `ack_frequency` лишаються `false`. `version_2` і `compatible_version_negotiation` лишаються `true`. `0x709a50c4` лишається відхиленим. Перший Initial лишається v1.
 
-Дозволені файли — `json-rpc-quic/src/profile.rs` і файли `vendor/quinn-proto`, у яких уже живе цей параметр. Нового крейта немає. Дайджест `profile.rs` оновлюється лише в `tools/lock-06-quic-tls.py`, `tools/lock-07-quic-version.py`, `tools/lock-08-quic-grease.py`, `tools/lock-09-quic-path.py` і `tools/lock-10-cubic.py`. Дайджест зміненого файлу латки оновлюється лише в тому замку, який його вже тримає, за тим самим списком, що в пріоритеті 5. Інші рядки замків лишаються. `RFCS.md` не редагується.
+Порожній диф цього раунду правильний. `push_switch_gaps` кладе `QuicExtension::Multipath`, коли `!profile.multipath` або peer параметр не надіслав. `endpoint_unsupported` кличе це з `peer_omitted_path = false`. Після `multipath: true` звіт типового ендпоінта `Multipath` не містить. `ZeroRtt` лишається, бо `zero_rtt` лишається `false`.
 
-Свідок. Типовий профіль параметр оголошує. Документ JSON-RPC іде path 0 і коли peer параметр теж оголосив, і коли ні. З’єднання з peer без параметра не рветься через відсутність другого path.
+Дозволені файли — `json-rpc-quic/src/profile.rs`, одна гілка в `json-rpc-quic/src/client_trust.rs` і два твердження в `json-rpc/tests/transport_contract.rs`. Латка `vendor/quinn-proto` входить лише якщо значення 1 не виставити з `profile.rs`. Зараз параметр уже ставиться там, тож латка в диф не входить. Нового крейта немає. Дайджест `profile.rs` оновлюється лише в `tools/lock-06-quic-tls.py`, `tools/lock-07-quic-version.py`, `tools/lock-08-quic-grease.py`, `tools/lock-09-quic-path.py` і `tools/lock-10-cubic.py`. Дайджест `client_trust.rs` оновлюється лише в `tools/lock-06-quic-tls.py`. `transport_contract.rs` у замках немає. Інші рядки замків лишаються. `RFCS.md` не редагується.
+
+У `profile.rs` міняються очікування, які йдуть від `QuicProfile::default()` і зараз вимагають `Multipath` або `initial_max_path_id: None`. `default_profile_offers_version_2_and_the_nine_name_prefix`: `multipath` є `true`, `Multipath` у списку дірок немає, текст транспорту має `initial_max_path_id: Some(1)`, `ZeroRtt` лишається, префікс дев’яти імен лишається. `disabled_datagrams_and_grease_follow_the_prefix`, `bbr_true_names_bbr_in_the_report`, `ack_frequency_true_sets_the_config`, `qlog_true_without_the_feature_appends_the_name` і `qlog_true_with_the_feature_omits_the_name` знімають `Multipath` з очікуваного списку. `ZeroRtt` лишається. `switches_off_follow_the_nine_name_prefix` явно ставить `multipath: false`: `Multipath` і `initial_max_path_id: None` лишаються. `multipath_true_leaves_the_config` лишається: `Some(1)`, `Multipath` відсутній, path 1 не відкривається. `bbr_and_ack_frequency_share_one_profile` і `new_reno_is_read_from_the_report` цей список не вимагають і не переписуються.
+
+У `client_trust.rs` змінюється лише твердження звіту типового ендпоінта в `empty_roots_empty_alpn_and_a_refused_profile_return_before_the_socket`. `Multipath` у `unsupported` більше немає. `ZeroRtt` лишається. Інші рядки файлу лишаються.
+
+У `transport_contract.rs` змінюються два твердження. `quic_datagram_round_trip_then_unary_echo`: обидва кінці на типовому профілі, тож `Multipath` у звіті з’єднання відсутній. Echo, версія `0x6b3343cf` і префікс дев’яти імен лишаються. `quic_datagrams_disabled_still_echoes`: `Multipath` відсутній у звіті ендпоінта. `Datagram` і `ZeroRtt` лишаються. Echo лишається. `quic_peer_without_path_id_echoes_on_one_path` не змінюється: сервер лишає `multipath: false`, звіт клієнта містить `Multipath`, бо peer параметр не надіслав, echo лишається на path 0.
+
+Свідок. Типовий профіль оголошує `initial_max_path_id` зі значенням 1. Документ JSON-RPC іде path 0, коли peer параметр теж оголосив, і коли ні. З’єднання з peer без параметра не рветься через відсутність другого path.
 
 У `.ai/result.md` — список файлів і вивід свідка. Коміт не робити.
 
