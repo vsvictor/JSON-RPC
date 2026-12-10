@@ -37,7 +37,7 @@ EXPECTED = (
     ),
     (
         "vendor/quinn-proto/src/connection/mod.rs",
-        "3de56fe7d0490da152083b0544ab4007e281141cd6f4a175b8c442405776a287",
+        "7522dfa9f835cdd91fe2392d02dada7d38ccdc90ec6417209a63c5bed71dd637",
     ),
 )
 

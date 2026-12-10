@@ -5481,6 +5481,240 @@ fn retry_of_another_version_is_ignored_and_the_token_initial_stays_v1() {
     );
 }
 
+/// One long-header datagram: cleartext version, and the Initial token length
+/// when the unprotected type bits say Initial.
+struct LongFlight {
+    version: u32,
+    initial_token: Option<usize>,
+}
+
+fn quic_varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let len = 1usize << (first >> 6);
+    if bytes.len() < len {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    raw[8 - len..].copy_from_slice(&bytes[..len]);
+    raw[8 - len] &= 0x3f;
+    Some((u64::from_be_bytes(raw), len))
+}
+
+fn read_long_flight(datagram: &[u8]) -> Option<LongFlight> {
+    if datagram.first()? & 0x80 == 0 || datagram.len() < 7 {
+        return None;
+    }
+    let version = u32::from_be_bytes(datagram[1..5].try_into().ok()?);
+    let dcid_len = datagram[5] as usize;
+    let scid_len_at = 6 + dcid_len;
+    let scid_len = *datagram.get(scid_len_at)? as usize;
+    let after_cids = scid_len_at + 1 + scid_len;
+    let type_bits = (datagram[0] & 0x30) >> 4;
+    let initial_bits = u8::from(version == crate::QUIC_VERSION_2);
+    let initial_token = if type_bits == initial_bits {
+        let (token_len, _) = quic_varint(datagram.get(after_cids..)?)?;
+        Some(usize::try_from(token_len).ok()?)
+    } else {
+        None
+    };
+    Some(LongFlight {
+        version,
+        initial_token,
+    })
+}
+
+fn handshake_packet(version: u32, dst: &[u8]) -> Vec<u8> {
+    let type_bits: u8 = if version == crate::QUIC_VERSION_2 {
+        0x3
+    } else {
+        0x2
+    };
+    let mut packet = vec![0xc0 | (type_bits << 4)];
+    packet.extend_from_slice(&version.to_be_bytes());
+    packet.push(dst.len() as u8);
+    packet.extend_from_slice(dst);
+    packet.push(0);
+    let len_at = packet.len();
+    packet.extend_from_slice(&[0, 0]);
+    let body = 64u16;
+    packet.resize(packet.len() + body as usize, 0x11);
+    packet[len_at] = 0x40 | ((body >> 8) as u8);
+    packet[len_at + 1] = (body & 0xff) as u8;
+    packet
+}
+
+#[test]
+fn finish_handshake_on_v2_drop_709a50c4() {
+    use std::cell::Cell;
+
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(vec![crate::QUIC_VERSION_1, crate::QUIC_VERSION_2]);
+    let mut server_cfg = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport.send_version_information(true);
+    server_cfg.transport = Arc::new(server_transport);
+    let mut pair = Pair::new(Arc::new(endpoint_config), server_cfg);
+    pair.client.capture_outbound = true;
+    pair.server.capture_outbound = true;
+
+    let retried = Cell::new(false);
+    pair.server.handle_incoming = Box::new(move |_| {
+        if retried.replace(true) {
+            IncomingConnectionBehavior::Accept
+        } else {
+            IncomingConnectionBehavior::Retry
+        }
+    });
+
+    let mut client = client_config();
+    client.version(crate::QUIC_VERSION_2);
+    let mut client_transport = TransportConfig::default();
+    client_transport.send_version_information(true);
+    client.transport_config(Arc::new(client_transport));
+    let client_ch = pair.begin_connect(client);
+    assert!(
+        !pair.drive_bounded(),
+        "version 2 handshake did not become idle"
+    );
+    let server_ch = pair.server.assert_accept();
+    pair.finish_connect(client_ch, server_ch);
+
+    let client_flights: Vec<_> = pair
+        .client
+        .captured_outbound
+        .iter()
+        .filter_map(|datagram| read_long_flight(datagram))
+        .collect();
+    let server_flights: Vec<_> = pair
+        .server
+        .captured_outbound
+        .iter()
+        .filter_map(|datagram| read_long_flight(datagram))
+        .collect();
+
+    assert_eq!(client_flights[0].version, crate::QUIC_VERSION_1);
+    assert_eq!(client_flights[0].initial_token, Some(0));
+    assert_ne!(client_flights[0].version, crate::QUIC_VERSION_2);
+    let token_on_v1 = client_flights
+        .iter()
+        .position(|flight| flight.initial_token.is_some_and(|len| len > 0))
+        .expect("Retry token Initial");
+    assert_eq!(client_flights[token_on_v1].version, crate::QUIC_VERSION_1);
+
+    let server_crypto = server_flights
+        .iter()
+        .position(|flight| flight.initial_token.is_some())
+        .expect("server CRYPTO rides an Initial");
+    assert_eq!(server_flights[server_crypto].version, crate::QUIC_VERSION_2);
+    assert!(server_flights[..server_crypto]
+        .iter()
+        .all(|flight| flight.version == crate::QUIC_VERSION_1 && flight.initial_token.is_none()));
+    assert!(server_flights[server_crypto..]
+        .iter()
+        .all(|flight| flight.version == crate::QUIC_VERSION_2));
+
+    let first_v2 = client_flights
+        .iter()
+        .position(|flight| flight.version == crate::QUIC_VERSION_2)
+        .expect("client long header in the negotiated version");
+    assert!(first_v2 > token_on_v1);
+    assert!(client_flights[first_v2..]
+        .iter()
+        .all(|flight| flight.version == crate::QUIC_VERSION_2));
+    assert!(
+        client_flights[first_v2..]
+            .iter()
+            .any(|flight| flight.initial_token.is_some_and(|len| len > 0)),
+        "an Initial that still carries the token uses the negotiated version"
+    );
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch).versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_2)
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch).versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_2)
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).stats().negotiated_version,
+        crate::QUIC_VERSION_2
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().negotiated_version,
+        crate::QUIC_VERSION_2
+    );
+    assert!(pair.client_conn_mut(client_ch).stats().peer_version_information);
+    assert!(pair.server_conn_mut(server_ch).stats().peer_version_information);
+    assert!(!pair.client_conn_mut(client_ch).stats().peer_initial_max_path_id);
+    assert!(!pair.server_conn_mut(server_ch).stats().peer_initial_max_path_id);
+    assert!(!client_flights.iter().any(|flight| flight.version == 0x709a_50c4));
+    assert!(!server_flights.iter().any(|flight| flight.version == 0x709a_50c4));
+
+    let (_, client_scid) = long_header_cids(&pair.client.captured_outbound[0]);
+    let ios_before = pair.client_conn_mut(client_ch).stats().udp_rx.ios;
+    let other = handshake_packet(crate::QUIC_VERSION_1, &client_scid);
+    let mut buf = Vec::new();
+    if let Some(DatagramEvent::ConnectionEvent(_, event)) = pair.client.handle(
+        pair.time,
+        pair.server.addr,
+        None,
+        None,
+        BytesMut::from(other.as_slice()),
+        &mut buf,
+    ) {
+        pair.client_conn_mut(client_ch).handle_event(event);
+    }
+    assert_eq!(pair.client_conn_mut(client_ch).stats().udp_rx.ios, ios_before);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_2)
+    );
+    assert_still_open(pair.client_conn_mut(client_ch));
+
+    let provisional = padded_unknown_initial(0x709a_50c4);
+    buf.clear();
+    let dropped = pair.client.handle(
+        pair.time,
+        pair.server.addr,
+        None,
+        None,
+        BytesMut::from(provisional.as_slice()),
+        &mut buf,
+    );
+    assert!(dropped.is_none());
+    assert!(buf.is_empty());
+    let known = pair.server.known_connections();
+    buf.clear();
+    let server_saw = pair.server.handle(
+        pair.time,
+        pair.client.addr,
+        None,
+        None,
+        BytesMut::from(provisional.as_slice()),
+        &mut buf,
+    );
+    match server_saw {
+        None => {}
+        Some(DatagramEvent::Response(transmit)) => {
+            let datagram = &buf[..transmit.size];
+            assert_eq!(&datagram[1..5], &0u32.to_be_bytes());
+            let versions = version_negotiation_versions(datagram);
+            assert!(!versions.contains(&0x709a_50c4));
+            assert!(versions.contains(&crate::QUIC_VERSION_1));
+        }
+        Some(_) => panic!("provisional version must not open a connection"),
+    }
+    assert_eq!(pair.server.known_connections(), known);
+    assert_eq!(
+        pair.server_conn_mut(server_ch).versions_for_test(),
+        (crate::QUIC_VERSION_1, crate::QUIC_VERSION_2)
+    );
+    assert_still_open(pair.server_conn_mut(server_ch));
+    assert!(!crate::DEFAULT_SUPPORTED_VERSIONS.contains(&0x709a_50c4));
+}
+
 #[test]
 fn reject_short_idcid() {
     let _guard = subscribe();

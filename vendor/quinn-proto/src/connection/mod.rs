@@ -4027,9 +4027,11 @@ impl Connection {
         self.version = negotiated;
         self.crypto.set_initial_version(negotiated);
         self.crypto.set_ticket_version(negotiated);
-        let keys = self
-            .crypto
-            .initial_keys(&self.initial_dst_cid, self.side());
+        // RFC 9001 §5.2: after Retry the Initial secret is the server-chosen
+        // DCID. `initial_dst_cid` stays the first flight so the transport
+        // parameter check still sees that value.
+        let initial_cid = self.retry_src_cid.unwrap_or(self.initial_dst_cid);
+        let keys = self.crypto.initial_keys(&initial_cid, self.side());
         self.spaces[SpaceId::Initial].crypto = Some(keys);
     }
 

@@ -182,6 +182,9 @@ impl Pair {
             if let Some(ref socket) = self.server.socket {
                 socket.send_to(&buffer, packet.destination).unwrap();
             }
+            if self.server.capture_outbound {
+                self.server.captured_outbound.push(buffer.as_ref().to_vec());
+            }
             if self.client.addr == packet.destination {
                 let ecn = set_congestion_experienced(packet.ecn, self.congestion_experienced);
                 self.client.inbound.push_back((
