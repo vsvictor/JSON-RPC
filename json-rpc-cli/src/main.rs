@@ -554,15 +554,9 @@ fn amqp_config(broker_url: String) -> AmqpConfig {
     }
 }
 
-fn brokers_for_index(brokers: &BrokerPair, index: usize) -> BrokerPair {
-    if index == 0 {
-        brokers.clone()
-    } else {
-        BrokerPair {
-            mqtt: None,
-            amqp: None,
-        }
-    }
+/// Every plan of one address list gets this pair. The index does not pick a URL.
+fn brokers_for_index(brokers: &BrokerPair, _index: usize) -> BrokerPair {
+    brokers.clone()
 }
 
 fn listen_plan(
@@ -1174,27 +1168,44 @@ mod broker_plan {
     }
 
     #[test]
-    fn two_bind_addresses_put_the_url_on_the_first_plan_only() {
-        let brokers = super::broker_pair(
-            Some("mqtt://broker.example:1883"),
-            Some("amqp://caller:secret@broker.example:5672/%2f"),
-        );
-        let plans = super::plans_for(
-            &[
-                std::net::IpAddr::from([127, 0, 0, 1]),
-                std::net::IpAddr::from([127, 0, 0, 2]),
-            ],
+    fn two_bind_addresses_share_one_broker_url() {
+        let ips = [
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            std::net::IpAddr::from([127, 0, 0, 2]),
+        ];
+        let mqtt_url = "mqtt://broker.example:1883";
+        let amqp_url = "amqp://caller:secret@broker.example:5672/%2f";
+        let guest = json_rpc::AmqpConfig::default().broker_url;
+        let both = super::plans_for(
+            &ips,
             &[],
-            &brokers,
+            &super::broker_pair(Some(mqtt_url), Some(amqp_url)),
         );
-        assert_eq!(plans.len(), 2);
-        assert_eq!(
-            plans[0].mqtt.as_ref().unwrap().broker_url,
-            "mqtt://broker.example:1883"
-        );
-        assert!(plans[0].amqp.is_some());
-        assert!(plans[1].mqtt.is_none());
-        assert!(plans[1].amqp.is_none());
+        assert_eq!(both.len(), 2);
+        for plan in &both {
+            assert_eq!(plan.mqtt.as_ref().unwrap().broker_url, mqtt_url);
+            assert_eq!(plan.amqp.as_ref().unwrap().broker_url, amqp_url);
+            assert_ne!(plan.amqp.as_ref().unwrap().broker_url, guest);
+        }
+        let mqtt_only = super::plans_for(&ips, &[], &super::broker_pair(Some(mqtt_url), None));
+        for plan in &mqtt_only {
+            assert_eq!(plan.mqtt.as_ref().unwrap().broker_url, mqtt_url);
+            assert!(plan.amqp.is_none());
+        }
+        let amqp_only = super::plans_for(&ips, &[], &super::broker_pair(None, Some(amqp_url)));
+        for plan in &amqp_only {
+            assert!(plan.mqtt.is_none());
+            assert_eq!(plan.amqp.as_ref().unwrap().broker_url, amqp_url);
+            assert!(!plan.amqp.as_ref().unwrap().broker_url.contains("guest"));
+        }
+        for urls in [None, Some(""), Some("  "), Some("\n\t")] {
+            let plans = super::plans_for(&ips, &[], &super::broker_pair(urls, urls));
+            assert_eq!(plans.len(), 2);
+            for plan in &plans {
+                assert!(plan.mqtt.is_none());
+                assert!(plan.amqp.is_none());
+            }
+        }
     }
 
     #[cfg(not(any(feature = "mqtt", feature = "amqp")))]
