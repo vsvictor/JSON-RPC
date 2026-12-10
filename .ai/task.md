@@ -135,13 +135,25 @@
 
 ## Позачергово. Пріоритет 7. Крок 7 плану `.ai/plane_last.md`. 0-RTT
 
-Відкрито. Кодер бере цей пункт. Пріоритети 8, 9, 10, 11 і 12 не є поточними. Пріоритети 2 і 6 не переробляються. Кроку 25 плану немає. Це не крок плану `.ai/plan_risk.md`.
+Відкрито. Повернено на доопрацювання: звіт `ZeroRtt` лежить у `transport_contract.rs`. Кодер бере цей пункт. Пріоритети 8, 9, 10, 11 і 12 не є поточними. Пріоритети 2 і 6 не переробляються. Кроку 25 плану немає. Це не крок плану `.ai/plan_risk.md`. Речення пріоритету 6 про те, що `ZeroRtt` лишається, описує стан до цього кроку.
 
 Норма — RFC 9001 (Using TLS to Secure QUIC). Ранні дані є відтворенням. Замок пріоритету 2 уже прийнятий: другий процес той самий ключ вдруге не виконує.
 
 Типовий профіль вмикає 0-RTT: `zero_rtt` стає `true`. Пишеться лише один унарний документ `"4.0"` з `options.idempotencyKey`, без `options.stream`, і не метод `rpc.negotiate`. `"2.0"` з `options` у early data не йде. Друге JSON-значення, кадр `WSU2` і потік до підтвердження рукостискання не пишуться. Якщо peer відхилив 0-RTT, той самий документ пишеться один раз після рукостискання, не двічі. `http3`, `ws-http3` і `ws-quic` байти застосунку до підтвердження не пишуть. Ключ ідемпотентності лишається `IdempotencyKey`. `connection_id` у ключ не входить. Обробник другого процесу не запускається. `multipath` лишається таким, яким його залишив пріоритет 6. `bbr` і `ack_frequency` лишаються `false`. Контролер лишається Cubic.
 
-Дозволені файли — `json-rpc-quic/src/profile.rs`, `json-rpc-quic/src/identity.rs`, `json-rpc-quic/src/client_trust.rs`, `json-rpc-quic/src/client/transports/quic.rs`, `json-rpc-quic/src/server/transports/quic.rs` і, якщо байт до підтвердження пишеться там, `json-rpc-quic/src/server/transports/http3.rs`. `json-rpc-server/src/idempotency.rs` і `json-rpc-server/src/lib.rs` не редагуються. Дайджест зміненого файлу оновлюється лише там, де замок його вже тримає: перелічені файли `json-rpc-quic`, крім `http3.rs` і `profile.rs`, у `tools/lock-06-quic-tls.py`; `profile.rs` також у замках 07, 08, 09 і 10; `server/transports/quic.rs` і `http3.rs` також у `tools/lock-15-events.py`. Інші рядки цих замків лишаються. `RFCS.md` не редагується.
+Порожній диф цього раунду правильний. `push_switch_gaps` кладе `QuicExtension::ZeroRtt`, коли `!profile.zero_rtt`. Після типового `true` звіт ендпоінта `ZeroRtt` не містить. `Multipath` лишається відсутнім: пріоритет 6 його вже зняв.
+
+Дозволені файли — `json-rpc-quic/src/profile.rs`, `json-rpc-quic/src/identity.rs`, `json-rpc-quic/src/client_trust.rs`, `json-rpc-quic/src/client/transports/quic.rs`, `json-rpc-quic/src/server/transports/quic.rs`, одне твердження в `json-rpc/tests/transport_contract.rs` і, якщо байт до підтвердження пишеться там, `json-rpc-quic/src/server/transports/http3.rs`. `json-rpc-runtime/src/listen.rs`, `json-rpc-server/src/idempotency.rs` і `json-rpc-server/src/lib.rs` не редагуються. Дайджест зміненого файлу оновлюється лише там, де замок його вже тримає: перелічені файли `json-rpc-quic`, крім `http3.rs` і `profile.rs`, у `tools/lock-06-quic-tls.py`; `profile.rs` також у замках 07, 08, 09 і 10; `server/transports/quic.rs` і `http3.rs` також у `tools/lock-15-events.py`. `transport_contract.rs` у замках немає. Інші рядки замків лишаються. `RFCS.md` не редагується.
+
+У `profile.rs` міняються очікування, які йдуть від `QuicProfile::default()` і зараз вимагають `ZeroRtt`. `default_profile_offers_version_2_and_the_nine_name_prefix`: `zero_rtt` є `true`, `ZeroRtt` у списку дірок немає, `Multipath` лишається відсутнім, `initial_max_path_id: Some(1)` лишається. `disabled_datagrams_and_grease_follow_the_prefix`, `bbr_true_names_bbr_in_the_report`, `ack_frequency_true_sets_the_config`, обидва тести `qlog` і `multipath_true_leaves_the_config` знімають `ZeroRtt` з очікуваного списку. `switches_off_follow_the_nine_name_prefix` явно ставить `zero_rtt: false`: `ZeroRtt` лишається.
+
+У `identity.rs` змінюється `default_profile_sets_early_data_limit_to_zero`. Типова межа стає `u32::MAX`. `early_data_limit(false)` лишається 0. Ім’я тесту можна змінити, щоб воно не казало, що типова межа нульова. Інші рядки файлу лишаються.
+
+У `client_trust.rs` змінюється лише твердження `ZeroRtt` у `empty_roots_empty_alpn_and_a_refused_profile_return_before_the_socket`. `ZeroRtt` у звіті типового ендпоінта відсутній. `Multipath` лишається відсутнім.
+
+`serve` у `server/transports/quic.rs` приймає ранні дані, бо типовий профіль їх увімкнув. `listen.rs` не редагується: він і далі кличе `serve`. Ендпоінт із `max_early_data_size` 0 ранні дані не приймає. `http3` пише запит після рукостискання.
+
+У `transport_contract.rs` змінюється лише твердження звіту ендпоінта в `quic_datagrams_disabled_still_echoes`: `ZeroRtt` відсутній. `Datagram` лишається. `Multipath` лишається відсутнім. `!attempted_early_data()` на першому польоті лишається. Echo лишається. `quic_rejected_early_data_is_one_repeated_document` не змінюється: відхилені ранні дані дають один документ, `streams_opened` лишається 1. Інші тести цього файлу не змінюються.
 
 Свідок. Дозволений документ з ключем може вийти до Finished. Той самий ключ у другому процесі не запускає обробник вдруге. Документ без ключа до Finished не пишеться. Peer, який відхилив 0-RTT, отримує той документ один раз після рукостискання.
 
