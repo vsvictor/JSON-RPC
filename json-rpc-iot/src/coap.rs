@@ -700,7 +700,7 @@ fn tcp_rejected() -> TransportError {
 
 /// One `coap+tcp` message. Len counts the body. The body is opaque, so a
 /// `0xff` inside it is not a payload marker. Nibble 15 is a 32-bit length.
-fn encode_coap_tcp(code: u8, token: &[u8], body: &[u8]) -> Result<Vec<u8>, TransportError> {
+pub(crate) fn encode_coap_tcp(code: u8, token: &[u8], body: &[u8]) -> Result<Vec<u8>, TransportError> {
     if token.len() > 8 {
         return Err(tcp_rejected());
     }
@@ -717,7 +717,7 @@ fn encode_coap_tcp(code: u8, token: &[u8], body: &[u8]) -> Result<Vec<u8>, Trans
 
 /// Code, token, and body. The body length is the number the prefix carried.
 /// A short prefix, a short body, an extra byte, or TKL above 8 is rejected.
-fn decode_coap_tcp(bytes: &[u8]) -> Result<(u8, Vec<u8>, Vec<u8>), TransportError> {
+pub(crate) fn decode_coap_tcp(bytes: &[u8]) -> Result<(u8, Vec<u8>, Vec<u8>), TransportError> {
     let Some((head, rest)) = bytes.split_first() else {
         return Err(tcp_rejected());
     };
@@ -785,6 +785,55 @@ fn tcp_body_len(nibble: u8, bytes: &[u8]) -> Result<(usize, &[u8]), TransportErr
         }
         _ => Err(tcp_rejected()),
     }
+}
+
+/// Total frame size once the length prefix is complete.
+///
+/// `Ok(None)` means the prefix itself has not arrived. The body may still
+/// be absent. TKL above 8 is rejected from the first byte.
+pub(crate) fn tcp_frame_len(bytes: &[u8]) -> Result<Option<usize>, TransportError> {
+    let Some((head, rest)) = bytes.split_first() else {
+        return Ok(None);
+    };
+    let tkl = usize::from(head & 0x0f);
+    if tkl > 8 {
+        return Err(tcp_rejected());
+    }
+    let (body_len, extra) = match head >> 4 {
+        nibble @ 0..=12 => (usize::from(nibble), 0_usize),
+        13 => {
+            let Some(byte) = rest.first() else {
+                return Ok(None);
+            };
+            (usize::from(*byte) + 13, 1)
+        }
+        14 => {
+            if rest.len() < 2 {
+                return Ok(None);
+            }
+            let extra = u16::from_be_bytes([rest[0], rest[1]]);
+            (usize::from(extra) + 269, 2)
+        }
+        15 => {
+            if rest.len() < 4 {
+                return Ok(None);
+            }
+            let extra = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let len = u64::from(extra)
+                .checked_add(65_805)
+                .ok_or_else(tcp_rejected)?;
+            let len = usize::try_from(len).map_err(|_| tcp_rejected())?;
+            (len, 4)
+        }
+        _ => return Err(tcp_rejected()),
+    };
+    let total = 1_usize
+        .checked_add(extra)
+        .and_then(|len| len.checked_add(1))
+        .and_then(|len| len.checked_add(tkl))
+        .and_then(|len| len.checked_add(body_len))
+        .ok_or_else(tcp_rejected)?;
+    Ok(Some(total))
 }
 
 #[cfg(test)]

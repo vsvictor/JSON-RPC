@@ -45,7 +45,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/Cargo.toml",
-        "5730378d9253eb371ce218d491712b61629cd588529cf8d90a092fc9046dc1fb",
+        "a11ed5496f97b75f1009798e5a357ffcf2a0ed24f20c527dd5d81cc1b2c3c220",
     ),
     (
         "json-rpc-server/src/lib.rs",

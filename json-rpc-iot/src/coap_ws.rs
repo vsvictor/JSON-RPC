@@ -5,6 +5,7 @@
 //! `00 e1` before any document. A binary frame is one CoAP message with
 //! Len = 0: no version, type, or message id. The JSON document is the CoAP
 //! payload. `WSU2` is rejected. Option 9 has no context on this socket.
+//! `coaps+ws` is this listener on TLS. The first CSM stays `00 e1`.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -26,6 +27,7 @@ use json_rpc_transport::{
     SessionObserver, SessionProtocol, TransportContext, TransportError,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -42,7 +44,7 @@ use tokio_tungstenite::{
     },
 };
 use crate::coap::{
-    BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, WireOptions,
+    Block, BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, WireOptions,
     decode as decode_udp, encode_with, split_body, TYPE_CON,
 };
 use crate::coap_udp::{
@@ -63,11 +65,26 @@ const OBSERVE_MASK: u32 = 0x00FF_FFFF;
 
 type Ws = WebSocketStream<TcpStream>;
 
-pub(crate) async fn read_frame(ws: &mut Ws) -> Option<Result<Message, tungstenite::Error>> {
+pub(crate) trait SocketIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T> SocketIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+pub(crate) async fn read_frame<S>(
+    ws: &mut WebSocketStream<S>,
+) -> Option<Result<Message, tungstenite::Error>>
+where
+    S: SocketIo,
+{
     std::future::poll_fn(|cx| Pin::new(&mut *ws).poll_next(cx)).await
 }
 
-pub(crate) async fn write_frame(ws: &mut Ws, message: Message) -> Result<(), tungstenite::Error> {
+pub(crate) async fn write_frame<S>(
+    ws: &mut WebSocketStream<S>,
+    message: Message,
+) -> Result<(), tungstenite::Error>
+where
+    S: SocketIo,
+{
     std::future::poll_fn(|cx| Pin::new(&mut *ws).poll_ready(cx)).await?;
     Pin::new(&mut *ws).start_send(message)?;
     std::future::poll_fn(|cx| Pin::new(&mut *ws).poll_flush(cx)).await
@@ -169,12 +186,19 @@ pub(crate) fn decode_message(bytes: &[u8]) -> Result<Packet, TransportError> {
     packet.ty = 0;
     packet.message_id = 0;
     packet.end_id = 0;
-    if packet.block1.as_ref().is_some_and(|block| block.szx == 7)
-        || packet.block2.as_ref().is_some_and(|block| block.szx == 7)
+    if bert_rejected(packet.block1.as_ref(), packet.payload.len())
+        || bert_rejected(packet.block2.as_ref(), packet.payload.len())
     {
-        return Err(TransportError::new("CoAP BERT is not accepted"));
+        return Err(TransportError::new(
+            "CoAP BERT non-final block is not a multiple of 1024",
+        ));
     }
     Ok(packet)
+}
+
+/// SZX 7 is BERT on this Len=0 frame. A non-final payload is a multiple of 1024.
+fn bert_rejected(block: Option<&Block>, payload_len: usize) -> bool {
+    block.is_some_and(|block| block.szx == 7 && block.more && payload_len % 1024 != 0)
 }
 
 fn len_rejected(bytes: &[u8]) -> bool {
@@ -182,10 +206,19 @@ fn len_rejected(bytes: &[u8]) -> bool {
 }
 
 fn signal_closes(code: u8) -> bool {
-    matches!(
-        code,
-        CODE_CSM | CODE_PING_SIGNAL | CODE_PONG_SIGNAL | CODE_RELEASE | CODE_ABORT
-    )
+    matches!(code, CODE_CSM | CODE_RELEASE | CODE_ABORT)
+}
+
+/// Token of a CoAP Ping, including a frame that also carries options.
+fn coap_ping_token(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 2 || bytes[0] >> 4 != 0 || bytes[1] != CODE_PING_SIGNAL {
+        return None;
+    }
+    let tkl = usize::from(bytes[0] & 0x0f);
+    if tkl > 8 || bytes.len() < 2 + tkl {
+        return None;
+    }
+    Some(bytes[2..2 + tkl].to_vec())
 }
 
 fn csm_message() -> Message {
@@ -198,31 +231,15 @@ fn encode_csm_max_message_size() -> Vec<u8> {
     vec![0x00, 0xE1, 0x22, 0x04, 0x80]
 }
 
-/// Reads that one option. Any other frame, including a leading zero or a
-/// non-zero Len nibble, is rejected. `decode_message` still skips option 2.
-fn decode_csm_max_message_size(bytes: &[u8]) -> Result<u16, TransportError> {
-    if bytes.len() < 2 || bytes[0] != 0x00 || bytes[1] != CODE_CSM {
-        return Err(TransportError::new("CoAP CSM option is rejected"));
+/// Reads one Max-Message-Size option. Length is 0..=4 with no leading zero.
+/// The base stays 1152, and this frame does not replace [`CSM`].
+fn decode_csm_max_message_size(bytes: &[u8]) -> Result<u32, TransportError> {
+    let rejected = || TransportError::new("CoAP CSM option is rejected");
+    let (token, options) = framed_options(bytes, CODE_CSM).map_err(|_| rejected())?;
+    if !token.is_empty() || options.len() != 1 || options[0].0 != 2 {
+        return Err(rejected());
     }
-    let mut rest = &bytes[2..];
-    if rest.is_empty() || rest[0] == 0xff {
-        return Err(TransportError::new("CoAP CSM option is rejected"));
-    }
-    let header = rest[0];
-    rest = &rest[1..];
-    let (delta, next) = csm_nibble(rest, header >> 4)?;
-    let (length, value) = csm_nibble(next, header & 0x0f)?;
-    if delta != 2 || value.len() != usize::from(length) {
-        return Err(TransportError::new("CoAP CSM option is rejected"));
-    }
-    if value.len() != 2 || value[0] == 0 {
-        return Err(TransportError::new("CoAP CSM option is rejected"));
-    }
-    let size = u16::from_be_bytes([value[0], value[1]]);
-    if size != 1152 {
-        return Err(TransportError::new("CoAP CSM option is rejected"));
-    }
-    Ok(size)
+    uint_option(&options[0].1, 4).map_err(|_| rejected())
 }
 
 fn csm_nibble<'a>(bytes: &'a [u8], nibble: u8) -> Result<(u16, &'a [u8]), TransportError> {
@@ -242,6 +259,210 @@ fn csm_nibble<'a>(bytes: &'a [u8], nibble: u8) -> Result<(u16, &'a [u8]), Transp
         }
         _ => Err(rejected()),
     }
+}
+
+fn option_rejected() -> TransportError {
+    TransportError::new("CoAP signal option is rejected")
+}
+
+fn minimal_uint(value: u32) -> Vec<u8> {
+    if value == 0 {
+        return Vec::new();
+    }
+    let bytes = value.to_be_bytes();
+    let start = bytes.iter().position(|byte| *byte != 0).unwrap_or(0);
+    bytes[start..].to_vec()
+}
+
+fn uint_option(value: &[u8], max_len: usize) -> Result<u32, TransportError> {
+    if value.len() > max_len || value.first() == Some(&0) {
+        return Err(option_rejected());
+    }
+    let mut out = 0_u32;
+    for byte in value {
+        out = (out << 8) | u32::from(*byte);
+    }
+    Ok(out)
+}
+
+fn option_nibble(value: u16) -> Result<(u8, Vec<u8>), TransportError> {
+    if value < 13 {
+        Ok((value as u8, Vec::new()))
+    } else if value < 269 {
+        Ok((13, vec![(value - 13) as u8]))
+    } else {
+        Ok((14, (value - 269).to_be_bytes().to_vec()))
+    }
+}
+
+fn push_option(out: &mut Vec<u8>, delta: u16, value: &[u8]) -> Result<(), TransportError> {
+    let length = u16::try_from(value.len()).map_err(|_| option_rejected())?;
+    let (delta_nibble, delta_ext) = option_nibble(delta)?;
+    let (len_nibble, len_ext) = option_nibble(length)?;
+    out.push((delta_nibble << 4) | len_nibble);
+    out.extend_from_slice(&delta_ext);
+    out.extend_from_slice(&len_ext);
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+/// Signaling options use their own numbers. They do not go through the UDP parser.
+fn encode_signal_options(
+    code: u8,
+    token: &[u8],
+    options: &[(u16, &[u8])],
+) -> Result<Vec<u8>, TransportError> {
+    if !matches!(
+        code,
+        CODE_CSM | CODE_PING_SIGNAL | CODE_PONG_SIGNAL | CODE_RELEASE | CODE_ABORT
+    ) {
+        return Err(option_rejected());
+    }
+    if token.len() > 8 {
+        return Err(option_rejected());
+    }
+    let mut out = Vec::with_capacity(2 + token.len());
+    out.push(u8::try_from(token.len()).expect("a token of at most 8 bytes fits in u8"));
+    out.push(code);
+    out.extend_from_slice(token);
+    let mut prev = 0_u16;
+    for (number, value) in options {
+        if *number < prev {
+            return Err(option_rejected());
+        }
+        let delta = number - prev;
+        prev = *number;
+        push_option(&mut out, delta, value)?;
+    }
+    if out.len() > MAX_PACKET {
+        return Err(TransportError::new(format!(
+            "CoAP packet exceeds {MAX_PACKET} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+fn framed_options(bytes: &[u8], code: u8) -> Result<(Vec<u8>, Vec<(u16, Vec<u8>)>), TransportError> {
+    if bytes.len() < 2 || bytes[0] >> 4 != 0 || bytes[1] != code {
+        return Err(option_rejected());
+    }
+    let tkl = usize::from(bytes[0] & 0x0f);
+    if tkl > 8 || bytes.len() < 2 + tkl {
+        return Err(option_rejected());
+    }
+    let token = bytes[2..2 + tkl].to_vec();
+    let mut rest = &bytes[2 + tkl..];
+    let mut prev = 0_u16;
+    let mut options = Vec::new();
+    while !rest.is_empty() {
+        if rest[0] == 0xff {
+            return Err(option_rejected());
+        }
+        let header = rest[0];
+        rest = &rest[1..];
+        let (delta, next) = csm_nibble(rest, header >> 4).map_err(|_| option_rejected())?;
+        let (length, next) = csm_nibble(next, header & 0x0f).map_err(|_| option_rejected())?;
+        let length = usize::from(length);
+        if next.len() < length {
+            return Err(option_rejected());
+        }
+        let number = prev.checked_add(delta).ok_or_else(option_rejected)?;
+        prev = number;
+        options.push((number, next[..length].to_vec()));
+        rest = &next[length..];
+    }
+    Ok((token, options))
+}
+
+fn one_option<'a>(
+    options: &'a [(u16, Vec<u8>)],
+    number: u16,
+) -> Result<&'a [u8], TransportError> {
+    if options.len() != 1 || options[0].0 != number {
+        return Err(option_rejected());
+    }
+    Ok(&options[0].1)
+}
+
+fn encode_csm_max_message_size_value(size: u32) -> Result<Vec<u8>, TransportError> {
+    let bytes = minimal_uint(size);
+    encode_signal_options(CODE_CSM, &[], &[(2, bytes.as_slice())])
+}
+
+fn encode_block_wise_transfer() -> Result<Vec<u8>, TransportError> {
+    encode_signal_options(CODE_CSM, &[], &[(4, &[])])
+}
+
+fn decode_block_wise_transfer(bytes: &[u8]) -> Result<(), TransportError> {
+    let (_token, options) = framed_options(bytes, CODE_CSM)?;
+    if !one_option(&options, 4)?.is_empty() {
+        return Err(option_rejected());
+    }
+    Ok(())
+}
+
+fn encode_custody(code: u8, token: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if !matches!(code, CODE_PING_SIGNAL | CODE_PONG_SIGNAL) {
+        return Err(option_rejected());
+    }
+    encode_signal_options(code, token, &[(2, &[])])
+}
+
+fn decode_custody(bytes: &[u8]) -> Result<(u8, Vec<u8>), TransportError> {
+    if bytes.len() < 2 {
+        return Err(option_rejected());
+    }
+    let code = bytes[1];
+    if !matches!(code, CODE_PING_SIGNAL | CODE_PONG_SIGNAL) {
+        return Err(option_rejected());
+    }
+    let (token, options) = framed_options(bytes, code)?;
+    if !one_option(&options, 2)?.is_empty() {
+        return Err(option_rejected());
+    }
+    Ok((code, token))
+}
+
+fn encode_alternative_address(token: &[u8], authority: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if authority.is_empty() || authority.len() > 255 {
+        return Err(option_rejected());
+    }
+    encode_signal_options(CODE_RELEASE, token, &[(2, authority)])
+}
+
+fn decode_alternative_address(bytes: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let (_token, options) = framed_options(bytes, CODE_RELEASE)?;
+    let value = one_option(&options, 2)?;
+    if value.is_empty() || value.len() > 255 {
+        return Err(option_rejected());
+    }
+    Ok(value.to_vec())
+}
+
+fn encode_hold_off(token: &[u8], seconds: u32) -> Result<Vec<u8>, TransportError> {
+    let bytes = minimal_uint(seconds);
+    if bytes.len() > 3 {
+        return Err(option_rejected());
+    }
+    encode_signal_options(CODE_RELEASE, token, &[(4, bytes.as_slice())])
+}
+
+fn decode_hold_off(bytes: &[u8]) -> Result<u32, TransportError> {
+    let (_token, options) = framed_options(bytes, CODE_RELEASE)?;
+    uint_option(one_option(&options, 4)?, 3)
+}
+
+fn encode_bad_csm_option(token: &[u8], option: u32) -> Result<Vec<u8>, TransportError> {
+    let bytes = minimal_uint(option);
+    if bytes.len() > 2 {
+        return Err(option_rejected());
+    }
+    encode_signal_options(CODE_ABORT, token, &[(2, bytes.as_slice())])
+}
+
+fn decode_bad_csm_option(bytes: &[u8]) -> Result<u32, TransportError> {
+    let (_token, options) = framed_options(bytes, CODE_ABORT)?;
+    uint_option(one_option(&options, 2)?, 2)
 }
 
 fn signal_code(code: u8) -> bool {
@@ -517,12 +738,24 @@ async fn client_loop(
                     break;
                 }
             }
-            Tick::Socket(Some(Ok(message))) => {
-                if handle_client_message(&mut state, &observer, message).await {
+            Tick::Socket(Some(Ok(message))) => match handle_client_message(&mut state, &observer, message).await
+            {
+                ClientAction::Close => {
                     state.fail_all();
                     break;
                 }
-            }
+                ClientAction::Stay => {}
+                ClientAction::Pong(token) => {
+                    let Ok(pong) = encode_signal(CODE_PONG_SIGNAL, &token) else {
+                        state.fail_all();
+                        break;
+                    };
+                    if write_frame(&mut ws, Message::binary(pong)).await.is_err() {
+                        state.fail_all();
+                        break;
+                    }
+                }
+            },
         }
     }
 }
@@ -587,31 +820,40 @@ async fn write_request(
     Ok(token)
 }
 
-/// `true` closes the socket.
+enum ClientAction {
+    Stay,
+    Close,
+    Pong(Vec<u8>),
+}
+
+/// `Close` ends the socket. A CoAP Ping asks the caller to write a Pong.
 async fn handle_client_message(
     state: &mut ClientState,
     observer: &Mutex<Option<SessionObserver>>,
     message: Message,
-) -> bool {
+) -> ClientAction {
     let bytes = match message {
-        Message::Ping(_) | Message::Pong(_) => return false,
+        Message::Ping(_) | Message::Pong(_) => return ClientAction::Stay,
         Message::Binary(bytes) => bytes,
-        Message::Text(_) | Message::Close(_) | Message::Frame(_) => return true,
+        Message::Text(_) | Message::Close(_) | Message::Frame(_) => return ClientAction::Close,
     };
     if len_rejected(&bytes) {
-        return true;
+        return ClientAction::Close;
+    }
+    if let Some(token) = coap_ping_token(&bytes) {
+        return ClientAction::Pong(token);
     }
     let Ok(mut packet) = decode_message(&bytes) else {
-        return false;
+        return ClientAction::Stay;
     };
     if signal_closes(packet.code) {
-        return true;
+        return ClientAction::Close;
     }
     if packet.code == CODE_EMPTY {
         if let Some(done) = state.unary.remove(&packet.token) {
             let _ = done.send(Ok(None));
         }
-        return false;
+        return ClientAction::Stay;
     }
     if let Some(block) = packet.block2.clone() {
         let token = packet.token.clone();
@@ -620,14 +862,14 @@ async fn handle_client_message(
             assembly.push(&block, packet.payload.clone())
         };
         let Some(joined) = joined else {
-            return false;
+            return ClientAction::Stay;
         };
         state.blocks.remove(&token);
         packet.payload = joined;
         packet.block2 = None;
     }
     if packet.payload.starts_with(b"WSU2") {
-        return false;
+        return ClientAction::Stay;
     }
     if let Some(done) = state.unary.remove(&packet.token) {
         if packet.code != CODE_CONTENT {
@@ -642,7 +884,7 @@ async fn handle_client_message(
         } else {
             let _ = done.send(Ok(Some(Bytes::from(packet.payload))));
         }
-        return false;
+        return ClientAction::Stay;
     }
     if packet.code == CODE_CONTENT
         && let Some(tx) = state.streams.get(&packet.token).cloned()
@@ -650,7 +892,7 @@ async fn handle_client_message(
         if tx.send(Ok(Bytes::from(packet.payload))).await.is_err() {
             state.streams.remove(&packet.token);
         }
-        return false;
+        return ClientAction::Stay;
     }
     if packet.code == CODE_CONTENT && json_lacks_id(&packet.payload) {
         let document = Bytes::from(packet.payload);
@@ -670,7 +912,7 @@ async fn handle_client_message(
             }
         }
     }
-    false
+    ClientAction::Stay
 }
 
 /// Accept `ws-coap` until [`RunningCoap::shutdown`].
@@ -708,6 +950,61 @@ where
             children.push(tokio::spawn(async move {
                 let Ok(ws) =
                     accept_hdr_async_with_config(stream, accept_coap, Some(ws_config())).await
+                else {
+                    return;
+                };
+                session(ws, peer, protocol, stop, echo).await;
+            }));
+        }
+        for child in children {
+            child.abort();
+        }
+    });
+    Ok(RunningCoap::from_parts(local_addr, stop, task, echo))
+}
+
+/// Accept `coaps+ws` until [`RunningCoap::shutdown`].
+///
+/// TLS carries the same WebSocket handshake. ALPN `coap` is not used here.
+///
+/// # Errors
+///
+/// Returns the bind error or a certificate error.
+pub async fn serve_coaps_ws<P>(
+    address: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    let server_config = crate::coap_tcp::server_config(false)?;
+    let listener = TcpListener::bind(address).await.map_err(failed)?;
+    let local_addr = listener.local_addr().map_err(failed)?;
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
+    let echo = Arc::new(Mutex::new(EchoSlot::default()));
+    let task_echo = Arc::clone(&echo);
+    let task = tokio::spawn(async move {
+        let mut children = Vec::new();
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = task_stop.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((tcp, peer)) = accepted else {
+                break;
+            };
+            let protocol = Arc::clone(&protocol);
+            let stop = task_stop.clone();
+            let echo = Arc::clone(&task_echo);
+            let server_config = Arc::clone(&server_config);
+            children.push(tokio::spawn(async move {
+                let Ok(tls) = crate::coap_tcp::TlsStream::server(tcp, server_config) else {
+                    return;
+                };
+                let Ok(ws) =
+                    accept_hdr_async_with_config(tls, accept_coap, Some(ws_config())).await
                 else {
                     return;
                 };
@@ -784,14 +1081,15 @@ impl<P: JsonRpcProtocol> Drop for SessionEnd<'_, P> {
     }
 }
 
-async fn session<P>(
-    mut ws: Ws,
+async fn session<P, S>(
+    mut ws: WebSocketStream<S>,
     peer: SocketAddr,
     protocol: Arc<P>,
     stop: CancellationToken,
     echo: Arc<Mutex<EchoSlot>>,
 ) where
     P: JsonRpcProtocol + SessionProtocol,
+    S: SocketIo,
 {
     if write_frame(&mut ws, csm_message()).await.is_err() {
         return;
@@ -841,7 +1139,17 @@ async fn session<P>(
                     Message::Ping(_) | Message::Pong(_) => Flow::Idle,
                     Message::Text(_) | Message::Close(_) | Message::Frame(_) => Flow::Close,
                     Message::Binary(bytes) => {
-                        post_flow(&bytes, &mut inbox, &mut book, &echo)
+                        if let Some(token) = coap_ping_token(&bytes) {
+                            let Ok(pong) = encode_signal(CODE_PONG_SIGNAL, &token) else {
+                                break;
+                            };
+                            if write_frame(&mut ws, Message::binary(pong)).await.is_err() {
+                                break;
+                            }
+                            Flow::Idle
+                        } else {
+                            post_flow(&bytes, &mut inbox, &mut book, &echo)
+                        }
                     }
                 };
                 match flow {
@@ -884,7 +1192,10 @@ async fn session<P>(
     }
 }
 
-async fn read_peer_csm(ws: &mut Ws, stop: &CancellationToken) -> bool {
+async fn read_peer_csm<S>(ws: &mut WebSocketStream<S>, stop: &CancellationToken) -> bool
+where
+    S: SocketIo,
+{
     loop {
         let message = tokio::select! {
             biased;
@@ -943,8 +1254,8 @@ fn post_flow(
     }
 }
 
-async fn reply_unary<P>(
-    ws: &mut Ws,
+async fn reply_unary<P, S>(
+    ws: &mut WebSocketStream<S>,
     protocol: &P,
     context: &TransportContext,
     packet: &Packet,
@@ -953,6 +1264,7 @@ async fn reply_unary<P>(
     echo: &Mutex<EchoSlot>,
 ) where
     P: JsonRpcProtocol,
+    S: SocketIo,
 {
     match protocol
         .handle_message_with_context(document, context)
@@ -971,13 +1283,16 @@ async fn reply_unary<P>(
     }
 }
 
-async fn send_content(
-    ws: &mut Ws,
+async fn send_content<S>(
+    ws: &mut WebSocketStream<S>,
     token: &[u8],
     frame: &[u8],
     observe: Option<u32>,
     echo: &Mutex<EchoSlot>,
-) -> bool {
+) -> bool
+where
+    S: SocketIo,
+{
     if frame.len() > MAX_MESSAGE_BYTES {
         return false;
     }
@@ -999,12 +1314,15 @@ async fn send_content(
     true
 }
 
-async fn send_notify(
-    ws: &mut Ws,
+async fn send_notify<S>(
+    ws: &mut WebSocketStream<S>,
     targets: &[(Vec<u8>, Option<u32>)],
     document: &[u8],
     echo: &Mutex<EchoSlot>,
-) -> bool {
+) -> bool
+where
+    S: SocketIo,
+{
     if document.len() > MAX_MESSAGE_BYTES || targets.is_empty() {
         return true;
     }
@@ -1030,8 +1348,8 @@ async fn send_notify(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn drive_stream<P>(
-    ws: &mut Ws,
+async fn drive_stream<P, S>(
+    ws: &mut WebSocketStream<S>,
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
     protocol: &P,
     context: &TransportContext,
@@ -1045,6 +1363,7 @@ async fn drive_stream<P>(
 ) -> bool
 where
     P: SessionProtocol,
+    S: SocketIo,
 {
     let (egress, mut frames) = Egress::channel(STREAM_BUFFER);
     let handling = protocol.on_message(&document, &egress, context);
@@ -1113,10 +1432,21 @@ where
             }
             Tick::Socket(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {}
             Tick::Socket(Some(Ok(Message::Binary(bytes)))) => {
-                if len_rejected(&bytes) || decode_message(&bytes).is_ok_and(|packet| signal_closes(packet.code))
+                if len_rejected(&bytes)
+                    || decode_message(&bytes).is_ok_and(|packet| signal_closes(packet.code))
                 {
                     egress.cancel();
                     return false;
+                }
+                if let Some(token) = coap_ping_token(&bytes) {
+                    let Ok(pong) = encode_signal(CODE_PONG_SIGNAL, &token) else {
+                        egress.cancel();
+                        return false;
+                    };
+                    if write_frame(ws, Message::binary(pong)).await.is_err() {
+                        egress.cancel();
+                        return false;
+                    }
                 }
             }
             Tick::Note(Some(document)) => {
@@ -1157,17 +1487,18 @@ mod tests {
         Egress, JsonRpcProtocol, ProtocolFuture, SessionFuture, SessionProtocol, TransportContext,
     };
     use tokio::{
+        io::{AsyncRead, AsyncWrite},
         net::{TcpListener, TcpStream},
         sync::mpsc,
         time::timeout,
     };
     use tokio_tungstenite::{
-        client_async_with_config,
+        WebSocketStream, client_async_with_config,
         tungstenite::{client::ClientRequestBuilder, http::header, Message},
     };
 
     use super::{accept_coap, csm_message, CSM, *};
-    use crate::coap::{CODE_CONTENT, CODE_POST, MAX_PACKET, WireOptions};
+    use crate::coap::{Block, CODE_CONTENT, CODE_POST, MAX_PACKET, WireOptions};
     use crate::coap_udp::document_options;
 
     struct Counted {
@@ -1257,7 +1588,10 @@ mod tests {
         ws
     }
 
-    async fn next_binary(ws: &mut Ws) -> Vec<u8> {
+    async fn next_binary<S>(ws: &mut WebSocketStream<S>) -> Vec<u8>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let deadline = timeout(Duration::from_secs(2), async {
             loop {
                 match read_frame(ws).await {
@@ -1270,7 +1604,10 @@ mod tests {
         deadline.await.unwrap()
     }
 
-    async fn exchange_csm(ws: &mut Ws) {
+    async fn exchange_csm<S>(ws: &mut WebSocketStream<S>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let first = next_binary(ws).await;
         assert_eq!(first, CSM);
         write_frame(ws, csm_message()).await.unwrap();
@@ -1549,7 +1886,10 @@ mod tests {
         assert!(decode_csm_max_message_size(&[0x00, 0xE1]).is_err());
         assert!(decode_csm_max_message_size(&[0x00, 0xE1, 0x23, 0x00, 0x04, 0x80]).is_err());
         assert!(decode_csm_max_message_size(&[0x30, 0xE1, 0x22, 0x04, 0x80]).is_err());
-        assert!(decode_csm_max_message_size(&[0x00, 0xE1, 0x22, 0x04, 0x81]).is_err());
+        assert_eq!(
+            decode_csm_max_message_size(&[0x00, 0xE1, 0x22, 0x04, 0x81]).unwrap(),
+            1153
+        );
         let skipped = decode_message(&csm).unwrap();
         assert_eq!(skipped.code, 0xE1);
         assert!(skipped.payload.is_empty());
@@ -1581,5 +1921,216 @@ mod tests {
         ] {
             assert!(decode_signal(frame).is_err());
         }
+    }
+
+    #[test]
+    fn ws_coap_max_message_size_other_than_the_base() {
+        assert_eq!(MAX_PACKET, 1152);
+        assert_eq!(CSM, [0x00, 0xE1]);
+        let other = encode_csm_max_message_size_value(512).unwrap();
+        assert_eq!(other, [0x00, 0xE1, 0x22, 0x02, 0x00]);
+        assert_ne!(other, CSM.to_vec());
+        assert_ne!(other, encode_csm_max_message_size());
+        assert_eq!(decode_csm_max_message_size(&other).unwrap(), 512);
+        assert_eq!(
+            decode_csm_max_message_size(&[0x00, 0xE1, 0x22, 0x04, 0x81]).unwrap(),
+            1153
+        );
+        assert_eq!(decode_csm_max_message_size(&[0x00, 0xE1, 0x20]).unwrap(), 0);
+        assert!(
+            decode_csm_max_message_size(&[0x00, 0xE1, 0x25, 0x01, 0x00, 0x00, 0x00, 0x01])
+                .is_err()
+        );
+        println!("witness max-message-size: 512 and 1153");
+    }
+
+    #[test]
+    fn ws_coap_block_wise_transfer_is_empty() {
+        let frame = encode_block_wise_transfer().unwrap();
+        assert_eq!(frame, [0x00, 0xE1, 0x40]);
+        assert_ne!(frame, CSM.to_vec());
+        decode_block_wise_transfer(&frame).unwrap();
+        assert!(decode_block_wise_transfer(&[0x00, 0xE1, 0x41, 0x00]).is_err());
+        println!("witness block-wise-transfer: 00 e1 40");
+    }
+
+    #[test]
+    fn ws_coap_custody_is_an_empty_option() {
+        let ping = encode_custody(0xE2, &[]).unwrap();
+        assert_eq!(ping, [0x00, 0xE2, 0x20]);
+        assert_eq!(decode_custody(&ping).unwrap(), (0xE2, Vec::<u8>::new()));
+        let pong = encode_custody(0xE3, &[0x42]).unwrap();
+        assert_eq!(pong, [0x01, 0xE3, 0x42, 0x20]);
+        assert_eq!(decode_custody(&pong).unwrap(), (0xE3, vec![0x42]));
+        assert!(decode_custody(&[0x00, 0xE2, 0x21, 0x00]).is_err());
+        assert!(encode_custody(0xE1, &[]).is_err());
+        println!("witness custody: 00 e2 20");
+    }
+
+    #[test]
+    fn ws_coap_alternative_address_is_an_authority() {
+        let authority = b"127.0.0.1:9";
+        let frame = encode_alternative_address(&[], authority).unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x00, 0xE4, 0x2B, b'1', b'2', b'7', b'.', b'0', b'.', b'0', b'.', b'1', b':', b'9'
+            ]
+        );
+        assert_eq!(decode_alternative_address(&frame).unwrap(), authority);
+        assert!(encode_alternative_address(&[], b"").is_err());
+        assert!(decode_alternative_address(&[0x00, 0xE4, 0x20]).is_err());
+        assert!(encode_alternative_address(&[], &[b'a'; 256]).is_err());
+        assert!(encode_alternative_address(&[], &[b'a'; 255]).is_ok());
+        println!("witness alternative-address: 127.0.0.1:9");
+    }
+
+    #[test]
+    fn ws_coap_hold_off_is_seconds() {
+        let frame = encode_hold_off(&[], 30).unwrap();
+        assert_eq!(frame, [0x00, 0xE4, 0x41, 0x1E]);
+        assert_eq!(decode_hold_off(&frame).unwrap(), 30);
+        assert!(decode_hold_off(&[0x00, 0xE4, 0x44, 0x01, 0x00, 0x00, 0x00]).is_err());
+        println!("witness hold-off: 30");
+    }
+
+    #[test]
+    fn ws_coap_bad_csm_option_names_option_4() {
+        let frame = encode_bad_csm_option(&[], 4).unwrap();
+        assert_eq!(frame, [0x00, 0xE5, 0x21, 0x04]);
+        assert_eq!(decode_bad_csm_option(&frame).unwrap(), 4);
+        assert!(decode_bad_csm_option(&[0x00, 0xE5, 0x23, 0x01, 0x00, 0x00]).is_err());
+        println!("witness bad-csm-option: 4");
+    }
+
+    #[tokio::test]
+    async fn ws_coap_ping_is_answered_with_the_same_token() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_ws_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut ws = raw_client(server.local_addr()).await;
+        exchange_csm(&mut ws).await;
+        let ping = encode_signal(0xE2, &[0x42]).unwrap();
+        assert_eq!(ping, [0x01, 0xE2, 0x42]);
+        write_frame(&mut ws, Message::binary(ping)).await.unwrap();
+        let pong = next_binary(&mut ws).await;
+        assert_eq!(pong, [0x01, 0xE3, 0x42]);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        let body = br#"{"method":"rpc"}"#;
+        let post = encode_message(CODE_POST, &[0x11], &document_options(body), body).unwrap();
+        write_frame(&mut ws, Message::binary(post)).await.unwrap();
+        let reply = next_binary(&mut ws).await;
+        content_is_json(&reply, &[0x11], body);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        println!("witness pong: 01 e3 42");
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn ws_coap_bert_szx_7_keeps_a_non_final_multiple_of_1024() {
+        let final_block = encode_message(
+            CODE_CONTENT,
+            &[],
+            &WireOptions {
+                block2: Some(Block {
+                    num: 0,
+                    more: false,
+                    szx: 7,
+                }),
+                ..WireOptions::default()
+            },
+            &[0x61; 4],
+        )
+        .unwrap();
+        let packet = decode_message(&final_block).unwrap();
+        let block = packet.block2.clone().unwrap();
+        assert_eq!(block.szx, 7);
+        assert!(!block.more);
+        assert_eq!(packet.payload, [0x61; 4]);
+
+        let short = encode_message(
+            CODE_CONTENT,
+            &[],
+            &WireOptions {
+                block2: Some(Block {
+                    num: 0,
+                    more: true,
+                    szx: 7,
+                }),
+                ..WireOptions::default()
+            },
+            &[0x62; 100],
+        )
+        .unwrap();
+        assert!(decode_message(&short).is_err());
+
+        let wide = encode_message(
+            CODE_CONTENT,
+            &[0x01],
+            &WireOptions {
+                block1: Some(Block {
+                    num: 1,
+                    more: true,
+                    szx: 7,
+                }),
+                ..WireOptions::default()
+            },
+            &[0x63; 1024],
+        )
+        .unwrap();
+        assert!(wide.len() <= MAX_PACKET);
+        let packet = decode_message(&wide).unwrap();
+        let block = packet.block1.unwrap();
+        assert_eq!(block.szx, 7);
+        assert!(block.more);
+        assert_eq!(block.num, 1);
+        assert_eq!(packet.payload.len(), 1024);
+        println!("witness bert: final 4, non-final 1024, short rejected");
+    }
+
+    #[tokio::test]
+    async fn ws_coap_coaps_listener_first_frame_is_csm() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coaps_ws(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+        let config = crate::coap_tcp::client_config(false).unwrap();
+        let mut tls = crate::coap_tcp::TlsStream::client(tcp, config).unwrap();
+        timeout(Duration::from_secs(2), tls.finish_handshake())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tls.alpn().is_none());
+        let uri = format!("ws://{}/.well-known/coap", server.local_addr())
+            .parse()
+            .unwrap();
+        let request = ClientRequestBuilder::new(uri).with_sub_protocol("coap");
+        let (mut ws, response) =
+            client_async_with_config(request, tls, Some(ws_config()))
+                .await
+                .unwrap();
+        let selected = response
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(selected, "coap");
+        exchange_csm(&mut ws).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        println!("witness coaps+ws: csm 00 e1");
+        server.shutdown().await;
     }
 }

@@ -27,7 +27,9 @@
 //! variants carry one `WSU2`
 //! frame in the broker body. `coap` is ordered UDP: a stream keeps one token,
 //! and later frames are confirmable. `ws-coap` is one WebSocket binary frame
-//! per CoAP message. `WSU2` is private to this crate.
+//! per CoAP message. `coap+tcp` and `coaps+tcp` exchange CSM `00 e1`, then one
+//! length-prefixed message. `coaps+ws` is that WebSocket on TLS. `WSU2` is
+//! private to this crate.
 //!
 //! [`CoapDtlsSession`] stays off `serve_coap` and `serve_ws_coap`. It runs
 //! the `dtls` crate over UDP. The bytes after the handshake are a datagram
@@ -36,6 +38,7 @@
 mod broker_server;
 mod coap;
 mod coap_dtls;
+mod coap_tcp;
 mod coap_udp;
 mod coap_ws;
 mod oscore;
@@ -66,10 +69,11 @@ pub use amqp1::{
 };
 pub use broker_server::{RunningBroker, serve_amqp, serve_mqtt};
 pub use coap_dtls::CoapDtlsSession;
+pub use coap_tcp::{serve_coap_tcp, serve_coaps_tcp};
 pub use coap_udp::{
     CoapClientTransport, OscoreContext, RunningCoap, serve_coap, serve_coap_oscore,
 };
-pub use coap_ws::{WebSocketCoapClientTransport, serve_ws_coap};
+pub use coap_ws::{WebSocketCoapClientTransport, serve_coaps_ws, serve_ws_coap};
 pub use mqtt::{
     MqttClientTransport, MqttConfig, MqttConnectVersion, MqttSessionTable,
     WebSocketMqttClientTransport, decode_auth_frame, decode_connack_v5, decode_subscribe_frame,

@@ -25,7 +25,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/Cargo.toml",
-        "5730378d9253eb371ce218d491712b61629cd588529cf8d90a092fc9046dc1fb",
+        "a11ed5496f97b75f1009798e5a357ffcf2a0ed24f20c527dd5d81cc1b2c3c220",
     ),
     (
         "json-rpc-runtime/src/listen.rs",
@@ -49,7 +49,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/src/lib.rs",
-        "cf272d4d7c4270494ef5148aeaada5fd9054038fbda860e124e171e27db937fb",
+        "6d33dd615ee40517007878e995831634b5da25efb1f618083d36e617e8c0d7c0",
     ),
     (
         "json-rpc-iot/tests/brokers/compose.yaml",
