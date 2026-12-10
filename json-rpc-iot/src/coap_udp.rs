@@ -3,7 +3,11 @@
 //! Observe, Uri-Path, Content-Format, Block1, Block2, Echo, and Request-Tag
 //! sit on the CoAP header. Echo is one value for the whole socket: the first
 //! frame of a Content response carries it while it is set, and a later Block2
-//! frame of that response does not. Request-Tag stays inside one token's
+//! frame of that response does not. An OSCORE socket also generates one inner
+//! Echo and places those bytes in the first plaintext. A plaintext Echo is
+//! accepted only when it is that value. A second unprotected request that
+//! reuses a token is dropped. Chunks of one Block1, and a live observation's
+//! register or cancel, keep the token. Request-Tag stays inside one token's
 //! Block1 assembly and is not a second key. A unary call is one confirmable
 //! POST and one piggybacked Content (or an empty acknowledgement). A body that
 //! does not fit in 1152 bytes is split into Block1 or Block2 and joined before
@@ -28,7 +32,7 @@
 //! acknowledgement or an empty Reset. The listener does not send Reset.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -105,6 +109,8 @@ pub struct RunningCoap {
 pub(crate) struct EchoSlot {
     issued: Option<Vec<u8>>,
     fresh: Option<bool>,
+    /// Bytes this OSCORE socket generated. `serve_coap` leaves this empty.
+    inner: Option<Vec<u8>>,
 }
 
 impl RunningCoap {
@@ -1144,7 +1150,11 @@ where
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
     let sessions = SessionSet::new();
-    let echo = Arc::new(Mutex::new(EchoSlot::default()));
+    let mut echo_slot = EchoSlot::default();
+    if oscore.is_some() {
+        echo_slot.inner = Some(fresh_inner_echo()?);
+    }
+    let echo = Arc::new(Mutex::new(echo_slot));
     let task_echo = Arc::clone(&echo);
     let task_oscore = oscore.map(|context| Arc::new(Mutex::new(context)));
     let task = tokio::spawn(async move {
@@ -1175,6 +1185,7 @@ where
     let mut buffer = vec![0_u8; 65_535];
     let mut cache = Cache::default();
     let mut inbox: HashMap<AssemblyKey, BlockAssembly> = HashMap::new();
+    let mut used_tokens: HashSet<Vec<u8>> = HashSet::new();
     let mut outer: HashMap<(AssemblyKey, Vec<u8>), BlockAssembly> = HashMap::new();
     let mut peers = PeerGuard {
         protocol,
@@ -1211,6 +1222,7 @@ where
             }
             continue;
         }
+        let inner = issued_inner(&echo);
         if let Some(ctx) = &oscore {
             // Outer Block1 with szx 6 is one ciphertext. Join it before AEAD.
             // Another szx and Block2 fall through and are dropped.
@@ -1218,9 +1230,9 @@ where
                 && packet.block2.is_none()
                 && packet.block1.as_ref().is_some_and(|block| block.szx == 6)
             {
-                join_outer_ciphertext(&mut outer, ctx, &packet)
+                join_outer_ciphertext(&mut outer, ctx, &packet, &inner)
             } else {
-                open_oscore(ctx, &packet)
+                open_oscore(ctx, &packet, &inner)
             };
             let Some(opened) = opened else {
                 continue;
@@ -1230,6 +1242,19 @@ where
             continue;
         }
         if packet.code != CODE_POST {
+            continue;
+        }
+        // A live observation's register or cancel is that token's exchange.
+        // The lock is dropped before the handler and before any await.
+        let live_observe = packet.observe.is_some_and(|value| {
+            (value == OBSERVE_REGISTER || value == OBSERVE_CANCEL)
+                && peers
+                    .observe_of(peer)
+                    .is_some_and(|state| token_is_observed(&state, &packet.token))
+        });
+        if oscore.is_none()
+            && reject_unprotected_token(&inbox, &packet, &mut used_tokens, live_observe)
+        {
             continue;
         }
         // Counted before Block1 assembly. A repeated message id already
@@ -1341,6 +1366,51 @@ pub(crate) fn issued_echo(slot: &Mutex<EchoSlot>) -> Option<Vec<u8>> {
     guard.issued.clone()
 }
 
+pub(crate) fn issued_inner(slot: &Mutex<EchoSlot>) -> Option<Vec<u8>> {
+    let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    guard.inner.clone()
+}
+
+fn fresh_inner_echo() -> Result<Vec<u8>, TransportError> {
+    let mut bytes = vec![0_u8; 8];
+    getrandom::getrandom(&mut bytes).map_err(|_| TransportError::new("CoAP Echo source failed"))?;
+    Ok(bytes)
+}
+
+/// A second independent request on the unprotected path reuses a token.
+///
+/// Chunks of one Block1, including those that carry a Request-Tag, are one
+/// exchange and stay. A live observation's register or cancel stays too.
+/// The protected path does not call this.
+fn reject_unprotected_token(
+    inbox: &HashMap<AssemblyKey, BlockAssembly>,
+    packet: &Packet,
+    used: &mut HashSet<Vec<u8>>,
+    live_observe: bool,
+) -> bool {
+    let key = assembly_key(&packet.token, &packet.request_tag);
+    let continuation = packet
+        .block1
+        .as_ref()
+        .is_some_and(|block| block.num > 0 && inbox.contains_key(&key));
+    if continuation || live_observe {
+        return false;
+    }
+    if used.contains(&packet.token) {
+        return true;
+    }
+    let starts = packet.block1.as_ref().is_none_or(|block| block.num == 0);
+    if starts {
+        used.insert(packet.token.clone());
+    }
+    false
+}
+
+fn token_is_observed(state: &Mutex<ObserveState>, token: &[u8]) -> bool {
+    let guard = state.lock().unwrap_or_else(|error| error.into_inner());
+    guard.slots.iter().any(|slot| slot.token == token)
+}
+
 /// Echo is not repeatable. [`split_body`](crate::coap::split_body) copies the
 /// option onto every piece so the first frame's size includes it. Later
 /// pieces of that same response drop it.
@@ -1358,6 +1428,7 @@ fn join_outer_ciphertext(
     inbox: &mut HashMap<(AssemblyKey, Vec<u8>), BlockAssembly>,
     ctx: &Mutex<OscoreContext>,
     packet: &Packet,
+    inner: &Option<Vec<u8>>,
 ) -> Option<Packet> {
     let option = packet.oscore.as_ref()?;
     let block = packet.block1.as_ref()?;
@@ -1381,13 +1452,19 @@ fn join_outer_ciphertext(
     let mut assembled = packet.clone();
     assembled.payload = joined;
     assembled.block1 = None;
-    open_oscore(ctx, &assembled)
+    open_oscore(ctx, &assembled, inner)
 }
 
 /// Decrypts one OSCORE request. Outer Block and a missing option 9 are dropped.
-/// Echo inside the plaintext drops the request. Outer Echo stays on the packet.
-/// The window lock is not held past this function, and never across `.await`.
-fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
+/// Inner Echo is accepted only when it is the value this socket issued. Any
+/// other inner Echo drops the request. A plaintext without Echo stays. Outer
+/// Echo stays on the packet. The window lock is not held past this function,
+/// and never across `.await`.
+fn open_oscore(
+    ctx: &Mutex<OscoreContext>,
+    packet: &Packet,
+    inner: &Option<Vec<u8>>,
+) -> Option<Packet> {
     if packet.block1.is_some() || packet.block2.is_some() {
         return None;
     }
@@ -1396,8 +1473,11 @@ fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
         let mut guard = ctx.lock().unwrap_or_else(|error| error.into_inner());
         guard.open_request(option, &packet.payload).ok()?
     };
-    if plaintext_carries_echo(&opened.plaintext) {
-        return None;
+    if let Some(got) = plaintext_echo(&opened.plaintext) {
+        let matches = inner.as_ref().is_some_and(|issued| issued == &got);
+        if !matches {
+            return None;
+        }
     }
     decode_plaintext(
         &opened.plaintext,
@@ -1412,36 +1492,40 @@ fn open_oscore(ctx: &Mutex<OscoreContext>, packet: &Packet) -> Option<Packet> {
 }
 
 /// Echo carried in an OSCORE plaintext. The outer frame is not consulted.
-fn plaintext_carries_echo(plaintext: &[u8]) -> bool {
+pub(crate) fn plaintext_echo(plaintext: &[u8]) -> Option<Vec<u8>> {
     if plaintext.is_empty() {
-        return false;
+        return None;
     }
     let mut synthetic = Vec::with_capacity(4 + plaintext.len());
     synthetic.push(0x40);
     synthetic.push(plaintext[0]);
     synthetic.extend_from_slice(&0_u16.to_be_bytes());
     synthetic.extend_from_slice(&plaintext[1..]);
-    decode(&synthetic)
-        .ok()
-        .is_some_and(|packet| packet.echo.is_some())
+    decode(&synthetic).ok().and_then(|packet| packet.echo)
+}
+
+fn plaintext_carries_echo(plaintext: &[u8]) -> bool {
+    plaintext_echo(plaintext).is_some()
 }
 
 /// Splits a protected body so each outer datagram stays within 1152 bytes.
 ///
-/// Class E options sit in the plaintext. Echo is outer and only on the first
-/// piece. `first_reuses` sizes the first option 9 as empty; every other piece
-/// budgets a 5-byte Partial IV.
+/// Class E options sit in the plaintext. Outer Echo is only on the first
+/// datagram. Inner Echo is on the first plaintext. `first_reuses` sizes the
+/// first option 9 as empty; every other piece budgets a 5-byte Partial IV.
 fn plan_oscore_pieces(
     token_len: usize,
     base: &WireOptions,
     payload: &[u8],
     echo: &Option<Vec<u8>>,
     first_reuses: bool,
+    inner: &Option<Vec<u8>>,
 ) -> Option<Vec<(WireOptions, Vec<u8>)>> {
     let single = WireOptions {
         observe: base.observe,
         uri_path: base.uri_path.clone(),
         content_format_json: base.content_format_json,
+        echo: inner.clone(),
         ..WireOptions::default()
     };
     if payload.is_empty()
@@ -1463,6 +1547,9 @@ fn plan_oscore_pieces(
                 break;
             };
             let mut options = single.clone();
+            if index != 0 {
+                options.echo = None;
+            }
             options.block2 = Some(Block {
                 num,
                 more: index + 1 != chunks.len(),
@@ -1784,6 +1871,7 @@ async fn send_notify(
     }
     // Copied out of the lock before any send. A notification is not a POST.
     let echo_bytes = issued_echo(echo);
+    let inner_echo = issued_inner(echo);
     let mut frames = Vec::new();
     for (token, observe_value, binding) in &targets {
         if let Some(binding) = binding {
@@ -1792,8 +1880,14 @@ async fn send_notify(
             };
             let mut options = document_options(document);
             options.observe = *observe_value;
-            let Some(pieces) =
-                plan_oscore_pieces(token.len(), &options, &payload, &echo_bytes, false)
+            let Some(pieces) = plan_oscore_pieces(
+                token.len(),
+                &options,
+                &payload,
+                &echo_bytes,
+                false,
+                &inner_echo,
+            )
             else {
                 return NotifyStep::Stop;
             };
@@ -2059,8 +2153,15 @@ async fn send_frame(
             return false;
         };
         let echo_bytes = options.echo.clone();
-        let Some(pieces) =
-            plan_oscore_pieces(token.len(), &options, &payload, &echo_bytes, *first)
+        let inner_echo = issued_inner(echo);
+        let Some(pieces) = plan_oscore_pieces(
+            token.len(),
+            &options,
+            &payload,
+            &echo_bytes,
+            *first,
+            &inner_echo,
+        )
         else {
             return false;
         };
@@ -2236,8 +2337,15 @@ where
     if let Some(binding) = &packet.oscore_request {
         let ctx = oscore?;
         let echo_bytes = options.echo.clone();
-        let pieces =
-            plan_oscore_pieces(packet.token.len(), &options, &payload, &echo_bytes, true)?;
+        let inner_echo = issued_inner(echo);
+        let pieces = plan_oscore_pieces(
+            packet.token.len(),
+            &options,
+            &payload,
+            &echo_bytes,
+            true,
+            &inner_echo,
+        )?;
         let mut last_id = packet.message_id;
         let mut ids = Vec::with_capacity(pieces.len());
         for index in 0..pieces.len() {
@@ -4181,10 +4289,22 @@ mod tests {
         assert_eq!(confirm.payload, b"{}");
         assert_eq!(server.echo_matched(), Some(true));
 
+        let hits_after_confirm = hits.load(Ordering::Relaxed);
+        socket
+            .send_to(
+                &con_post(9, &[0x0A], Some(issued.clone()), b"{}"),
+                dest,
+            )
+            .await
+            .unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), hits_after_confirm);
+        assert_eq!(server.echo_matched(), Some(true));
+
         let again = exchange(
             &socket,
             dest,
-            &con_post(9, &[0x0A], Some(issued.clone()), b"{}"),
+            &con_post(15, &[0x11], Some(issued.clone()), b"{}"),
         )
         .await;
         assert_eq!(again.code, CODE_CONTENT);
@@ -4254,6 +4374,197 @@ mod tests {
             ..WireOptions::default()
         };
         encode_with(TYPE_CON, CODE_POST, message_id, token, &options, body).unwrap()
+    }
+
+    fn request_plaintext(echo: Option<Vec<u8>>, body: &[u8]) -> Vec<u8> {
+        let options = WireOptions {
+            echo,
+            ..WireOptions::default()
+        };
+        let inner = encode_with(TYPE_CON, CODE_POST, 0, &[], &options, body).unwrap();
+        let mut plaintext = Vec::with_capacity(inner.len().saturating_sub(3));
+        plaintext.push(inner[1]);
+        plaintext.extend_from_slice(&inner[4..]);
+        plaintext
+    }
+
+    fn tagged_block1(
+        message_id: u16,
+        token: &[u8],
+        num: u32,
+        more: bool,
+        tag: &[u8],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let options = WireOptions {
+            block1: Some(Block { num, more, szx: 4 }),
+            request_tag: Some(tag.to_vec()),
+            ..WireOptions::default()
+        };
+        encode_with(TYPE_CON, CODE_POST, message_id, token, &options, body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rfc9175_unprotected_second_token_is_silent_and_one_block_stays_one_body() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+
+        let first = exchange(&socket, dest, &con_post(1, &[0x21], None, b"{}")).await;
+        assert_eq!(first.code, CODE_CONTENT);
+        assert!(first.echo.is_none());
+        assert_eq!(first.payload, b"{}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        socket
+            .send_to(&con_post(2, &[0x21], None, b"{}"), dest)
+            .await
+            .unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let head = exchange(
+            &socket,
+            dest,
+            &tagged_block1(3, &[0x22], 0, true, b"tg", b"left"),
+        )
+        .await;
+        assert_eq!(head.code, CODE_EMPTY);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        let tail = exchange(
+            &socket,
+            dest,
+            &tagged_block1(4, &[0x22], 1, false, b"tg", b"right"),
+        )
+        .await;
+        assert_eq!(tail.code, CODE_CONTENT);
+        assert!(tail.echo.is_none());
+        assert_eq!(tail.payload, b"leftright");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let other = exchange(&socket, dest, &con_post(5, &[0x23], None, b"{}")).await;
+        assert_eq!(other.code, CODE_CONTENT);
+        assert!(other.echo.is_none());
+        assert_eq!(other.payload, b"{}");
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rfc9175_oscore_inner_echo_matches_only_the_issued_bytes() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap_oscore(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+            server_c1(),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = server.local_addr();
+        let mut client = client_c1();
+
+        let first = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let request = request_of(&first);
+        let frame = oscore_con(
+            0x3010,
+            &[0xc1],
+            &first.header,
+            &first.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let reply = exchange(&socket, dest, &frame).await;
+        assert_reused_nonce(&reply, &[0xc1], 0x3010);
+        assert!(reply.echo.is_none());
+        let (plain, inner) = opened_plaintext(&client, &request, &reply);
+        assert_eq!(inner.payload, PING_DOC);
+        let issued = super::plaintext_echo(&plain).expect("inner echo");
+        assert!((1..=40).contains(&issued.len()));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let matched = client
+            .seal_request_plaintext(&request_plaintext(Some(issued.clone()), PING_DOC))
+            .unwrap();
+        let matched_request = request_of(&matched);
+        let matched_frame = oscore_con(
+            0x3011,
+            &[0xc2],
+            &matched.header,
+            &matched.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let matched_reply = exchange(&socket, dest, &matched_frame).await;
+        assert_reused_nonce(&matched_reply, &[0xc2], 0x3011);
+        assert!(matched_reply.echo.is_none());
+        let (matched_plain, matched_inner) =
+            opened_plaintext(&client, &matched_request, &matched_reply);
+        assert_eq!(matched_inner.payload, PING_DOC);
+        assert_eq!(
+            super::plaintext_echo(&matched_plain).as_deref(),
+            Some(issued.as_slice())
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let mut other = vec![0x11_u8];
+        if other == issued {
+            other = vec![0x12];
+        }
+        let foreign = client
+            .seal_request_plaintext(&request_plaintext(Some(other), PING_DOC))
+            .unwrap();
+        let foreign_frame = oscore_con(
+            0x3012,
+            &[0xc3],
+            &foreign.header,
+            &foreign.ciphertext,
+            None,
+            None,
+            None,
+        );
+        socket.send_to(&foreign_frame, dest).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let bare = client
+            .seal_request(CODE_POST, &WireOptions::default(), PING_DOC)
+            .unwrap();
+        let bare_request = request_of(&bare);
+        let bare_frame = oscore_con(
+            0x3013,
+            &[0xc4],
+            &bare.header,
+            &bare.ciphertext,
+            None,
+            None,
+            None,
+        );
+        let bare_reply = exchange(&socket, dest, &bare_frame).await;
+        assert_reused_nonce(&bare_reply, &[0xc4], 0x3013);
+        assert!(bare_reply.echo.is_none());
+        let (bare_plain, bare_inner) = opened_plaintext(&client, &bare_request, &bare_reply);
+        assert_eq!(bare_inner.payload, PING_DOC);
+        assert_eq!(
+            super::plaintext_echo(&bare_plain).as_deref(),
+            Some(issued.as_slice())
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        server.shutdown().await;
     }
 
     #[tokio::test]

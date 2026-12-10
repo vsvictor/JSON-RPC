@@ -498,7 +498,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
 
 /// Class E plaintext: code, inner options, and the payload marker when present.
 ///
-/// Echo, Request-Tag, and OSCORE stay outside this buffer.
+/// Echo is inner when the caller set it. Request-Tag and OSCORE stay outside.
 pub(crate) fn class_e_plaintext(
     code: u8,
     options: &WireOptions,
@@ -510,7 +510,7 @@ pub(crate) fn class_e_plaintext(
         content_format_json: options.content_format_json,
         block1: options.block1.clone(),
         block2: options.block2.clone(),
-        echo: None,
+        echo: options.echo.clone(),
         request_tag: None,
         oscore: None,
     };
