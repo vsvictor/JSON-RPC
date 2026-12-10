@@ -1,5 +1,5 @@
-//! Six-line SDP profile for `rpc.sdp`, or those six lines and one `a=rtpmap`
-//! or one `a=fmtp`, or nine lines with two `m=`.
+//! SDP for `rpc.sdp`: the six, seven, and nine CRLF lines already accepted,
+//! a second `a=` on one `m=`, fmt `97` beside `96` on that `m=`, or a third `m=`.
 //!
 //! A success returns the same string. The profile refuses a lone LF, a leading
 //! zero, and a `c=` line that is not at session level. `a=rtpmap` may carry
@@ -28,12 +28,15 @@ pub(crate) fn call(params: Value) -> Result<Value, RpcError> {
     Ok(json!({ "sdp": sdp }))
 }
 
-/// Exactly `v=`, `o=`, `s=`, `c=`, `t=`, then one or two `m=` lines.
+/// `v=`, `o=`, `s=`, `c=`, `t=`, then one, two, or three `m=` lines.
 ///
 /// Six records end at `m=` fmt `96`. Seven records add one `a=rtpmap:96` or
-/// one `a=fmtp:96`. Nine records are `m=` fmt `96`, `a=rtpmap:96`, `m=` fmt
-/// `97`, and `a=rtpmap:97`. A sixth record does not read line 7. A seventh
-/// record does not read line 8.
+/// one `a=fmtp:96`. Eight records add `a=fmtp:96` beside that one `a=rtpmap`
+/// when the `m=` line contains `96`. One `m=` may list `96 97`; its two
+/// `a=rtpmap` lines are one for `96` and one for `97`. Nine records are `m=`
+/// fmt `96`, `a=rtpmap:96`, `m=` fmt `97`, and `a=rtpmap:97`. A third `m=`
+/// uses fmt `96` or `97` and opens with `a=rtpmap` of that fmt. A sixth record
+/// does not read a later line.
 fn accepted(text: &str) -> bool {
     let Some(lines) = crlf_lines(text) else {
         return false;
@@ -47,35 +50,27 @@ fn accepted(text: &str) -> bool {
     if origin_addr != connection_addr {
         return false;
     }
-    let Some(proto) = media(lines[5], "96") else {
-        return false;
-    };
     if !(version(lines[0]) && lines[2] == "s=-" && timing(lines[4])) {
         return false;
     }
-    match lines.len() {
-        6 => true,
-        7 => rtpmap(lines[6], "96") || fmtp(lines[6]),
-        9 => rtpmap(lines[6], "96") && media(lines[7], "97") == Some(proto) && rtpmap(lines[8], "97"),
-        _ => false,
-    }
+    sections(&lines[5..])
 }
 
-/// Six, seven, or nine CRLF records and nothing after the last one.
-/// The tenth CR fails. A bare LF or CR fails.
+/// Six through fourteen CRLF records and nothing after the last one.
+/// The fifteenth CR fails. A bare LF or CR fails.
 fn crlf_lines(text: &str) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return None;
     }
-    let mut lines = Vec::with_capacity(9);
+    let mut lines = Vec::with_capacity(14);
     let mut start = 0;
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'\n' => return None,
             b'\r' => {
-                if bytes.get(index + 1) != Some(&b'\n') || lines.len() == 9 {
+                if bytes.get(index + 1) != Some(&b'\n') || lines.len() == 14 {
                     return None;
                 }
                 lines.push(text.get(start..index)?);
@@ -85,7 +80,7 @@ fn crlf_lines(text: &str) -> Option<Vec<&str>> {
             _ => index += 1,
         }
     }
-    if start != bytes.len() || (lines.len() != 6 && lines.len() != 7 && lines.len() != 9) {
+    if start != bytes.len() || !(6..=14).contains(&lines.len()) {
         return None;
     }
     Some(lines)
@@ -208,25 +203,146 @@ fn timing(line: &str) -> bool {
     canonical_u64(start).is_some() && canonical_u64(stop).is_some()
 }
 
-/// Kind `audio`, one fmt, and protocol `RTP/AVP` or `RTP/SAVP`.
-/// The returned token is the protocol when the line is accepted.
-fn media(line: &str, fmt: &str) -> Option<&'static str> {
+/// One, two, or three audio `m=` lines. Every line shares one protocol.
+///
+/// One `m=` is fmt `96`, or `96` then `97`. Two `m=` lines are fmt `96` and
+/// fmt `97`, and each opens with `a=rtpmap`. A third `m=` is fmt `96` or `97`
+/// and also opens with `a=rtpmap`. A second `a=` is `a=fmtp:96` beside one
+/// `a=rtpmap` of a listed fmt when `96` is on the line, or, on `96 97`, the
+/// other fmt's single `a=rtpmap`. A second `a=rtpmap` of the same fmt, a
+/// second `a=fmtp:96`, a third `a=`, and a fourth `m=` are refused.
+fn sections(lines: &[&str]) -> bool {
+    let mut index = 0;
+    let mut count = 0usize;
+    let mut proto: Option<&str> = None;
+    let mut fmts = [["", ""]; 3];
+    let mut fmt_lens = [0usize; 3];
+    let mut opened = [false; 3];
+    while index < lines.len() {
+        if count == 3 {
+            return false;
+        }
+        let Some((line_proto, line_fmts, fmt_len)) = media_line(lines[index]) else {
+            return false;
+        };
+        match proto {
+            Some(seen) if seen != line_proto => return false,
+            Some(_) => {}
+            None => proto = Some(line_proto),
+        }
+        index += 1;
+        let mut attr_len = 0usize;
+        let mut saw_rtpmap = false;
+        let mut saw_fmtp = false;
+        let mut mapped = [false; 2];
+        while index < lines.len() && lines[index].starts_with("a=") {
+            if attr_len == 2 {
+                return false;
+            }
+            let listed = &line_fmts[..fmt_len];
+            if let Some(pos) = listed.iter().position(|fmt| rtpmap(lines[index], fmt)) {
+                if mapped[pos] {
+                    return false;
+                }
+                mapped[pos] = true;
+                if attr_len == 0 {
+                    saw_rtpmap = true;
+                }
+            } else if fmtp_for(lines[index], listed) {
+                if saw_fmtp {
+                    return false;
+                }
+                saw_fmtp = true;
+            } else {
+                return false;
+            }
+            attr_len += 1;
+            index += 1;
+        }
+        if attr_len == 2 {
+            let maps = mapped[..fmt_len].iter().filter(|seen| **seen).count();
+            let pair_ok = if saw_fmtp {
+                maps == 1
+            } else {
+                fmt_len == 2 && maps == 2
+            };
+            if !pair_ok {
+                return false;
+            }
+        }
+        if index < lines.len() && !lines[index].starts_with("m=") {
+            return false;
+        }
+        fmts[count] = line_fmts;
+        fmt_lens[count] = fmt_len;
+        opened[count] = saw_rtpmap;
+        count += 1;
+    }
+    match count {
+        1 => fmts[0][0] == "96",
+        2 => {
+            one_fmt(&fmts[0], fmt_lens[0], "96")
+                && one_fmt(&fmts[1], fmt_lens[1], "97")
+                && opened[0]
+                && opened[1]
+        }
+        3 => {
+            one_fmt(&fmts[0], fmt_lens[0], "96")
+                && one_fmt(&fmts[1], fmt_lens[1], "97")
+                && (one_fmt(&fmts[2], fmt_lens[2], "96") || one_fmt(&fmts[2], fmt_lens[2], "97"))
+                && opened[0]
+                && opened[1]
+                && opened[2]
+        }
+        _ => false,
+    }
+}
+
+fn one_fmt(fmts: &[&str; 2], len: usize, fmt: &str) -> bool {
+    len == 1 && fmts[0] == fmt
+}
+
+fn fmtp_for(line: &str, fmts: &[&str]) -> bool {
+    fmts.contains(&"96") && fmtp(line)
+}
+
+/// Kind `audio`, protocol `RTP/AVP` or `RTP/SAVP`, and one fmt or `96 97`.
+fn media_line(line: &str) -> Option<(&'static str, [&str; 2], usize)> {
     let Some(rest) = line.strip_prefix("m=") else {
         return None;
     };
-    let Some([kind, port, protocol, format]) = fields(rest) else {
+    if rest.is_empty() || rest.starts_with(' ') || rest.ends_with(' ') || rest.contains("  ") {
         return None;
-    };
-    let proto = match protocol {
+    }
+    let mut parts = [""; 5];
+    let mut count = 0usize;
+    for part in rest.split(' ') {
+        if count == 5 {
+            return None;
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    if count != 4 && count != 5 {
+        return None;
+    }
+    let proto = match parts[2] {
         "RTP/AVP" => "RTP/AVP",
         "RTP/SAVP" => "RTP/SAVP",
         _ => return None,
     };
-    if kind == "audio"
-        && canonical_u64(port).is_some_and(|value| value <= 65_535)
-        && format == fmt
+    let fmt_len = count - 3;
+    let fmts = [parts[3], if fmt_len == 2 { parts[4] } else { "" }];
+    let fmts_ok = match fmt_len {
+        1 => fmts[0] == "96" || fmts[0] == "97",
+        2 => fmts[0] == "96" && fmts[1] == "97",
+        _ => false,
+    };
+    if parts[0] == "audio"
+        && canonical_u64(parts[1]).is_some_and(|value| value <= 65_535)
+        && fmts_ok
     {
-        Some(proto)
+        Some((proto, fmts, fmt_len))
     } else {
         None
     }
@@ -429,10 +545,14 @@ t=0 0\r\n";
         let fmtp_extra = format!("{GOLDEN}a=fmtp:96 level=0 extra\r\n");
         let fmtp_other = format!("{GOLDEN}a=fmtp:97 level=0\r\n");
         let ptime = format!("{GOLDEN}a=ptime:20\r\n");
-        let both = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/2\r\na=fmtp:96 level=0\r\n");
+        let third_attr = format!(
+            "{GOLDEN}a=rtpmap:96 json-rpc/8000\r\na=fmtp:96 level=0\r\na=fmtp:96 mode=1\r\n"
+        );
+        let same_fmt =
+            format!("{GOLDEN}a=rtpmap:96 json-rpc/8000\r\na=rtpmap:96 opus/48000\r\n");
+        let two_fmtp = format!("{GOLDEN}a=fmtp:96 level=0\r\na=fmtp:96 mode=1\r\n");
         let leading_zero = format!("{GOLDEN}a=rtpmap:96 json-rpc/08000\r\n");
         let clock_zero = format!("{GOLDEN}a=rtpmap:96 json-rpc/0\r\n");
-        let two = format!("{GOLDEN}a=rtpmap:96 json-rpc/8000\r\na=rtpmap:96 opus/48000\r\n");
         let before_media = "\
 v=0\r\n\
 o=- 0 0 IN IP4 127.0.0.1\r\n\
@@ -467,10 +587,11 @@ m=audio 9 RTP/AVP 96\r\n";
             fmtp_extra.as_str(),
             fmtp_other.as_str(),
             ptime.as_str(),
-            both.as_str(),
+            third_attr.as_str(),
+            same_fmt.as_str(),
+            two_fmtp.as_str(),
             leading_zero.as_str(),
             clock_zero.as_str(),
-            two.as_str(),
             before_media,
             seventh_lf.as_str(),
         ];
@@ -525,6 +646,29 @@ m=audio 9 RTP/AVP 96\r\n\
 a=rtpmap:96 json-rpc/8000\r\n\
 m=audio 9 RTP/AVP 97\r\n\
 a=rtpmap:97 opus/48000\r\n";
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_the_named_second_line() {
+        let second_attr =
+            format!("{GOLDEN}a=rtpmap:96 json-rpc/8000/2\r\na=fmtp:96 level=0\r\n");
+        let other_fmt = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 96 97", 1);
+        let both_maps = format!(
+            "{other_fmt}a=rtpmap:96 json-rpc/8000\r\na=rtpmap:97 opus/48000\r\n"
+        );
+        let third = format!("{NINE}m=audio 9 RTP/AVP 96\r\na=rtpmap:96 json-rpc/8000\r\n");
+        let savp = second_attr.replace("RTP/AVP", "RTP/SAVP");
+        for (id, text) in [
+            (50, second_attr),
+            (51, both_maps),
+            (52, other_fmt),
+            (53, third),
+            (54, savp),
+        ] {
+            let response = call(json!({ "sdp": &text }), id).await;
+            assert_same(&response, &text, id);
+        }
+        println!("witness sdp: fmtp beside rtpmap, rtpmap 96 and 97, third m=");
+    }
 
     #[tokio::test]
     async fn rpc_sdp_accepts_two_media_lines() {
@@ -631,10 +775,12 @@ a=rtpmap:96 json-rpc/8000\r\n";
             1,
         );
         let lone_97 = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 97", 1);
-        let two_fmt = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 96 97", 1);
+        let fmt_zero = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 96 0", 1);
+        let three_fmt = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 96 97 98", 1);
         let eight = NINE.trim_end_matches("a=rtpmap:97 opus/48000\r\n");
         let fmtp = NINE.replacen("a=rtpmap:97 opus/48000", "a=fmtp:96 level=0", 1);
-        let three = format!("{NINE}m=audio 9 RTP/AVP 96\r\na=rtpmap:96 json-rpc/8000\r\n");
+        let third = format!("{NINE}m=audio 9 RTP/AVP 96\r\na=rtpmap:96 json-rpc/8000\r\n");
+        let fourth = format!("{third}m=audio 9 RTP/AVP 97\r\na=rtpmap:97 opus/48000\r\n");
         let savp = NINE.replacen("RTP/AVP 97", "RTP/SAVP 97", 1);
         let video = NINE.replacen("m=audio 9 RTP/AVP 97", "m=video 9 RTP/AVP 97", 1);
         let port_wide = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 65536 RTP/AVP 97", 1);
@@ -645,10 +791,11 @@ a=rtpmap:96 json-rpc/8000\r\n";
             swapped,
             two_96.as_str(),
             lone_97.as_str(),
-            two_fmt.as_str(),
+            fmt_zero.as_str(),
+            three_fmt.as_str(),
             eight,
             fmtp.as_str(),
-            three.as_str(),
+            fourth.as_str(),
             savp.as_str(),
             video.as_str(),
             port_wide.as_str(),
