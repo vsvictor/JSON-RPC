@@ -589,7 +589,7 @@ async fn quic_datagram_round_trip_then_unary_echo() {
         assert!(connection.datagrams());
         assert_eq!(connection.version(), 0x6b33_43cf);
         assert_eq!(&connection.unsupported()[..9], nine_names().as_slice());
-        assert!(connection.unsupported().contains(&QuicExtension::Multipath));
+        assert!(!connection.unsupported().contains(&QuicExtension::Multipath));
 
         let payload = Bytes::from_static(b"rfc9221-datagram");
         let back = Bytes::from_static(b"rfc9221-reply");
@@ -660,7 +660,7 @@ async fn quic_datagrams_disabled_still_echoes() {
                 .contains(&QuicExtension::CompatibleVersionNegotiation)
         );
         assert!(!report.unsupported().contains(&QuicExtension::Version2));
-        assert!(report.unsupported().contains(&QuicExtension::Multipath));
+        assert!(!report.unsupported().contains(&QuicExtension::Multipath));
         assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
         let address = endpoint.local_addr().unwrap();
         let running = serve(endpoint, Arc::new(server)).unwrap();

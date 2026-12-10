@@ -283,7 +283,7 @@ mod tests {
 
         let (_endpoint, report) = trust.endpoint(QUIC_ALPN, &QuicProfile::default()).unwrap();
         assert!(report.unsupported().contains(&QuicExtension::ZeroRtt));
-        assert!(report.unsupported().contains(&QuicExtension::Multipath));
+        assert!(!report.unsupported().contains(&QuicExtension::Multipath));
     }
 
     #[tokio::test]
