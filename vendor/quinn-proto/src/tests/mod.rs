@@ -3984,6 +3984,65 @@ fn ack_frequency_draft14_negotiated_pair_sends_the_frame() {
     assert!(saw, "1-RTT ACK_FREQUENCY was not in the client flight");
 }
 
+/// RFC 9287 clears the fixed bit on some packets. RFC 9312 puts the spin bit
+/// on short headers. Both are visible without removing header protection.
+#[test]
+fn grease_and_spin_are_visible_on_the_wire() {
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.rng_seed(Some([0x28; 32]));
+    let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+    pair.client.capture_outbound = true;
+    pair.server.capture_outbound = true;
+    let (client_ch, _) = pair.connect();
+
+    let stream = pair
+        .client_streams(client_ch)
+        .open(Dir::Uni)
+        .expect("uni stream");
+    pair.client_send(client_ch, stream)
+        .write(b"spin")
+        .expect("write");
+    pair.drive();
+
+    let mut packets = 0u32;
+    let mut fixed_clear = 0u32;
+    let mut short_spin_set = 0u32;
+    let mut short_spin_clear = 0u32;
+    for datagram in pair
+        .client
+        .captured_outbound
+        .iter()
+        .chain(pair.server.captured_outbound.iter())
+    {
+        let Some(&first) = datagram.first() else {
+            continue;
+        };
+        packets += 1;
+        if first & packet::FIXED_BIT == 0 {
+            fixed_clear += 1;
+        }
+        if first & packet::LONG_HEADER_FORM == 0 {
+            if first & packet::SPIN_BIT == 0 {
+                short_spin_clear += 1;
+            } else {
+                short_spin_set += 1;
+            }
+        }
+    }
+    assert!(packets > 0, "handshake produced no datagrams");
+    assert!(
+        fixed_clear > 0,
+        "fixed bit stayed set on {packets} datagrams"
+    );
+    assert!(
+        short_spin_set > 0 && short_spin_clear > 0,
+        "spin bit did not take both values: set={short_spin_set} clear={short_spin_clear}"
+    );
+    println!("witness grease: fixed bit clear on {fixed_clear} of {packets} datagrams");
+    println!("witness spin: short set {short_spin_set}, short clear {short_spin_clear}");
+}
+
 #[test]
 fn ack_frequency_draft14_peer_without_the_parameter_gets_no_frame() {
     let _guard = subscribe();
@@ -4000,6 +4059,7 @@ fn ack_frequency_draft14_peer_without_the_parameter_gets_no_frame() {
             .ack_frequency,
         0
     );
+    println!("witness ack frequency: handshake finished, frames sent 0");
 }
 
 fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
