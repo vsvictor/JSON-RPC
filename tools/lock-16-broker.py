@@ -45,7 +45,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-config/src/lib.rs",
-        "b87a9de1f9324c956488675f3bfee5fe8bef0df0848fe62aa4bb1c8a6e1327fc",
+        "2b9a090143120a2820c4e0792347840a42c89286c933f21e54a76e607eadbd30",
     ),
     (
         "json-rpc-iot/src/lib.rs",

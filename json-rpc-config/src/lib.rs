@@ -14,7 +14,7 @@ use json_rpc::{
 /// Process settings read before the session starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessConfig {
-    /// Dialect offer. The default is [`DialectPreference::StayV2`].
+    /// Dialect offer. The default offers `"4.0"` and is not [`DialectPreference::StayV2`].
     pub dialect: DialectPreference,
     /// Deadline for one call.
     ///
@@ -63,7 +63,7 @@ pub struct ProcessConfig {
 impl Default for ProcessConfig {
     fn default() -> Self {
         Self {
-            dialect: DialectPreference::StayV2,
+            dialect: default_dialect(),
             request_timeout: Duration::from_secs(30),
             limits: ClientLimits {
                 outbound_queue_capacity: 64,
@@ -111,6 +111,13 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+fn default_dialect() -> DialectPreference {
+    DialectPreference::Offer {
+        dialects: DialectSet::only(Dialect::V4),
+        features: FeatureSet::default(),
+    }
+}
 
 impl ProcessConfig {
     /// Read process settings from the environment.
@@ -908,7 +915,7 @@ mod tests {
 
     #[test]
     fn dialect_field() {
-        assert_eq!(ProcessConfig::default().dialect, DialectPreference::StayV2);
+        assert_eq!(ProcessConfig::default().dialect, default_dialect());
         assert_eq!(
             ProcessConfig::parse_dialect("").expect("empty"),
             DialectPreference::StayV2
@@ -939,7 +946,7 @@ mod tests {
     #[test]
     fn defaults_match_the_client_and_an_empty_environment_keeps_them() {
         let config = ProcessConfig::default();
-        assert_eq!(config.dialect, DialectPreference::StayV2);
+        assert_eq!(config.dialect, default_dialect());
         assert_eq!(config.request_timeout, Duration::from_secs(30));
         assert_eq!(config.limits.outbound_queue_capacity, 64);
         assert_eq!(config.limits.max_in_flight_requests, 256);

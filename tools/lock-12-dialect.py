@@ -13,7 +13,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-client/src/lib.rs",
-        "45ac48283f5626bf7445c0bf0c2e57751fb6d25f56034ac5e48c7281744891d8",
+        "5ad81c885721d267e23f4faf9526e4b1b6b56fbf14bcced9ae6109df6d23a1b5",
     ),
     (
         "json-rpc-core/src/dialect.rs",

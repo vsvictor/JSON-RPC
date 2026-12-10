@@ -1502,6 +1502,11 @@ async fn negotiate<T: RpcClientTransport>(
     let DialectPreference::Offer { dialects, features } = preference else {
         return Ok(Dialect::V2);
     };
+    // An offer of only `"4.0"` opens on that dialect. `rpc.negotiate` is a
+    // `"2.0"` document, and a missing method would lower the session to `"2.0"`.
+    if dialects == DialectSet::only(Dialect::V4) {
+        return Ok(Dialect::V4);
+    }
     let payload = encode_negotiate(dialects, features)?;
     let response = match tokio::time::timeout(timeout, transport.send(Bytes::from(payload))).await {
         Ok(result) => result.map_err(RpcClientError::Transport)?,
@@ -1515,10 +1520,10 @@ async fn negotiate<T: RpcClientTransport>(
     let Some(bytes) = response else {
         return Err(RpcClientError::MissingResponse);
     };
-    interpret_negotiate(&bytes)
+    interpret_negotiate(&bytes, dialects)
 }
 
-fn interpret_negotiate(bytes: &[u8]) -> Result<Dialect, RpcClientError> {
+fn interpret_negotiate(bytes: &[u8], offered: DialectSet) -> Result<Dialect, RpcClientError> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| RpcClientError::Serialization(error.to_string()))?;
     let Some(object) = value.as_object() else {
@@ -1534,19 +1539,25 @@ fn interpret_negotiate(bytes: &[u8]) -> Result<Dialect, RpcClientError> {
     if let Some(error) = object.get("error") {
         let error: RpcError = serde_json::from_value(error.clone())
             .map_err(|failure| RpcClientError::Serialization(failure.to_string()))?;
-        if error.code == -32601 {
+        if error.code == -32601 && offered.contains(Dialect::V2) {
             return Ok(Dialect::V2);
         }
         return Err(RpcClientError::Remote(error));
     }
-    object
+    let dialect = object
         .get("result")
         .and_then(|result| result.get("dialect"))
         .and_then(Value::as_str)
         .and_then(Dialect::from_wire)
         .ok_or_else(|| {
             RpcClientError::InvalidResponse("negotiate result has no dialect".to_owned())
-        })
+        })?;
+    if !offered.contains(dialect) {
+        return Err(RpcClientError::InvalidResponse(
+            "negotiate dialect was not offered".to_owned(),
+        ));
+    }
+    Ok(dialect)
 }
 
 fn encode_negotiate(dialects: DialectSet, features: FeatureSet) -> Result<Vec<u8>, RpcClientError> {
@@ -2548,6 +2559,57 @@ mod tests {
             })
         );
         assert_eq!(events.recv().await, Some(CallEvent::Success(json!(7))));
+    }
+
+    fn offer_v4() -> DialectPreference {
+        DialectPreference::Offer {
+            dialects: DialectSet::only(Dialect::V4),
+            features: FeatureSet::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_writes_4_and_stay_v2_writes_2() {
+        let opened = Arc::new(Scripted::new(vec![echo("4.0", 1)]));
+        let client = RpcClient::new_with_config(
+            Arc::clone(&opened),
+            RpcClientConfig {
+                dialect: offer_v4(),
+                ..RpcClientConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(client.request_value("echo", None).await.unwrap(), json!(7));
+        let seen = opened.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["jsonrpc"], "4.0");
+        assert_eq!(seen[0]["method"], "echo");
+
+        let stay = Arc::new(Scripted::new(vec![echo("2.0", 1)]));
+        let client = RpcClient::new_with_config(
+            Arc::clone(&stay),
+            RpcClientConfig {
+                dialect: DialectPreference::StayV2,
+                ..RpcClientConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(client.request_value("echo", None).await.unwrap(), json!(7));
+        let seen = stay.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["jsonrpc"], "2.0");
+        assert_eq!(seen[0]["method"], "echo");
+    }
+
+    #[test]
+    fn a_2_document_with_options_is_invalid_request() {
+        let plain = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let message = decode_message(plain, DialectSet::v2_only()).unwrap();
+        assert_eq!(message.dialect().as_str(), "2.0");
+        let with_options =
+            br#"{"jsonrpc":"2.0","method":"ping","id":1,"options":{"stream":true}}"#;
+        let error = decode_message(with_options, DialectSet::v2_only()).unwrap_err();
+        assert_eq!(error.code, -32600);
     }
 
     #[tokio::test]
