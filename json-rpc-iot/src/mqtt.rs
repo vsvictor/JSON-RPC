@@ -3,7 +3,12 @@
 //! MQTT 5 will on [`MqttConnectVersion::V5Will`]. [`encode_auth_frame`] writes
 //! one AUTH frame. Neither function opens a socket.
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use json_rpc_transport::{
@@ -499,16 +504,24 @@ pub enum MqttConnectVersion<'a> {
     },
 }
 
-/// Caller-held rows of one `u32` session expiry.
+/// Caller-held rows of one `u32` session expiry and, beside it, one filter.
 ///
 /// The value owns the rows. Replacing or dropping it forgets them. There is
 /// no process-wide store, file, or socket. [`Self::store`] keeps
 /// `session_expiry_secs` for [`MqttConnectVersion::V5CleanStart0`] and forgets
 /// the key for [`MqttConnectVersion::V5`]. [`Self::lookup`] does not remove a
-/// row. A stored `0` stays `Some(0)`.
+/// row and returns only the number. A stored `0` stays `Some(0)`.
+/// [`Self::store_subscription`] keeps one filter beside that number.
+/// [`Self::lookup_subscription`] returns the filter only after that call.
 #[derive(Clone, Debug)]
 pub struct MqttSessionTable {
-    rows: BTreeMap<String, u32>,
+    rows: BTreeMap<String, SessionRow>,
+}
+
+#[derive(Clone, Debug)]
+struct SessionRow {
+    expiry: u32,
+    filter: Option<String>,
 }
 
 impl MqttSessionTable {
@@ -550,7 +563,13 @@ impl MqttSessionTable {
             MqttConnectVersion::V5CleanStart0 {
                 session_expiry_secs,
             } => {
-                self.rows.insert(key.to_owned(), session_expiry_secs);
+                self.rows
+                    .entry(key.to_owned())
+                    .and_modify(|row| row.expiry = session_expiry_secs)
+                    .or_insert(SessionRow {
+                        expiry: session_expiry_secs,
+                        filter: None,
+                    });
                 Ok(Some(session_expiry_secs))
             }
             MqttConnectVersion::V5 { .. } => {
@@ -566,9 +585,75 @@ impl MqttSessionTable {
         }
     }
 
-    /// Read the stored expiry. The row stays.
+    /// Read the stored expiry. The row stays. The filter is not returned.
     pub fn lookup(&self, key: &str) -> Option<u32> {
-        self.rows.get(key).copied()
+        self.rows.get(key).map(|row| row.expiry)
+    }
+
+    /// Store one filter beside `session_expiry_secs`, or drop the row.
+    ///
+    /// [`MqttConnectVersion::V5CleanStart0`] writes its interval and `filter`
+    /// and returns that filter. [`MqttConnectVersion::V5`] removes the key,
+    /// the interval, and the filter, and returns `Ok(None)`. Any other variant
+    /// is rejected and leaves the table unchanged. A new table does not see
+    /// another table's filter. There is no file.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] `MQTT session key is empty`, `MQTT session key is
+    /// rejected`, and `MQTT session variant is rejected` match [`Self::store`].
+    /// `MQTT session filter is empty` names an empty filter on Clean Start 0.
+    /// `MQTT session filter is rejected` names a zero byte in that filter.
+    /// The error text does not include the key or the filter.
+    pub fn store_subscription(
+        &mut self,
+        key: &str,
+        version: MqttConnectVersion<'_>,
+        filter: &str,
+    ) -> Result<Option<String>, TransportError> {
+        if key.is_empty() {
+            return Err(TransportError::new("MQTT session key is empty"));
+        }
+        if key.as_bytes().contains(&0) {
+            return Err(TransportError::new("MQTT session key is rejected"));
+        }
+        match version {
+            MqttConnectVersion::V5CleanStart0 {
+                session_expiry_secs,
+            } => {
+                if filter.is_empty() {
+                    return Err(TransportError::new("MQTT session filter is empty"));
+                }
+                if filter.as_bytes().contains(&0) {
+                    return Err(TransportError::new("MQTT session filter is rejected"));
+                }
+                self.rows.insert(
+                    key.to_owned(),
+                    SessionRow {
+                        expiry: session_expiry_secs,
+                        filter: Some(filter.to_owned()),
+                    },
+                );
+                Ok(Some(filter.to_owned()))
+            }
+            MqttConnectVersion::V5 { .. } => {
+                self.rows.remove(key);
+                Ok(None)
+            }
+            MqttConnectVersion::V311
+            | MqttConnectVersion::V5Will { .. }
+            | MqttConnectVersion::V5ReceiveMaximum { .. }
+            | MqttConnectVersion::V5RequestResponse { .. } => {
+                Err(TransportError::new("MQTT session variant is rejected"))
+            }
+        }
+    }
+
+    /// Read the stored filter. `None` before [`Self::store_subscription`].
+    pub fn lookup_subscription(&self, key: &str) -> Option<&str> {
+        self.rows
+            .get(key)
+            .and_then(|row| row.filter.as_deref())
     }
 }
 
@@ -1186,13 +1271,14 @@ pub fn encode_auth_frame(reason: u8, method: &str) -> Result<Vec<u8>, TransportE
 
 /// Read the reason code from one MQTT 5.0 AUTH frame.
 ///
-/// `0x00`, `0x18`, and `0x19` are returned as `Ok`. A frame with remaining
-/// length zero is rejected. The function does not open a socket.
+/// `0x00`, `0x18`, and `0x19` are returned as `Ok`. The bytes `0xF0 0x00` are
+/// Success with no reason byte and no property block and return `Ok(0x00)`.
+/// The function does not open a socket.
 ///
 /// # Errors
 ///
-/// [`TransportError`] `MQTT AUTH is empty` when the buffer is empty, the
-/// remaining length is zero, or the property length is zero. `MQTT AUTH frame
+/// [`TransportError`] `MQTT AUTH is empty` when the buffer is empty or the
+/// property length is zero. `MQTT AUTH frame
 /// is too long` when the property block is longer than 127 bytes.
 /// `MQTT AUTH method is empty` when the method string is empty.
 /// `MQTT AUTH method is rejected` when the method contains a zero byte, is not
@@ -1212,6 +1298,9 @@ pub fn decode_auth_frame(bytes: &[u8]) -> Result<u8, TransportError> {
         return Err(TransportError::new("MQTT AUTH is rejected"));
     }
     if remaining == 0 {
+        if bytes.len() == 2 && bytes[1] == 0x00 {
+            return Ok(0x00);
+        }
         return Err(TransportError::new("MQTT AUTH is empty"));
     }
     let body = &bytes[header..];
@@ -1300,6 +1389,930 @@ fn read_auth_remaining_length(bytes: &[u8]) -> Result<(usize, usize), TransportE
         multiplier = multiplier.saturating_mul(128);
     }
     Err(TransportError::new("MQTT AUTH is rejected"))
+}
+
+/// AUTH Success with no method and no authentication data.
+///
+/// The bytes are exactly `0xF0 0x00`. [`encode_auth_frame`] is a different
+/// frame and still writes Authentication Method `0x15`. This function does
+/// not open a socket.
+pub fn encode_auth_success() -> Vec<u8> {
+    vec![0xF0, 0x00]
+}
+
+/// Write one AUTH frame that carries Authentication Method `0x15` and one
+/// Authentication Data `0x16`.
+///
+/// `data` is binary. A zero byte in `data` is written. An empty `data` is
+/// rejected. The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] uses the same reason and method errors as
+/// [`encode_auth_frame`]. `MQTT AUTH data is empty` names an empty `data`.
+/// `MQTT AUTH frame is too long` names a block that does not fit. The error
+/// text does not include the method or the data.
+pub fn encode_auth_data(reason: u8, method: &str, data: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if !is_auth_reason(reason) {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    if method.is_empty() {
+        return Err(TransportError::new("MQTT AUTH method is empty"));
+    }
+    if method.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    if data.is_empty() {
+        return Err(TransportError::new("MQTT AUTH data is empty"));
+    }
+    let Ok(method_len) = u16::try_from(method.len()) else {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    };
+    let Ok(data_len) = u16::try_from(data.len()) else {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    };
+    let block = 1 + 2 + method.len() + 1 + 2 + data.len();
+    if block > 127 {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    }
+    let mut variable = Vec::with_capacity(block + 2);
+    variable.push(reason);
+    let Ok(property_len) = u8::try_from(block) else {
+        return Err(TransportError::new("MQTT AUTH frame is too long"));
+    };
+    variable.push(property_len);
+    variable.push(0x15);
+    variable.extend_from_slice(&method_len.to_be_bytes());
+    variable.extend_from_slice(method.as_bytes());
+    variable.push(0x16);
+    variable.extend_from_slice(&data_len.to_be_bytes());
+    variable.extend_from_slice(data);
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0xF0);
+    push_auth_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+/// Read reason and Authentication Data from one AUTH frame.
+///
+/// The property block is Authentication Method `0x15` followed by one `0x16`.
+/// A frame whose only property is `0x16` is rejected. The function does not
+/// open a socket and does not compare the bytes with a secret.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT AUTH data is empty` when the `0x16` length is 0.
+/// `MQTT AUTH method is rejected` when `0x15` is absent or the method is not
+/// one UTF-8 string. Other failures use the [`decode_auth_frame`] texts.
+pub fn decode_auth_data(bytes: &[u8]) -> Result<(u8, Vec<u8>), TransportError> {
+    let reason = decode_auth_frame_reason(bytes)?;
+    let properties = auth_properties(bytes)?;
+    if properties.first() != Some(&0x15) {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    if properties.len() < 3 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let method_len = usize::from(u16::from_be_bytes([properties[1], properties[2]]));
+    let method_end = 3 + method_len;
+    if method_end > properties.len() {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let method = &properties[3..method_end];
+    if method.is_empty() {
+        return Err(TransportError::new("MQTT AUTH method is empty"));
+    }
+    if method.contains(&0) || std::str::from_utf8(method).is_err() {
+        return Err(TransportError::new("MQTT AUTH method is rejected"));
+    }
+    let rest = &properties[method_end..];
+    if rest.first() != Some(&0x16) {
+        return Err(TransportError::new("MQTT AUTH data is rejected"));
+    }
+    if rest.len() < 3 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let data_len = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
+    if data_len == 0 {
+        return Err(TransportError::new("MQTT AUTH data is empty"));
+    }
+    if 3 + data_len != rest.len() {
+        return Err(TransportError::new("MQTT AUTH data is rejected"));
+    }
+    Ok((reason, rest[3..].to_vec()))
+}
+
+/// Two AUTH frames for one challenge, without a socket and without a secret.
+///
+/// Both frames use reason `0x18`, the same method, and the caller's two
+/// binary values. The second value is not derived from the first. Reason
+/// `0x00` and `0x19` stay valid on [`encode_auth_data`] and are not this pair.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT AUTH data is empty` when either value is empty,
+/// and `MQTT AUTH data is rejected` when the two values are equal. Method
+/// errors match [`encode_auth_data`].
+pub fn encode_auth_challenge(
+    method: &str,
+    first: &[u8],
+    second: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), TransportError> {
+    if first.is_empty() || second.is_empty() {
+        return Err(TransportError::new("MQTT AUTH data is empty"));
+    }
+    if first == second {
+        return Err(TransportError::new("MQTT AUTH data is rejected"));
+    }
+    let first_frame = encode_auth_data(0x18, method, first)?;
+    let second_frame = encode_auth_data(0x18, method, second)?;
+    Ok((first_frame, second_frame))
+}
+
+/// CONNECT with one Maximum Packet Size `0x27`.
+///
+/// Level `0x05`, flags `0x02`, and one four-byte integer from 1. Zero is
+/// rejected. The property is not written as zero when it is absent: this
+/// function is the only writer, and [`encode_connect_frame`] does not grow a
+/// `0x27`. The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT maximum packet size is rejected` when `maximum`
+/// is `0`. Client-id errors match [`encode_connect_frame`].
+pub fn encode_connect_maximum_packet_size(
+    client_id: &str,
+    keep_alive_secs: u16,
+    maximum: u32,
+) -> Result<Vec<u8>, TransportError> {
+    if maximum == 0 {
+        return Err(TransportError::new("MQTT maximum packet size is rejected"));
+    }
+    let mut properties = Vec::with_capacity(5);
+    properties.push(0x27);
+    properties.extend_from_slice(&maximum.to_be_bytes());
+    finish_connect(connect_head(
+        0x05,
+        0x02,
+        keep_alive_secs,
+        &properties,
+        client_id,
+    )?)
+}
+
+/// CONNECT with one Topic Alias Maximum `0x22`.
+///
+/// The value is two bytes, `0..=65535`. Zero is written and means this CONNECT
+/// does not accept an alias. An absent property is not replaced by zero.
+/// [`encode_publish_topic_alias`] still rejects alias `0` and does not read
+/// this maximum. The function does not open a socket.
+pub fn encode_connect_topic_alias_maximum(
+    client_id: &str,
+    keep_alive_secs: u16,
+    maximum: u16,
+) -> Result<Vec<u8>, TransportError> {
+    let mut properties = Vec::with_capacity(3);
+    properties.push(0x22);
+    properties.extend_from_slice(&maximum.to_be_bytes());
+    finish_connect(connect_head(
+        0x05,
+        0x02,
+        keep_alive_secs,
+        &properties,
+        client_id,
+    )?)
+}
+
+/// CONNECT with Session Expiry `0x11`, Request Problem Information `0x17`,
+/// and one User Property `0x26` in the CONNECT block.
+///
+/// Flags stay `0x02` and the level stays `0x05`. `0x17` is one byte, `0` or
+/// `1`. The user property is one non-empty UTF-8 pair and is not a will
+/// property. The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT request problem is rejected` names a byte other
+/// than `0` or `1`. `MQTT user property is empty` and `MQTT user property is
+/// rejected` name an empty side and a zero byte. The error text does not
+/// include the key or the value.
+pub fn encode_connect_problem_information(
+    client_id: &str,
+    keep_alive_secs: u16,
+    session_expiry_secs: u32,
+    request_problem: u8,
+    key: &str,
+    value: &str,
+) -> Result<Vec<u8>, TransportError> {
+    if request_problem > 1 {
+        return Err(TransportError::new("MQTT request problem is rejected"));
+    }
+    let mut properties = Vec::new();
+    properties.push(0x11);
+    properties.extend_from_slice(&session_expiry_secs.to_be_bytes());
+    properties.push(0x17);
+    properties.push(request_problem);
+    properties.push(0x26);
+    push_mqtt_utf8(
+        &mut properties,
+        key,
+        "MQTT user property is empty",
+        "MQTT user property is rejected",
+    )?;
+    push_mqtt_utf8(
+        &mut properties,
+        value,
+        "MQTT user property is empty",
+        "MQTT user property is rejected",
+    )?;
+    finish_connect(connect_head(
+        0x05,
+        0x02,
+        keep_alive_secs,
+        &properties,
+        client_id,
+    )?)
+}
+
+/// CONNECT will plus one User Property `0x26` on the will.
+///
+/// Connect properties stay Session Expiry `0x11`. The will block is the
+/// optional Delay `0x18` and then one `0x26`. [`encode_connect_frame`] still
+/// writes a will property length of `0` or one `0x18` when this function is
+/// not used. The function does not open a socket.
+pub fn encode_connect_will_user(
+    session_expiry_secs: u32,
+    qos: u8,
+    retain: bool,
+    delay_secs: Option<u32>,
+    topic: &str,
+    body: &[u8],
+    client_id: &str,
+    keep_alive_secs: u16,
+    key: &str,
+    value: &str,
+) -> Result<Vec<u8>, TransportError> {
+    let flags = will_connect_flags(qos, retain)?;
+    let mut properties = Vec::with_capacity(5);
+    properties.push(0x11);
+    properties.extend_from_slice(&session_expiry_secs.to_be_bytes());
+    let mut variable = connect_head(0x05, flags, keep_alive_secs, &properties, client_id)?;
+    push_will_user(&mut variable, delay_secs, topic, body, key, value)?;
+    finish_connect(variable)
+}
+
+/// Read one user-property pair.
+///
+/// An optional leading Will Delay `0x18` is skipped. The rest is exactly one
+/// `0x26`. A second pair, an empty side, and a zero byte are rejected.
+pub fn read_user_property(properties: &[u8]) -> Result<(String, String), TransportError> {
+    let mut rest = properties;
+    if rest.first() == Some(&0x18) {
+        if rest.len() < 5 {
+            return Err(TransportError::new("MQTT user property is rejected"));
+        }
+        rest = &rest[5..];
+    }
+    if rest.first() != Some(&0x26) {
+        return Err(TransportError::new("MQTT user property is rejected"));
+    }
+    let (key, rest) = read_mqtt_utf8(&rest[1..])?;
+    let (value, rest) = read_mqtt_utf8(rest)?;
+    if !rest.is_empty() {
+        return Err(TransportError::new("MQTT user property is rejected"));
+    }
+    Ok((key, value))
+}
+
+/// SUBSCRIBE with exactly two filters, in order, each with options `0x00`.
+///
+/// There is no `$share/` filter and no Subscription Identifier. Packet id `0`
+/// is rejected. [`encode_subscribe_frame`] stays one filter. The function
+/// does not open a socket.
+pub fn encode_subscribe_two_filters(
+    packet_id: u16,
+    first: &str,
+    second: &str,
+) -> Result<Vec<u8>, TransportError> {
+    if packet_id == 0 {
+        return Err(TransportError::new("MQTT subscribe packet id is rejected"));
+    }
+    reject_plain_filter(first)?;
+    reject_plain_filter(second)?;
+    let mut variable = Vec::new();
+    variable.extend_from_slice(&packet_id.to_be_bytes());
+    variable.push(0x00);
+    push_subscribe_filter(&mut variable, first, 0x00)?;
+    push_subscribe_filter(&mut variable, second, 0x00)?;
+    finish_subscribe(variable)
+}
+
+/// Read the two filters from [`encode_subscribe_two_filters`].
+pub fn decode_subscribe_two_filters(bytes: &[u8]) -> Result<(String, String), TransportError> {
+    let body = subscribe_body(bytes)?;
+    if body.first() != Some(&0x00) {
+        return Err(subscribe_rejected());
+    }
+    let (first, rest) = read_subscribe_filter(&body[1..], 0x00)?;
+    let (second, rest) = read_subscribe_filter(rest, 0x00)?;
+    if !rest.is_empty() {
+        return Err(subscribe_rejected());
+    }
+    Ok((first, second))
+}
+
+/// SUBSCRIBE of one filter whose Subscription Options byte is `0x01`.
+///
+/// A byte with bit 6 or bit 7 set is rejected. Any other non-zero value is
+/// not written. [`decode_subscribe_frame`] still rejects `0x01`. The function
+/// does not open a socket.
+pub fn encode_subscribe_options(
+    packet_id: u16,
+    filter: &str,
+    options: u8,
+) -> Result<Vec<u8>, TransportError> {
+    if packet_id == 0 {
+        return Err(TransportError::new("MQTT subscribe packet id is rejected"));
+    }
+    if options & 0x40 != 0 || options & 0x80 != 0 || options != 0x01 {
+        return Err(TransportError::new("MQTT subscribe options are rejected"));
+    }
+    reject_plain_filter(filter)?;
+    let mut variable = Vec::new();
+    variable.extend_from_slice(&packet_id.to_be_bytes());
+    variable.push(0x00);
+    push_subscribe_filter(&mut variable, filter, options)?;
+    finish_subscribe(variable)
+}
+
+/// Read the options byte written by [`encode_subscribe_options`].
+pub fn decode_subscribe_options(bytes: &[u8]) -> Result<u8, TransportError> {
+    let body = subscribe_body(bytes)?;
+    if body.first() != Some(&0x00) {
+        return Err(subscribe_rejected());
+    }
+    let (_filter, rest) = read_subscribe_filter(&body[1..], 0x01)?;
+    if !rest.is_empty() {
+        return Err(subscribe_rejected());
+    }
+    Ok(0x01)
+}
+
+/// PUBLISH QoS 0 that carries Subscription Identifier `0x0B`.
+///
+/// The identifier is a variable byte integer from 1. Zero is rejected.
+/// [`encode_publish_topic_alias`] does not grow this property. The function
+/// does not open a socket.
+pub fn encode_publish_subscription_id(
+    topic: &str,
+    identifier: u32,
+) -> Result<Vec<u8>, TransportError> {
+    let identifier = checked_subscription_identifier(identifier)?;
+    let topic_len = checked_publish_topic(topic, false)?;
+    let mut properties = Vec::new();
+    properties.push(0x0b);
+    push_variable_byte_integer(&mut properties, identifier);
+    let Ok(property_len) = u8::try_from(properties.len()) else {
+        return Err(TransportError::new("MQTT publish frame is too long"));
+    };
+    let mut variable = Vec::new();
+    variable.extend_from_slice(&topic_len.to_be_bytes());
+    variable.extend_from_slice(topic.as_bytes());
+    variable.push(property_len);
+    variable.extend_from_slice(&properties);
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0x30);
+    push_publish_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+/// Read the Subscription Identifier from [`encode_publish_subscription_id`].
+pub fn decode_publish_subscription_id(bytes: &[u8]) -> Result<u32, TransportError> {
+    if bytes.first() != Some(&0x30) {
+        return Err(TransportError::new("MQTT publish is rejected"));
+    }
+    let (remaining, length_bytes) = read_publish_remaining_length(&bytes[1..])?;
+    let header = 1 + length_bytes;
+    if bytes.len() < header || bytes.len() - header != remaining {
+        return Err(TransportError::new("MQTT publish is rejected"));
+    }
+    let body = &bytes[header..];
+    if body.len() < 4 {
+        return Err(TransportError::new("MQTT publish is rejected"));
+    }
+    let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let topic_end = 2 + topic_len;
+    if body.len() < topic_end + 2 {
+        return Err(TransportError::new("MQTT publish is rejected"));
+    }
+    let property_len = usize::from(body[topic_end]);
+    let properties = body
+        .get(topic_end + 1..topic_end + 1 + property_len)
+        .ok_or_else(|| TransportError::new("MQTT publish is rejected"))?;
+    if properties.len() + topic_end + 1 != body.len() {
+        return Err(TransportError::new("MQTT publish is rejected"));
+    }
+    if properties.first() != Some(&0x0b) {
+        return Err(subscribe_identifier_rejected());
+    }
+    let (value, used) = read_bounded_vbi(&properties[1..])?;
+    if used + 1 != properties.len() {
+        return Err(subscribe_identifier_rejected());
+    }
+    checked_subscription_identifier(value)
+}
+
+/// PUBLISH QoS 1 (`0x32`) or QoS 2 (`0x34`) with a packet id and a body.
+///
+/// DUP and RETAIN stay clear. Packet id `0` and an empty body are rejected.
+/// [`encode_publish_topic_alias`] stays `0x30` and has neither field. The
+/// function does not open a socket.
+pub fn encode_publish_qos(
+    qos: u8,
+    topic: &str,
+    packet_id: u16,
+    body: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let header = match qos {
+        1 => 0x32,
+        2 => 0x34,
+        _ => return Err(TransportError::new("MQTT publish qos is rejected")),
+    };
+    if packet_id == 0 {
+        return Err(TransportError::new("MQTT publish packet id is rejected"));
+    }
+    if body.is_empty() {
+        return Err(TransportError::new("MQTT publish body is empty"));
+    }
+    let topic_len = checked_publish_topic(topic, false)?;
+    let mut variable = Vec::new();
+    variable.extend_from_slice(&topic_len.to_be_bytes());
+    variable.extend_from_slice(topic.as_bytes());
+    variable.extend_from_slice(&packet_id.to_be_bytes());
+    variable.push(0x00);
+    variable.extend_from_slice(body);
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(header);
+    push_publish_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+/// Quota that starts at `65535` when Receive Maximum is absent.
+///
+/// `Some(0)` is rejected. `Some(n)` starts at `n`. QoS 0 does not decrement.
+/// QoS 1 decrements by one and a later confirm of that packet id returns one,
+/// never above the start. [`spend_receive_quota`] does not read QoS and still
+/// returns `None` for an absent quota. There is no broker and no socket.
+#[derive(Clone, Debug)]
+pub struct ServerReceiveQuota {
+    start: u16,
+    left: u16,
+    outstanding: BTreeSet<u16>,
+}
+
+impl ServerReceiveQuota {
+    /// `None` is an absent `0x21` and starts at `65535`.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] `MQTT receive quota is rejected` when the property
+    /// is present and zero.
+    pub fn start(maximum: Option<u16>) -> Result<Self, TransportError> {
+        let start = match maximum {
+            None => 65535,
+            Some(0) => return Err(TransportError::new("MQTT receive quota is rejected")),
+            Some(value) => value,
+        };
+        Ok(Self {
+            start,
+            left: start,
+            outstanding: BTreeSet::new(),
+        })
+    }
+
+    /// Bytes still available.
+    pub fn left(&self) -> u16 {
+        self.left
+    }
+
+    /// Count one publish. QoS 0 leaves the number. QoS 1 spends one.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] `MQTT publish qos is rejected` for a QoS other than
+    /// `0` or `1`, `MQTT publish packet id is rejected` when a QoS 1 packet id
+    /// is `0` or already outstanding, and `MQTT receive quota is rejected`
+    /// when a QoS 1 publish finds zero.
+    pub fn publish(&mut self, qos: u8, packet_id: u16) -> Result<(), TransportError> {
+        match qos {
+            0 => Ok(()),
+            1 => {
+                if packet_id == 0 || self.outstanding.contains(&packet_id) {
+                    return Err(TransportError::new("MQTT publish packet id is rejected"));
+                }
+                if self.left == 0 {
+                    return Err(TransportError::new("MQTT receive quota is rejected"));
+                }
+                self.left -= 1;
+                self.outstanding.insert(packet_id);
+                Ok(())
+            }
+            _ => Err(TransportError::new("MQTT publish qos is rejected")),
+        }
+    }
+
+    /// Return one after a QoS 1 publish with this packet id.
+    ///
+    /// A second confirm of the same id, and an unknown id, do not increment.
+    /// The number does not rise above the start.
+    pub fn confirm(&mut self, packet_id: u16) {
+        if !self.outstanding.remove(&packet_id) {
+            return;
+        }
+        if self.left < self.start {
+            self.left += 1;
+        }
+    }
+}
+
+/// Topic-alias memory owned by this value. There is no file and no socket.
+///
+/// The first call stores the topic and writes it with `0x23`. A later call
+/// for the same alias writes an empty topic and `0x23`. [`Self::lookup`]
+/// returns the stored topic. [`encode_publish_topic_alias`] has no memory.
+#[derive(Clone, Debug)]
+pub struct TopicAliasTable {
+    maximum: u16,
+    rows: BTreeMap<u16, String>,
+}
+
+impl TopicAliasTable {
+    /// `maximum` is the Topic Alias Maximum from property `0x22`.
+    pub fn new(maximum: u16) -> Self {
+        Self {
+            maximum,
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// Write the next PUBLISH for `alias`.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] `MQTT topic alias maximum is rejected` when the
+    /// maximum is `0`. `MQTT topic alias is rejected` when `alias` is `0` or
+    /// greater than the maximum. `MQTT publish topic is empty` on the first
+    /// call with an empty topic. A zero byte in the topic is rejected. The
+    /// error text does not include the topic or the alias.
+    pub fn publish(&mut self, topic: &str, alias: u16) -> Result<Vec<u8>, TransportError> {
+        if self.maximum == 0 {
+            return Err(TransportError::new("MQTT topic alias maximum is rejected"));
+        }
+        if alias == 0 || alias > self.maximum {
+            return Err(TransportError::new("MQTT topic alias is rejected"));
+        }
+        if topic.as_bytes().contains(&0) {
+            return Err(TransportError::new("MQTT publish topic is rejected"));
+        }
+        if self.rows.contains_key(&alias) {
+            return encode_publish_topic_alias("", alias);
+        }
+        if topic.is_empty() {
+            return Err(TransportError::new("MQTT publish topic is empty"));
+        }
+        let frame = encode_publish_topic_alias(topic, alias)?;
+        self.rows.insert(alias, topic.to_owned());
+        Ok(frame)
+    }
+
+    /// Drop the stored topic. A new value does not see it.
+    pub fn forget(&mut self, alias: u16) {
+        self.rows.remove(&alias);
+    }
+
+    /// The topic stored for `alias`.
+    pub fn lookup(&self, alias: u16) -> Option<&str> {
+        self.rows.get(&alias).map(String::as_str)
+    }
+}
+
+/// Read reason and the UTF-8 Response Information `0x1A` from one MQTT 5 CONNACK.
+///
+/// An absent `0x1A` returns the reason and `None`. A length of `0` returns an
+/// empty string. [`decode_connack_v5`] still returns only the reason.
+/// A 3.1.1 CONNACK is rejected. The function does not open a socket.
+///
+/// # Errors
+///
+/// [`TransportError`] `MQTT CONNACK is rejected` for a header or length that
+/// is not one MQTT 5 CONNACK. `MQTT response information is rejected` when the
+/// string contains a zero byte or the block is not one `0x1A`.
+pub fn decode_connack_response_information(
+    bytes: &[u8],
+) -> Result<(u8, Option<String>), TransportError> {
+    let rejected = || TransportError::new("MQTT CONNACK is rejected");
+    if bytes.first() != Some(&0x20) || bytes.len() < 5 {
+        return Err(rejected());
+    }
+    let remaining = usize::from(bytes[1]);
+    if bytes[1] > 127 || remaining + 2 != bytes.len() || remaining < 3 {
+        return Err(rejected());
+    }
+    if bytes[2] & !0x01 != 0 {
+        return Err(rejected());
+    }
+    let property_len = usize::from(bytes[4]);
+    if property_len > 127 || property_len + 3 != remaining {
+        return Err(rejected());
+    }
+    let reason = bytes[3];
+    let properties = &bytes[5..5 + property_len];
+    if properties.is_empty() {
+        return Ok((reason, None));
+    }
+    if properties[0] != 0x1a {
+        return Err(TransportError::new("MQTT response information is rejected"));
+    }
+    if properties.len() < 3 {
+        return Err(rejected());
+    }
+    let text_len = usize::from(u16::from_be_bytes([properties[1], properties[2]]));
+    if 3 + text_len != properties.len() {
+        return Err(rejected());
+    }
+    let text = &properties[3..];
+    if text.contains(&0) {
+        return Err(TransportError::new("MQTT response information is rejected"));
+    }
+    let value = std::str::from_utf8(text)
+        .map_err(|_| TransportError::new("MQTT response information is rejected"))?;
+    Ok((reason, Some(value.to_owned())))
+}
+
+fn decode_auth_frame_reason(bytes: &[u8]) -> Result<u8, TransportError> {
+    if bytes.is_empty() {
+        return Err(TransportError::new("MQTT AUTH is empty"));
+    }
+    if bytes[0] != 0xF0 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let (remaining, length_bytes) = read_auth_remaining_length(&bytes[1..])?;
+    let header = 1 + length_bytes;
+    if bytes.len() < header || bytes.len() - header != remaining || remaining < 2 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let reason = bytes[header];
+    if !is_auth_reason(reason) {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    Ok(reason)
+}
+
+fn auth_properties(bytes: &[u8]) -> Result<&[u8], TransportError> {
+    let (_remaining, length_bytes) = read_auth_remaining_length(&bytes[1..])?;
+    let header = 1 + length_bytes;
+    let body = &bytes[header..];
+    if body.len() < 2 {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    let property_len = usize::from(body[1]);
+    if property_len == 0 {
+        return Err(TransportError::new("MQTT AUTH is empty"));
+    }
+    if property_len > 127 || property_len + 2 != body.len() {
+        return Err(TransportError::new("MQTT AUTH is rejected"));
+    }
+    Ok(&body[2..])
+}
+
+fn connect_head(
+    level: u8,
+    flags: u8,
+    keep_alive_secs: u16,
+    properties: &[u8],
+    client_id: &str,
+) -> Result<Vec<u8>, TransportError> {
+    if client_id.is_empty() {
+        return Err(TransportError::new("MQTT client id is empty"));
+    }
+    if client_id.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT client id is rejected"));
+    }
+    let Ok(id_len) = u16::try_from(client_id.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    let Ok(property_len) = u8::try_from(properties.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    let mut variable = Vec::with_capacity(16 + properties.len() + client_id.len());
+    variable.extend_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T']);
+    variable.push(level);
+    variable.push(flags);
+    variable.extend_from_slice(&keep_alive_secs.to_be_bytes());
+    variable.push(property_len);
+    variable.extend_from_slice(properties);
+    variable.extend_from_slice(&id_len.to_be_bytes());
+    variable.extend_from_slice(client_id.as_bytes());
+    Ok(variable)
+}
+
+fn finish_connect(variable: Vec<u8>) -> Result<Vec<u8>, TransportError> {
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0x10);
+    push_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+fn push_mqtt_utf8(
+    out: &mut Vec<u8>,
+    text: &str,
+    empty: &'static str,
+    rejected: &'static str,
+) -> Result<(), TransportError> {
+    if text.is_empty() {
+        return Err(TransportError::new(empty));
+    }
+    if text.as_bytes().contains(&0) {
+        return Err(TransportError::new(rejected));
+    }
+    let Ok(len) = u16::try_from(text.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn read_mqtt_utf8(bytes: &[u8]) -> Result<(String, &[u8]), TransportError> {
+    if bytes.len() < 2 {
+        return Err(TransportError::new("MQTT user property is rejected"));
+    }
+    let len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let end = 2 + len;
+    if end > bytes.len() {
+        return Err(TransportError::new("MQTT user property is rejected"));
+    }
+    let text = &bytes[2..end];
+    if text.is_empty() {
+        return Err(TransportError::new("MQTT user property is empty"));
+    }
+    if text.contains(&0) || std::str::from_utf8(text).is_err() {
+        return Err(TransportError::new("MQTT user property is rejected"));
+    }
+    let value = std::str::from_utf8(text)
+        .map_err(|_| TransportError::new("MQTT user property is rejected"))?
+        .to_owned();
+    Ok((value, &bytes[end..]))
+}
+
+fn push_will_user(
+    variable: &mut Vec<u8>,
+    delay_secs: Option<u32>,
+    topic: &str,
+    body: &[u8],
+    key: &str,
+    value: &str,
+) -> Result<(), TransportError> {
+    if topic.is_empty() {
+        return Err(TransportError::new("MQTT will topic is empty"));
+    }
+    if topic.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT will topic is rejected"));
+    }
+    let Ok(topic_len) = u16::try_from(topic.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    let Ok(body_len) = u16::try_from(body.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    let mut properties = Vec::new();
+    if let Some(delay_secs) = delay_secs {
+        properties.push(0x18);
+        properties.extend_from_slice(&delay_secs.to_be_bytes());
+    }
+    properties.push(0x26);
+    push_mqtt_utf8(
+        &mut properties,
+        key,
+        "MQTT user property is empty",
+        "MQTT user property is rejected",
+    )?;
+    push_mqtt_utf8(
+        &mut properties,
+        value,
+        "MQTT user property is empty",
+        "MQTT user property is rejected",
+    )?;
+    let Ok(property_len) = u8::try_from(properties.len()) else {
+        return Err(TransportError::new("MQTT connect frame is too long"));
+    };
+    variable.push(property_len);
+    variable.extend_from_slice(&properties);
+    variable.extend_from_slice(&topic_len.to_be_bytes());
+    variable.extend_from_slice(topic.as_bytes());
+    variable.extend_from_slice(&body_len.to_be_bytes());
+    variable.extend_from_slice(body);
+    Ok(())
+}
+
+fn reject_plain_filter(filter: &str) -> Result<(), TransportError> {
+    if filter.is_empty() {
+        return Err(TransportError::new("MQTT subscribe filter is empty"));
+    }
+    if filter.as_bytes().contains(&0) || filter.as_bytes().starts_with(b"$share/") {
+        return Err(TransportError::new("MQTT subscribe filter is rejected"));
+    }
+    if u16::try_from(filter.len()).is_err() {
+        return Err(TransportError::new("MQTT subscribe frame is too long"));
+    }
+    Ok(())
+}
+
+fn push_subscribe_filter(out: &mut Vec<u8>, filter: &str, options: u8) -> Result<(), TransportError> {
+    let Ok(filter_len) = u16::try_from(filter.len()) else {
+        return Err(TransportError::new("MQTT subscribe frame is too long"));
+    };
+    out.extend_from_slice(&filter_len.to_be_bytes());
+    out.extend_from_slice(filter.as_bytes());
+    out.push(options);
+    Ok(())
+}
+
+fn finish_subscribe(variable: Vec<u8>) -> Result<Vec<u8>, TransportError> {
+    let mut frame = Vec::with_capacity(5 + variable.len());
+    frame.push(0x82);
+    push_subscribe_remaining_length(&mut frame, variable.len())?;
+    frame.extend(variable);
+    Ok(frame)
+}
+
+fn subscribe_body(bytes: &[u8]) -> Result<&[u8], TransportError> {
+    if bytes.is_empty() {
+        return Err(TransportError::new("MQTT subscribe is empty"));
+    }
+    if bytes[0] != 0x82 {
+        return Err(subscribe_rejected());
+    }
+    let (remaining, length_bytes) = read_subscribe_remaining_length(&bytes[1..])?;
+    let header = 1 + length_bytes;
+    if bytes.len() < header || bytes.len() - header != remaining || remaining < 3 {
+        return Err(subscribe_rejected());
+    }
+    let body = &bytes[header..];
+    if u16::from_be_bytes([body[0], body[1]]) == 0 {
+        return Err(subscribe_rejected());
+    }
+    Ok(&body[2..])
+}
+
+fn read_subscribe_filter(bytes: &[u8], options: u8) -> Result<(String, &[u8]), TransportError> {
+    if bytes.len() < 3 {
+        return Err(subscribe_rejected());
+    }
+    let filter_len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let end = 2 + filter_len;
+    if bytes.len() < end + 1 {
+        return Err(subscribe_rejected());
+    }
+    if bytes[end] != options {
+        return Err(subscribe_rejected());
+    }
+    let filter = std::str::from_utf8(&bytes[2..end]).map_err(|_| subscribe_filter_rejected())?;
+    reject_plain_filter(filter)?;
+    Ok((filter.to_owned(), &bytes[end + 1..]))
+}
+
+fn checked_publish_topic(topic: &str, allow_empty: bool) -> Result<u16, TransportError> {
+    if topic.is_empty() && !allow_empty {
+        return Err(TransportError::new("MQTT publish topic is empty"));
+    }
+    if topic.as_bytes().contains(&0) {
+        return Err(TransportError::new("MQTT publish topic is rejected"));
+    }
+    u16::try_from(topic.len()).map_err(|_| TransportError::new("MQTT publish frame is too long"))
+}
+
+fn read_publish_remaining_length(bytes: &[u8]) -> Result<(usize, usize), TransportError> {
+    let mut value: usize = 0;
+    let mut multiplier: usize = 1;
+    for index in 0..4 {
+        let Some(&byte) = bytes.get(index) else {
+            return Err(TransportError::new("MQTT publish is rejected"));
+        };
+        value = value.saturating_add(usize::from(byte & 0x7f).saturating_mul(multiplier));
+        if byte & 0x80 == 0 {
+            if value > 268_435_455 {
+                return Err(TransportError::new("MQTT publish frame is too long"));
+            }
+            return Ok((value, index + 1));
+        }
+        multiplier = multiplier.saturating_mul(128);
+    }
+    Err(TransportError::new("MQTT publish is rejected"))
 }
 
 /// `rumqttc` rejects a URL that omits `client_id`. Callers replace that id.
@@ -2045,8 +3058,8 @@ mod tests {
             "MQTT AUTH is empty"
         );
         assert_eq!(
-            decode_auth_frame(&[0xf0, 0x00]).unwrap_err().to_string(),
-            "MQTT AUTH is empty"
+            decode_auth_frame(&[0xf0, 0x00]).unwrap(),
+            0x00
         );
         assert_eq!(
             decode_auth_frame(&[0xf0, 0x02, 0x00, 0x00])
@@ -2692,6 +3705,485 @@ mod tests {
         assert_eq!(seen.as_ref(), note);
         let queued = router.receive_push().await.unwrap();
         assert_eq!(queued.as_ref(), note);
+    }
+
+    #[test]
+    fn mqtt5_maximum_packet_size_is_one_property() {
+        let frame = encode_connect_maximum_packet_size("rpc-a", 15, 128).unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x10, 0x17, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x05, 0x27,
+                0x00, 0x00, 0x00, 0x80, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        let one = encode_connect_maximum_packet_size("rpc-a", 15, 1).unwrap();
+        assert_eq!(&one[13..18], &[0x27, 0x00, 0x00, 0x00, 0x01]);
+        let zero = encode_connect_maximum_packet_size("rpc-a", 15, 0).unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT maximum packet size is rejected");
+        assert!(!zero.to_string().contains('0'));
+        let existing = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 60,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert!(!existing.contains(&0x27));
+    }
+
+    #[test]
+    fn mqtt5_auth_success_is_two_bytes() {
+        assert_eq!(encode_auth_success(), [0xf0, 0x00]);
+        assert_eq!(decode_auth_frame(&[0xf0, 0x00]).unwrap(), 0x00);
+        let with_method = encode_auth_frame(0x00, "json-rpc").unwrap();
+        assert!(with_method.contains(&0x15));
+        assert_ne!(with_method, [0xf0, 0x00]);
+        assert_eq!(
+            decode_auth_frame(&[]).unwrap_err().to_string(),
+            "MQTT AUTH is empty"
+        );
+        assert_eq!(
+            decode_auth_frame(&[0xf0, 0x02, 0x00, 0x00])
+                .unwrap_err()
+                .to_string(),
+            "MQTT AUTH is empty"
+        );
+        assert_eq!(
+            decode_auth_frame(&[0xf0, 0x02, 0x18, 0x00])
+                .unwrap_err()
+                .to_string(),
+            "MQTT AUTH is empty"
+        );
+    }
+
+    #[test]
+    fn mqtt5_auth_data_follows_the_method() {
+        let frame = encode_auth_data(0x18, "json-rpc", &[0x00, 0x61]).unwrap();
+        assert_eq!(
+            frame,
+            [
+                0xf0, 0x12, 0x18, 0x10, 0x15, 0x00, 0x08, 0x6a, 0x73, 0x6f, 0x6e, 0x2d, 0x72, 0x70,
+                0x63, 0x16, 0x00, 0x02, 0x00, 0x61,
+            ]
+        );
+        let (reason, data) = decode_auth_data(&frame).unwrap();
+        assert_eq!(reason, 0x18);
+        assert_eq!(data, [0x00, 0x61]);
+        let empty = encode_auth_data(0x18, "json-rpc", &[]).unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT AUTH data is empty");
+        let only_data = decode_auth_frame(&[0xf0, 0x06, 0x18, 0x04, 0x16, 0x00, 0x01, 0x61]).unwrap_err();
+        assert_eq!(only_data.to_string(), "MQTT AUTH method is rejected");
+        assert!(!only_data.to_string().contains('a'));
+        let also = decode_auth_data(&[0xf0, 0x06, 0x18, 0x04, 0x16, 0x00, 0x01, 0x61]).unwrap_err();
+        assert_eq!(also.to_string(), "MQTT AUTH method is rejected");
+    }
+
+    #[test]
+    fn mqtt5_auth_challenge_is_one_pair() {
+        let (first, second) = encode_auth_challenge("json-rpc", b"one", b"two").unwrap();
+        let (reason, data) = decode_auth_data(&first).unwrap();
+        assert_eq!(reason, 0x18);
+        assert_eq!(data, b"one");
+        let (reason, data) = decode_auth_data(&second).unwrap();
+        assert_eq!(reason, 0x18);
+        assert_eq!(data, b"two");
+        assert_ne!(first, second);
+        let same = encode_auth_challenge("json-rpc", b"one", b"one").unwrap_err();
+        assert_eq!(same.to_string(), "MQTT AUTH data is rejected");
+        assert!(!same.to_string().contains("one"));
+        let success = encode_auth_data(0x00, "json-rpc", b"one").unwrap();
+        assert_eq!(decode_auth_data(&success).unwrap().0, 0x00);
+        let again = encode_auth_data(0x19, "json-rpc", b"two").unwrap();
+        assert_eq!(decode_auth_data(&again).unwrap().0, 0x19);
+    }
+
+    #[test]
+    fn mqtt5_will_user_property_is_one_pair() {
+        let plain = encode_connect_frame(
+            MqttConnectVersion::V5Will {
+                session_expiry_secs: 60,
+                qos: 0,
+                retain: false,
+                delay_secs: None,
+                topic: "rpc/will",
+                body: b"bye",
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(plain[25], 0x00);
+        let delayed = encode_connect_frame(
+            MqttConnectVersion::V5Will {
+                session_expiry_secs: 60,
+                qos: 0,
+                retain: false,
+                delay_secs: Some(60),
+                topic: "rpc/will",
+                body: b"bye",
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(delayed[25], 0x05);
+        assert_eq!(delayed[26], 0x18);
+        let frame = encode_connect_will_user(
+            60,
+            0,
+            false,
+            None,
+            "rpc/will",
+            b"bye",
+            "rpc-a",
+            15,
+            "k",
+            "v",
+        )
+        .unwrap();
+        assert_eq!(frame[25], 0x07);
+        assert_eq!(&frame[26..33], &[0x26, 0x00, 0x01, b'k', 0x00, 0x01, b'v']);
+        let (key, value) = read_user_property(&frame[26..33]).unwrap();
+        assert_eq!(key, "k");
+        assert_eq!(value, "v");
+        let with_delay = encode_connect_will_user(
+            60,
+            1,
+            true,
+            Some(60),
+            "rpc/will",
+            b"bye",
+            "rpc-a",
+            15,
+            "k",
+            "v",
+        )
+        .unwrap();
+        assert_eq!(with_delay[9] & 0x04, 0x04);
+        let (key, value) = read_user_property(&with_delay[26..26 + usize::from(with_delay[25])]).unwrap();
+        assert_eq!((key, value), ("k".to_owned(), "v".to_owned()));
+        let empty = encode_connect_will_user(
+            60, 0, false, None, "rpc/will", b"bye", "rpc-a", 15, "", "v",
+        )
+        .unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT user property is empty");
+        let nul = encode_connect_will_user(
+            60, 0, false, None, "rpc/will", b"bye", "rpc-a", 15, "k", "a\0b",
+        )
+        .unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT user property is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        let second = read_user_property(&[
+            0x26, 0x00, 0x01, b'k', 0x00, 0x01, b'v', 0x26, 0x00, 0x01, b'q', 0x00, 0x01, b'z',
+        ])
+        .unwrap_err();
+        assert_eq!(second.to_string(), "MQTT user property is rejected");
+    }
+
+    #[test]
+    fn mqtt5_connack_response_information_is_a_string() {
+        let absent = [0x20, 0x03, 0x00, 0x00, 0x00];
+        assert_eq!(decode_connack_response_information(&absent).unwrap(), (0x00, None));
+        assert_eq!(decode_connack_v5(&absent).unwrap(), 0x00);
+        let empty = [0x20, 0x06, 0x00, 0x00, 0x03, 0x1a, 0x00, 0x00];
+        assert_eq!(
+            decode_connack_response_information(&empty).unwrap(),
+            (0x00, Some(String::new()))
+        );
+        let text = [0x20, 0x09, 0x00, 0x00, 0x06, 0x1a, 0x00, 0x03, b'r', b'p', b'c'];
+        assert_eq!(
+            decode_connack_response_information(&text).unwrap(),
+            (0x00, Some("rpc".to_owned()))
+        );
+        assert_eq!(decode_connack_v5(&text).unwrap(), 0x00);
+        let nul = [0x20, 0x08, 0x00, 0x00, 0x05, 0x1a, 0x00, 0x02, 0x00, b'a'];
+        let err = decode_connack_response_information(&nul).unwrap_err();
+        assert_eq!(err.to_string(), "MQTT response information is rejected");
+        assert!(!err.to_string().contains('\0'));
+        let v311 = [0x20, 0x02, 0x00, 0x00];
+        assert_eq!(
+            decode_connack_v5(&v311).unwrap_err().to_string(),
+            "MQTT CONNACK is rejected"
+        );
+        let connect = encode_connect_frame(
+            MqttConnectVersion::V5RequestResponse {
+                session_expiry_secs: 60,
+                request_response: 0,
+                response_information: 1,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(&connect[18..22], &[0x19, 0x00, 0x1a, 0x01]);
+    }
+
+    #[test]
+    fn mqtt5_request_problem_and_user_property_stay_on_connect() {
+        let frame = encode_connect_problem_information("rpc-a", 15, 60, 1, "k", "v").unwrap();
+        assert_eq!(frame[8], 0x05);
+        assert_eq!(frame[9], 0x02);
+        assert_eq!(frame[13], 0x11);
+        let properties = &frame[13..13 + usize::from(frame[12])];
+        assert_eq!(&properties[..7], &[0x11, 0x00, 0x00, 0x00, 0x3c, 0x17, 0x01]);
+        assert_eq!(properties[7], 0x26);
+        let (key, value) = read_user_property(&properties[7..]).unwrap();
+        assert_eq!((key.as_str(), value.as_str()), ("k", "v"));
+        let zero = encode_connect_problem_information("rpc-a", 15, 60, 0, "k", "v").unwrap();
+        assert_eq!(zero[12 + 7], 0x00);
+        let other = encode_connect_problem_information("rpc-a", 15, 60, 2, "k", "v").unwrap_err();
+        assert_eq!(other.to_string(), "MQTT request problem is rejected");
+        assert!(!other.to_string().contains('2'));
+        let empty = encode_connect_problem_information("rpc-a", 15, 60, 1, "k", "").unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT user property is empty");
+        let nul = encode_connect_problem_information("rpc-a", 15, 60, 1, "a\0b", "v").unwrap_err();
+        assert_eq!(nul.to_string(), "MQTT user property is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        let second = read_user_property(&[
+            0x26, 0x00, 0x01, b'k', 0x00, 0x01, b'v', 0x26, 0x00, 0x01, b'q', 0x00, 0x01, b'z',
+        ])
+        .unwrap_err();
+        assert_eq!(second.to_string(), "MQTT user property is rejected");
+        let existing = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 60,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert_eq!(existing[12], 0x05);
+        assert_eq!(&existing[13..18], &[0x11, 0x00, 0x00, 0x00, 0x3c]);
+    }
+
+    #[test]
+    fn mqtt5_subscribe_two_filters_keep_their_order() {
+        let frame = encode_subscribe_two_filters(1, "rpc/a", "rpc/b").unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x82, 0x13, 0x00, 0x01, 0x00, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x00, 0x00,
+                0x05, 0x72, 0x70, 0x63, 0x2f, 0x62, 0x00,
+            ]
+        );
+        assert_eq!(
+            decode_subscribe_two_filters(&frame).unwrap(),
+            ("rpc/a".to_owned(), "rpc/b".to_owned())
+        );
+        let one = encode_subscribe_frame(1, "rpc/a", None).unwrap();
+        assert_eq!(
+            one,
+            [0x82, 0x0b, 0x00, 0x01, 0x00, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x00]
+        );
+        assert_eq!(decode_subscribe_frame(&one).unwrap(), None);
+        let zero = encode_subscribe_two_filters(0, "rpc/a", "rpc/b").unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT subscribe packet id is rejected");
+    }
+
+    #[test]
+    fn mqtt5_subscribe_options_byte_is_one() {
+        let frame = encode_subscribe_options(1, "rpc/a", 0x01).unwrap();
+        assert_eq!(
+            frame,
+            [0x82, 0x0b, 0x00, 0x01, 0x00, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x01]
+        );
+        assert_eq!(decode_subscribe_options(&frame).unwrap(), 0x01);
+        assert_eq!(
+            decode_subscribe_frame(&frame).unwrap_err().to_string(),
+            "MQTT subscribe is rejected"
+        );
+        let bit6 = encode_subscribe_options(1, "rpc/a", 0x41).unwrap_err();
+        assert_eq!(bit6.to_string(), "MQTT subscribe options are rejected");
+        let bit7 = encode_subscribe_options(1, "rpc/a", 0x81).unwrap_err();
+        assert_eq!(bit7.to_string(), "MQTT subscribe options are rejected");
+        let other = encode_subscribe_options(1, "rpc/a", 0x02).unwrap_err();
+        assert_eq!(other.to_string(), "MQTT subscribe options are rejected");
+    }
+
+    #[test]
+    fn mqtt5_publish_carries_a_subscription_identifier() {
+        let frame = encode_publish_subscription_id("rpc/a", 1).unwrap();
+        assert_eq!(
+            frame,
+            [0x30, 0x0a, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x02, 0x0b, 0x01]
+        );
+        assert_eq!(decode_publish_subscription_id(&frame).unwrap(), 1);
+        let wide = encode_publish_subscription_id("rpc/a", 128).unwrap();
+        assert_eq!(decode_publish_subscription_id(&wide).unwrap(), 128);
+        let zero = encode_publish_subscription_id("rpc/a", 0).unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT subscription identifier is rejected");
+        assert!(!zero.to_string().contains('0'));
+        let alias = encode_publish_topic_alias("rpc/a", 1).unwrap();
+        assert_eq!(&alias[9..], &[0x03, 0x23, 0x00, 0x01]);
+        let share = encode_subscribe_frame(1, "$share/group/rpc", Some(1)).unwrap();
+        assert_eq!(decode_subscribe_frame(&share).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn mqtt5_topic_alias_maximum_is_two_bytes() {
+        let zero = encode_connect_topic_alias_maximum("rpc-a", 15, 0).unwrap();
+        assert_eq!(
+            zero,
+            [
+                0x10, 0x15, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x02, 0x00, 0x0f, 0x03, 0x22,
+                0x00, 0x00, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2d, 0x61,
+            ]
+        );
+        let full = encode_connect_topic_alias_maximum("rpc-a", 15, 65535).unwrap();
+        assert_eq!(&full[13..16], &[0x22, 0xff, 0xff]);
+        let existing = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 60,
+            },
+            "rpc-a",
+            15,
+        )
+        .unwrap();
+        assert!(!existing.contains(&0x22));
+        let alias = encode_publish_topic_alias("rpc/a", 0).unwrap_err();
+        assert_eq!(alias.to_string(), "MQTT topic alias is rejected");
+    }
+
+    #[test]
+    fn mqtt5_topic_alias_memory_owns_the_string() {
+        let mut table = TopicAliasTable::new(2);
+        let first = table.publish("rpc/a", 1).unwrap();
+        assert_eq!(first, encode_publish_topic_alias("rpc/a", 1).unwrap());
+        assert_eq!(table.lookup(1), Some("rpc/a"));
+        let second = table.publish("other", 1).unwrap();
+        assert_eq!(second, encode_publish_topic_alias("", 1).unwrap());
+        assert_eq!(table.lookup(1), Some("rpc/a"));
+        table.forget(1);
+        assert_eq!(table.lookup(1), None);
+        let fresh = TopicAliasTable::new(2);
+        assert_eq!(fresh.lookup(1), None);
+        let alias = table.publish("rpc/a", 0).unwrap_err();
+        assert_eq!(alias.to_string(), "MQTT topic alias is rejected");
+        let above = table.publish("rpc/a", 3).unwrap_err();
+        assert_eq!(above.to_string(), "MQTT topic alias is rejected");
+        let blocked = TopicAliasTable::new(0).publish("rpc/a", 1).unwrap_err();
+        assert_eq!(blocked.to_string(), "MQTT topic alias maximum is rejected");
+        let again = encode_publish_topic_alias("", 1).unwrap();
+        assert_eq!(again, [0x30, 0x06, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn mqtt5_publish_qos_carries_a_packet_id_and_a_body() {
+        let qos1 = encode_publish_qos(1, "rpc/a", 7, b"hi").unwrap();
+        assert_eq!(
+            qos1,
+            [0x32, 0x0c, 0x00, 0x05, 0x72, 0x70, 0x63, 0x2f, 0x61, 0x00, 0x07, 0x00, b'h', b'i']
+        );
+        assert_eq!(qos1[0] & 0x09, 0);
+        let qos2 = encode_publish_qos(2, "rpc/a", 7, b"hi").unwrap();
+        assert_eq!(qos2[0], 0x34);
+        assert_eq!(qos2[0] & 0x09, 0);
+        assert_eq!(&qos2[9..], &[0x00, 0x07, 0x00, b'h', b'i']);
+        let zero = encode_publish_qos(1, "rpc/a", 0, b"hi").unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT publish packet id is rejected");
+        let empty = encode_publish_qos(1, "rpc/a", 7, b"").unwrap_err();
+        assert_eq!(empty.to_string(), "MQTT publish body is empty");
+        let alias = encode_publish_topic_alias("rpc/a", 1).unwrap();
+        assert_eq!(alias[0], 0x30);
+        assert!(!alias.windows(2).any(|pair| pair == b"hi"));
+    }
+
+    #[test]
+    fn mqtt5_absent_receive_maximum_starts_at_65535() {
+        let quota = ServerReceiveQuota::start(None).unwrap();
+        assert_eq!(quota.left(), 65535);
+        let present = ServerReceiveQuota::start(Some(2)).unwrap();
+        assert_eq!(present.left(), 2);
+        let zero = ServerReceiveQuota::start(Some(0)).unwrap_err();
+        assert_eq!(zero.to_string(), "MQTT receive quota is rejected");
+        assert_eq!(spend_receive_quota(None).unwrap(), None);
+        assert_eq!(spend_receive_quota(Some(2)).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn mqtt5_qos_zero_does_not_spend_the_quota() {
+        let mut quota = ServerReceiveQuota::start(Some(2)).unwrap();
+        quota.publish(0, 0).unwrap();
+        assert_eq!(quota.left(), 2);
+        quota.publish(1, 4).unwrap();
+        assert_eq!(quota.left(), 1);
+        let qos_two = quota.publish(2, 4).unwrap_err();
+        assert_eq!(qos_two.to_string(), "MQTT publish qos is rejected");
+        assert_eq!(quota.left(), 1);
+        assert_eq!(spend_receive_quota(Some(2)).unwrap(), Some(1));
+        assert_eq!(spend_receive_quota(None).unwrap(), None);
+    }
+
+    #[test]
+    fn mqtt5_server_quota_returns_one_after_confirm() {
+        let mut quota = ServerReceiveQuota::start(Some(1)).unwrap();
+        assert_eq!(quota.left(), 1);
+        quota.publish(0, 0).unwrap();
+        assert_eq!(quota.left(), 1);
+        quota.publish(1, 9).unwrap();
+        assert_eq!(quota.left(), 0);
+        let duplicate = quota.publish(1, 9).unwrap_err();
+        assert_eq!(duplicate.to_string(), "MQTT publish packet id is rejected");
+        assert!(!duplicate.to_string().contains('9'));
+        assert_eq!(quota.left(), 0);
+        let zero_id = quota.publish(1, 0).unwrap_err();
+        assert_eq!(zero_id.to_string(), "MQTT publish packet id is rejected");
+        assert!(!zero_id.to_string().contains('0'));
+        assert_eq!(quota.left(), 0);
+        let blocked = quota.publish(1, 10).unwrap_err();
+        assert_eq!(blocked.to_string(), "MQTT receive quota is rejected");
+        quota.confirm(9);
+        assert_eq!(quota.left(), 1);
+        quota.confirm(9);
+        assert_eq!(quota.left(), 1);
+        quota.confirm(3);
+        assert_eq!(quota.left(), 1);
+        quota.publish(0, 0).unwrap();
+        assert_eq!(quota.left(), 1);
+    }
+
+    #[test]
+    fn mqtt5_session_table_stores_one_filter() {
+        let mut table = MqttSessionTable::new();
+        table
+            .store(
+                "rpc-a",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 60,
+                },
+            )
+            .unwrap();
+        assert_eq!(table.lookup("rpc-a"), Some(60));
+        assert_eq!(table.lookup_subscription("rpc-a"), None);
+        let stored = table
+            .store_subscription(
+                "rpc-a",
+                MqttConnectVersion::V5CleanStart0 {
+                    session_expiry_secs: 60,
+                },
+                "rpc/a",
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("rpc/a"));
+        assert_eq!(table.lookup("rpc-a"), Some(60));
+        assert_eq!(table.lookup_subscription("rpc-a"), Some("rpc/a"));
+        let forgotten = table
+            .store_subscription(
+                "rpc-a",
+                MqttConnectVersion::V5 {
+                    session_expiry_secs: 9,
+                },
+                "rpc/a",
+            )
+            .unwrap();
+        assert_eq!(forgotten, None);
+        assert_eq!(table.lookup("rpc-a"), None);
+        assert_eq!(table.lookup_subscription("rpc-a"), None);
+        let fresh = MqttSessionTable::new();
+        assert_eq!(fresh.lookup_subscription("rpc-a"), None);
+        assert_eq!(fresh.lookup("rpc-a"), None);
     }
 }
 
