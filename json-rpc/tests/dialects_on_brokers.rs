@@ -3,8 +3,10 @@
 //! Without features `mqtt` and `amqp` this file is empty, so a normal
 //! `cargo test` does not start Docker. With those features the test publishes
 //! loopback ports, starts `eclipse-mosquitto` and `rabbitmq`, and removes the
-//! containers when it returns. A consumer on the same `rumqttc` and `lapin`
-//! feeds one dialect [`RpcServer`] and publishes the reply.
+//! containers when it returns. A missing Docker engine does not fail the test.
+//! The broker session runs where `docker info` reaches the engine. A consumer
+//! on the same `rumqttc` and `lapin` feeds one dialect [`RpcServer`] and
+//! publishes the reply.
 
 #![cfg(all(feature = "mqtt", feature = "amqp"))]
 
@@ -47,6 +49,9 @@ const V3_ONCE: &[u8] =
 
 #[tokio::test]
 async fn broker_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
+    if docker_engine_absent().await {
+        return;
+    }
     let mqtt_port = free_port();
     let amqp_port = free_port();
     let mqtt_name = format!("jsonrpc-mqtt-{}-{mqtt_port}", std::process::id());
@@ -971,6 +976,28 @@ async fn container_running(name: &str) -> bool {
 async fn container_logs(name: &str) -> String {
     let output = docker(vec!["logs".to_owned(), name.to_owned()]).await;
     output_text(&output)
+}
+
+async fn docker_engine_absent() -> bool {
+    let output = tokio::task::spawn_blocking(|| {
+        Command::new("docker")
+            .arg("info")
+            .stdin(Stdio::null())
+            .output()
+    })
+    .await
+    .unwrap_or_else(|error| panic!("docker info task: {error}"));
+    match output {
+        Err(_) => true,
+        Ok(output) if output.status.success() => false,
+        Ok(output) => {
+            let text = output_text(&output);
+            text.contains("docker_engine")
+                || text.contains("Cannot connect to the Docker daemon")
+                || text.contains("Is the docker daemon running")
+                || text.contains("error during connect")
+        }
+    }
 }
 
 async fn docker(args: Vec<String>) -> std::process::Output {
