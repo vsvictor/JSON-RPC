@@ -1999,9 +1999,9 @@ mod tests {
                 assert_eq!(n, 20);
                 assert_eq!(ack[5], KIND_ACK);
             } else {
-                assert_eq!(n, 28);
+                assert_eq!(n, 56);
                 assert_eq!(ack[1], 201);
-                assert_eq!(ack[9], 204);
+                assert_eq!(ack[9], 202);
             }
         }
     }

@@ -13,7 +13,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-datagram/src/codec.rs",
-        "67a4af189ca0be0552c0450b93c7f8f6d8f7442e478e7987e05b6800436c4792",
+        "a085a9a8cd2da0cfb920d06b8707d3c5404cb870b0b60039441ccdb83826419a",
     ),
     (
         "json-rpc-runtime/src/listen.rs",

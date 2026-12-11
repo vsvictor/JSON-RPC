@@ -2,10 +2,10 @@
 //!
 //! UDP and UDP-Lite share the `JRP2` header. RTP carries the document after a
 //! 12-byte header and 9 bytes of metadata. Control on that socket is one
-//! compound RTCP packet: an empty RR (type 201) and then the APP (`JRP2`,
-//! type 204) for ack, ping, and pong. RUDP uses the `RUDP` header. A transport
-//! ack packet has an empty payload: a JSON `ack` stays in the document and is
-//! not written into the ack packet.
+//! compound RTCP packet: an empty RR (type 201), one SDES CNAME, then the APP
+//! (`JRP2`, type 204) for ack, ping, and pong. RUDP uses the `RUDP` header. A
+//! transport ack packet has an empty payload: a JSON `ack` stays in the
+//! document and is not written into the ack packet.
 //!
 //! `ws-*` puts one `WSU2` frame in that payload. The frame is the project
 //! envelope: magic `WSU2`, version 1, a kind, and a big-endian length.
@@ -36,11 +36,16 @@ const RTP_METADATA: usize = 9;
 const RTP_MAX_PAYLOAD: usize = 65_507 - RTP_HEADER;
 
 const RTCP_RR_TYPE: u8 = 201;
+const RTCP_SDES_TYPE: u8 = 202;
 const RTCP_PACKET_TYPE: u8 = 204;
 const RTCP_NAME: &[u8] = b"JRP2";
+const RTCP_CNAME: &[u8] = b"json-rpc@local";
+const RTCP_CNAME_LEN: u8 = 14;
 const RTCP_RR_LEN: usize = 8;
+const RTCP_SDES_LEN: usize = 28;
 const RTCP_APP_LEN: usize = 20;
-const RTCP_LEN: usize = RTCP_RR_LEN + RTCP_APP_LEN;
+const RTCP_APP_AT: usize = RTCP_RR_LEN + RTCP_SDES_LEN;
+const RTCP_LEN: usize = RTCP_APP_AT + RTCP_APP_LEN;
 
 const WSU2_MAGIC: &[u8] = b"WSU2";
 const WSU2_VERSION: u8 = 1;
@@ -353,11 +358,20 @@ fn encode_rtcp(kind: u8, ssrc: u32, message_id: u64) -> Result<Vec<u8>, Transpor
     if !matches!(kind, 1 | 2 | 3) {
         return Err(TransportError::new("unknown RTCP control kind"));
     }
+    debug_assert_eq!(RTCP_CNAME.len(), usize::from(RTCP_CNAME_LEN));
     let mut bytes = Vec::with_capacity(RTCP_LEN);
     bytes.push(RTP_VERSION << 6);
     bytes.push(RTCP_RR_TYPE);
     bytes.extend_from_slice(&1_u16.to_be_bytes());
     bytes.extend_from_slice(&ssrc.to_be_bytes());
+    bytes.push((RTP_VERSION << 6) | 1);
+    bytes.push(RTCP_SDES_TYPE);
+    bytes.extend_from_slice(&6_u16.to_be_bytes());
+    bytes.extend_from_slice(&ssrc.to_be_bytes());
+    bytes.push(1);
+    bytes.push(RTCP_CNAME_LEN);
+    bytes.extend_from_slice(RTCP_CNAME);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
     bytes.push((RTP_VERSION << 6) | (kind & 0x1f));
     bytes.push(RTCP_PACKET_TYPE);
     bytes.extend_from_slice(&4_u16.to_be_bytes());
@@ -400,7 +414,7 @@ fn decode_rtp(bytes: &[u8]) -> Result<Inbound, TransportError> {
 fn decode_rtcp(bytes: &[u8]) -> Result<Inbound, TransportError> {
     if bytes.len() != RTCP_LEN {
         return Err(TransportError::new(
-            "RTCP control packet must be exactly 28 bytes",
+            "RTCP control packet must be exactly 56 bytes",
         ));
     }
     if bytes[0] >> 6 != RTP_VERSION {
@@ -422,7 +436,32 @@ fn decode_rtcp(bytes: &[u8]) -> Result<Inbound, TransportError> {
         return Err(TransportError::new("unexpected RTCP RR length"));
     }
     let rr_ssrc = read_u32(bytes, 4)?;
-    let app = &bytes[RTCP_RR_LEN..];
+    let sdes = &bytes[RTCP_RR_LEN..RTCP_APP_AT];
+    if sdes[0] != 0x81 {
+        return Err(TransportError::new("unexpected RTCP SDES source count"));
+    }
+    if sdes[1] != RTCP_SDES_TYPE {
+        return Err(TransportError::new("unexpected RTCP SDES type"));
+    }
+    if read_u16(sdes, 2)? != 6 {
+        return Err(TransportError::new("unexpected RTCP SDES length"));
+    }
+    if read_u32(sdes, 4)? != rr_ssrc {
+        return Err(TransportError::new("RTCP RR and SDES SSRC differ"));
+    }
+    if sdes[8] != 1 {
+        return Err(TransportError::new("unexpected RTCP SDES item type"));
+    }
+    if sdes[9] != RTCP_CNAME_LEN {
+        return Err(TransportError::new("unexpected RTCP SDES item length"));
+    }
+    if &sdes[10..24] != RTCP_CNAME {
+        return Err(TransportError::new("unexpected RTCP SDES CNAME"));
+    }
+    if sdes[24..] != [0, 0, 0, 0] {
+        return Err(TransportError::new("unexpected RTCP SDES end"));
+    }
+    let app = &bytes[RTCP_APP_AT..];
     if app[0] >> 6 != RTP_VERSION {
         return Err(TransportError::new("unsupported RTCP version"));
     }
@@ -629,29 +668,65 @@ mod tests {
         assert_eq!(rtp[1], RTP_PAYLOAD_TYPE);
         assert_eq!(rtp[RTP_HEADER], KIND_REQUEST);
         assert_eq!(&rtp[RTP_HEADER + RTP_METADATA..], b"{}");
-        let ack = encode_rtcp(1, 0x4a52_5032, 7).unwrap();
-        assert_eq!(ack.len(), 28);
-        assert_eq!(ack.len(), RTCP_LEN);
-        assert_eq!(ack[0], 0x80);
-        assert_eq!(ack[1], RTCP_RR_TYPE);
-        assert_eq!(&ack[2..4], &1_u16.to_be_bytes());
-        assert_eq!(&ack[4..8], &ack[12..16]);
-        assert_eq!(ack[8], 0x81);
-        assert_eq!(ack[9], RTCP_PACKET_TYPE);
-        assert_eq!(&ack[16..20], b"JRP2");
-        assert!(!ack.contains(&b'{'));
-        let decoded = decode_rtp_family(&ack).unwrap();
-        assert_eq!(decoded.kind, KIND_ACK);
-        assert!(decoded.payload.is_empty());
         let document = decode_rtp_family(&rtp).unwrap();
         assert_eq!(document.kind, KIND_REQUEST);
         assert_eq!(document.payload, b"{}");
-        let lone = ack[RTCP_RR_LEN..].to_vec();
+        for second in 200..=204 {
+            let mut marked = rtp.clone();
+            marked[1] = second;
+            assert!(decode_rtp_family(&marked).is_err());
+        }
+        for (kind, subtype) in [(KIND_ACK, 1_u8), (KIND_PING, 2), (KIND_PONG, 3)] {
+            let ack = encode_packet(Wire::Rtp, kind, 7, 0, 0x4a52_5032, b"").unwrap();
+            assert_eq!(ack.len(), 56);
+            assert_eq!(ack.len(), RTCP_LEN);
+            assert_eq!(ack[0], 0x80);
+            assert_eq!(ack[1], RTCP_RR_TYPE);
+            assert_eq!(&ack[2..4], &1_u16.to_be_bytes());
+            assert_eq!(ack[8], 0x81);
+            assert_eq!(ack[9], RTCP_SDES_TYPE);
+            assert_eq!(&ack[10..12], &6_u16.to_be_bytes());
+            assert_eq!(&ack[4..8], &ack[12..16]);
+            assert_eq!(ack[16], 1);
+            assert_eq!(ack[17], RTCP_CNAME_LEN);
+            assert_eq!(&ack[18..32], RTCP_CNAME);
+            assert_eq!(&ack[32..36], &[0, 0, 0, 0]);
+            assert_eq!(ack[RTCP_APP_AT] >> 6, RTP_VERSION);
+            assert_eq!(ack[RTCP_APP_AT] & 0x1f, subtype);
+            assert_eq!(ack[RTCP_APP_AT + 1], RTCP_PACKET_TYPE);
+            assert_eq!(&ack[RTCP_APP_AT + 8..RTCP_APP_AT + 12], b"JRP2");
+            assert_eq!(&ack[4..8], &ack[RTCP_APP_AT + 4..RTCP_APP_AT + 8]);
+            assert!(!ack.contains(&b'{'));
+            let decoded = decode_rtp_family(&ack).unwrap();
+            assert_eq!(decoded.kind, kind);
+            assert!(decoded.payload.is_empty());
+            assert_eq!(decoded.id, Some(7));
+        }
+        let ack = encode_rtcp(1, 0x4a52_5032, 7).unwrap();
+        let mut other_name = ack.clone();
+        other_name[18] = b'x';
+        assert!(decode_rtp_family(&other_name).is_err());
+        let mut second_chunk = ack.clone();
+        second_chunk[8] = 0x82;
+        assert!(decode_rtp_family(&second_chunk).is_err());
+        let mut other_item = ack.clone();
+        other_item[16] = 2;
+        assert!(decode_rtp_family(&other_item).is_err());
+        let mut old = Vec::new();
+        old.extend_from_slice(&ack[..RTCP_RR_LEN]);
+        old.extend_from_slice(&ack[RTCP_APP_AT..]);
+        assert_eq!(old.len(), 28);
+        let error = decode_rtp_family(&old).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "RTCP control packet must be exactly 56 bytes"
+        );
+        let lone = ack[RTCP_APP_AT..].to_vec();
         assert_eq!(lone.len(), RTCP_APP_LEN);
         let error = decode_rtp_family(&lone).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "RTCP control packet must be exactly 28 bytes"
+            "RTCP control packet must be exactly 56 bytes"
         );
         let mut rc_one = ack.clone();
         rc_one[0] = 0x81;
@@ -660,6 +735,7 @@ mod tests {
             error.to_string(),
             "unexpected RTCP RR reception report count"
         );
+        println!("witness rtcp: RR, SDES CNAME, APP JRP2, 56 bytes; data 0x80 type 96");
     }
 
     #[test]
