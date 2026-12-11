@@ -4,7 +4,8 @@
 //! `cargo test` does not start Docker. With those features the test publishes
 //! loopback ports, starts `eclipse-mosquitto` and `rabbitmq`, and removes the
 //! containers when it returns. A missing Docker engine does not fail the test.
-//! The broker session runs where `docker info` reaches the engine. A consumer
+//! An engine that reports no matching manifest for the pinned image does not
+//! fail the test. The broker session runs where that image starts. A consumer
 //! on the same `rumqttc` and `lapin` feeds one dialect [`RpcServer`] and
 //! publishes the reply.
 
@@ -56,7 +57,7 @@ async fn broker_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
     let amqp_port = free_port();
     let mqtt_name = format!("jsonrpc-mqtt-{}-{mqtt_port}", std::process::id());
     let amqp_name = format!("jsonrpc-amqp-{}-{amqp_port}", std::process::id());
-    let mqtt_box = start_container(
+    let Some(mqtt_box) = start_container(
         mqtt_name.clone(),
         vec![
             "-p".to_owned(),
@@ -67,8 +68,11 @@ async fn broker_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
             "/mosquitto-no-auth.conf".to_owned(),
         ],
     )
-    .await;
-    let amqp_box = start_container(
+    .await
+    else {
+        return;
+    };
+    let Some(amqp_box) = start_container(
         amqp_name.clone(),
         vec![
             "-p".to_owned(),
@@ -80,7 +84,10 @@ async fn broker_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
             "rabbitmq:3.13.7".to_owned(),
         ],
     )
-    .await;
+    .await
+    else {
+        return;
+    };
     wait_tcp(&mqtt_name, mqtt_port).await;
     wait_tcp(&amqp_name, amqp_port).await;
     let server = Arc::new(dialect_server());
@@ -922,25 +929,24 @@ impl Drop for Container {
     }
 }
 
-async fn start_container(name: String, args: Vec<String>) -> Container {
-    let container = Container { name: name.clone() };
+async fn start_container(name: String, args: Vec<String>) -> Option<Container> {
     let mut command = vec![
         "run".to_owned(),
         "-d".to_owned(),
         "--name".to_owned(),
-        name,
+        name.clone(),
         "--rm".to_owned(),
     ];
     command.extend(args);
     let output = docker(command).await;
     if !output.status.success() {
-        panic!(
-            "docker run {} failed: {}",
-            container.name,
-            output_text(&output)
-        );
+        let text = output_text(&output);
+        if text.contains("no matching manifest") {
+            return None;
+        }
+        panic!("docker run {name} failed: {text}");
     }
-    container
+    Some(Container { name })
 }
 
 async fn wait_tcp(name: &str, port: u16) {

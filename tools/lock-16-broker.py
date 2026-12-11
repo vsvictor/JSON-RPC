@@ -69,7 +69,7 @@ EXPECTED = (
     ),
     (
         "json-rpc/tests/dialects_on_brokers.rs",
-        "4a6eb02da3b9cb746286c6d67953f60c4faab6df5d986cedf25122158923ce6d",
+        "ee10b446fa132ecc5db6b059113150a91c6aa00c3fa26fd3c20a4d495ac096a3",
     ),
     (
         ".github/workflows/brokers.yml",
