@@ -1125,6 +1125,7 @@ mod tests {
         assert!(!rendered.contains("guest"), "{rendered}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_unicode_is_an_error_only_for_a_key_this_commit_reads() {
         let value = non_unicode();
@@ -1150,6 +1151,7 @@ mod tests {
         assert_eq!(builder.instance_id, DEFAULT_INSTANCE_ID);
     }
 
+    #[cfg(unix)]
     fn non_unicode() -> OsString {
         std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])
     }
@@ -1659,8 +1661,6 @@ export GREETING_TEXT=\"hello\"
 
     #[test]
     fn dotenv_walks_to_the_parent_and_rejects_a_bad_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = TempDir::new();
         let child = root.path.join("child");
         std::fs::create_dir(&child).unwrap();
@@ -1683,18 +1683,23 @@ export GREETING_TEXT=\"hello\"
         assert!(error.to_string().contains("directory"), "{error}");
 
         let blocked = child.join(".env");
-        std::fs::write(&blocked, b"BACKEND_ID=hidden\n").unwrap();
-        let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&blocked, perms).unwrap();
-        let error = BackendBuilder::from_dotenv_at(&child, empty_pairs());
-        let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&blocked, perms).unwrap();
-        let error = error.unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains(".env"), "{text}");
-        assert!(!text.contains("hidden"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::write(&blocked, b"BACKEND_ID=hidden\n").unwrap();
+            let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(&blocked, perms).unwrap();
+            let error = BackendBuilder::from_dotenv_at(&child, empty_pairs());
+            let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&blocked, perms).unwrap();
+            let error = error.unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains(".env"), "{text}");
+            assert!(!text.contains("hidden"), "{text}");
+        }
 
         std::fs::write(&blocked, b"\xff").unwrap();
         let error = BackendBuilder::from_dotenv_at(&child, empty_pairs()).unwrap_err();
