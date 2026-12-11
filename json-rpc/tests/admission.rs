@@ -3,8 +3,7 @@
 //! One `RpcServer` budget covers every listener. A second association is
 //! closed without `session_opened`. A later datagram of an open peer does not
 //! take another slot. An unknown SRT stream id never calls the accept hook.
-//! That test is not built on Windows: the libsrt handshake ends in socket
-//! state 6. Off Linux and Android, DCCP returns before that hook.
+//! Off Linux and Android, DCCP returns before that hook.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -148,7 +147,7 @@ async fn dccp_unavailable_does_not_call_the_hook() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(all(feature = "srt", not(target_os = "windows")))]
+#[cfg(feature = "srt")]
 mod srt_hook {
     use std::{
         sync::{

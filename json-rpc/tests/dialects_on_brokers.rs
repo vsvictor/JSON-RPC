@@ -1,17 +1,12 @@
 //! Live MQTT and AMQP brokers for dialects `"2.0"`, `"3.0"`, and `"4.0"`.
 //!
-//! Without features `mqtt` and `amqp`, and on Windows, this file is empty, so
-//! a normal `cargo test` does not start Docker. The pinned images have no
-//! windows/amd64 manifest. With those features on another target the test
-//! publishes loopback ports, starts `eclipse-mosquitto` and `rabbitmq`, and
-//! removes the containers when it returns. A consumer on the same `rumqttc`
-//! and `lapin` feeds one dialect [`RpcServer`] and publishes the reply.
+//! Without features `mqtt` and `amqp` this file is empty, so a normal
+//! `cargo test` does not start Docker. With those features the test publishes
+//! loopback ports, starts `eclipse-mosquitto` and `rabbitmq`, and removes the
+//! containers when it returns. A consumer on the same `rumqttc` and `lapin`
+//! feeds one dialect [`RpcServer`] and publishes the reply.
 
-#![cfg(all(
-    feature = "mqtt",
-    feature = "amqp",
-    not(target_os = "windows")
-))]
+#![cfg(all(feature = "mqtt", feature = "amqp"))]
 
 use std::{
     collections::HashMap,
