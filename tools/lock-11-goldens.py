@@ -17,7 +17,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-server/src/sdp.rs",
-        "3acf69b452e36eb2b77a9dc19657e20b10cf836c0ad84dc00db5576a388a00e9",
+        "f3580ac6b3880693b6c9814d56a6eb5561c64937420e8e4b564256dd387233c7",
     ),
     (
         "vendor/quinn-proto/src/congestion/bbr/mod.rs",

@@ -1,11 +1,10 @@
-//! SDP for `rpc.sdp`: the six, seven, and nine CRLF lines already accepted,
-//! a second `a=` on one `m=`, fmt `97` beside `96` on that `m=`, or a third `m=`.
+//! SDP for `rpc.sdp`. A success returns the same string.
 //!
-//! A success returns the same string. The profile refuses a lone LF, a leading
-//! zero, and a `c=` line that is not at session level. `a=rtpmap` may carry
-//! one channels count from 1. `a=fmtp` is one `<token>=<token>`. The `o=` and
-//! `c=` pair is `IP4` or one canonical `IP6` address, without a zone or a prefix.
-//! The `m=` protocol is `RTP/AVP` or `RTP/SAVP`. The RTP packet is not encrypted.
+//! Six through fourteen CRLF lines. Optional `i=`, `b=`, `k=`, `r=`, and `z=`
+//! sit in the named order. One `c=` is at session level, or one `c=` under
+//! every `m=` when the session has none. The `m=` protocol is `RTP/AVP`,
+//! `RTP/SAVP`, `RTP/AVPF`, or `RTP/SAVPF`. A lone LF is refused. `k=` does not
+//! change the RTP packet, and the packet is not encrypted.
 
 use serde_json::{Value, json};
 
@@ -28,32 +27,92 @@ pub(crate) fn call(params: Value) -> Result<Value, RpcError> {
     Ok(json!({ "sdp": sdp }))
 }
 
-/// `v=`, `o=`, `s=`, `c=`, `t=`, then one, two, or three `m=` lines.
+/// `v=`, `o=`, `s=`, the optional session lines, then one, two, or three `m=`.
 ///
-/// Six records end at `m=` fmt `96`. Seven records add one `a=rtpmap:96` or
-/// one `a=fmtp:96`. Eight records add `a=fmtp:96` beside that one `a=rtpmap`
-/// when the `m=` line contains `96`. One `m=` may list `96 97`; its two
-/// `a=rtpmap` lines are one for `96` and one for `97`. Nine records are `m=`
-/// fmt `96`, `a=rtpmap:96`, `m=` fmt `97`, and `a=rtpmap:97`. A third `m=`
-/// uses fmt `96` or `97` and opens with `a=rtpmap` of that fmt. A sixth record
-/// does not read a later line.
+/// Session order is `i=` before `c=`, then `b=` after `c=` or after `i=` when
+/// there is no `c=`, then `t=`, then `r=` directly after `t=`, then `z=`
+/// directly after `t=` or `r=`, then `k=` before the first `m=`. A second line
+/// of the same kind at session level is refused.
 fn accepted(text: &str) -> bool {
     let Some(lines) = crlf_lines(text) else {
         return false;
     };
-    let Some(origin_addr) = origin(lines[1]) else {
-        return false;
-    };
-    let Some(connection_addr) = connection(lines[3]) else {
-        return false;
-    };
-    if origin_addr != connection_addr {
+    if !version(lines[0]) {
         return false;
     }
-    if !(version(lines[0]) && lines[2] == "s=-" && timing(lines[4])) {
+    let Some(origin_addr) = lines.get(1).and_then(|line| origin(line)) else {
+        return false;
+    };
+    if lines.get(2).is_none_or(|line| !session_name(line)) {
         return false;
     }
-    sections(&lines[5..])
+    let mut index = 3usize;
+    let mut saw_info = false;
+    if lines.get(index).is_some_and(|line| line.starts_with("i=")) {
+        if !info_line(lines[index]) {
+            return false;
+        }
+        saw_info = true;
+        index += 1;
+        if lines.get(index).is_some_and(|line| line.starts_with("i=")) {
+            return false;
+        }
+    }
+    let mut session_c = false;
+    if lines.get(index).is_some_and(|line| line.starts_with("c=")) {
+        let Some(addr) = connection(lines[index]) else {
+            return false;
+        };
+        if addr != origin_addr {
+            return false;
+        }
+        session_c = true;
+        index += 1;
+        if lines.get(index).is_some_and(|line| line.starts_with("c=")) {
+            return false;
+        }
+    }
+    if lines.get(index).is_some_and(|line| line.starts_with("b=")) {
+        if !(session_c || saw_info) || !bandwidth(lines[index]) {
+            return false;
+        }
+        index += 1;
+        if lines.get(index).is_some_and(|line| line.starts_with("b=")) {
+            return false;
+        }
+    }
+    if lines.get(index).is_none_or(|line| !timing(line)) {
+        return false;
+    }
+    index += 1;
+    if lines.get(index).is_some_and(|line| line.starts_with("r=")) {
+        if !repeat_line(lines[index]) {
+            return false;
+        }
+        index += 1;
+        if lines.get(index).is_some_and(|line| line.starts_with("r=")) {
+            return false;
+        }
+    }
+    if lines.get(index).is_some_and(|line| line.starts_with("z=")) {
+        if !zone_line(lines[index]) {
+            return false;
+        }
+        index += 1;
+        if lines.get(index).is_some_and(|line| line.starts_with("z=")) {
+            return false;
+        }
+    }
+    if lines.get(index).is_some_and(|line| line.starts_with("k=")) {
+        if !key_line(lines[index]) {
+            return false;
+        }
+        index += 1;
+        if lines.get(index).is_some_and(|line| line.starts_with("k=")) {
+            return false;
+        }
+    }
+    sections(&lines[index..], session_c, origin_addr)
 }
 
 /// Six through fourteen CRLF records and nothing after the last one.
@@ -88,11 +147,11 @@ fn crlf_lines(text: &str) -> Option<Vec<&str>> {
 
 /// `a=rtpmap:<fmt> <token>/<clock>` or the same form with `/<channels>`.
 ///
-/// `fmt` is `96` or `97`. One space after the number. No space around `/`.
-/// `token` is one or more RFC 8866 §9 `token-char`. `clock` and `channels`
-/// are canonical decimals from 1 that fit in `u64`. A second slash, an empty
-/// segment, `0`, and a leading zero are refused. The form without channels
-/// stays accepted.
+/// `fmt` is the payload type on this same `m=` line. One space after the
+/// number. No space around `/`. `token` is one or more RFC 8866 §9
+/// `token-char`. `clock` and `channels` are canonical decimals from 1 that
+/// fit in `u64`. A second slash, an empty segment, `0`, and a leading zero
+/// are refused. The form without channels stays accepted.
 fn rtpmap(line: &str, fmt: &str) -> bool {
     let Some(rest) = line.strip_prefix("a=rtpmap:") else {
         return false;
@@ -162,7 +221,7 @@ fn origin(line: &str) -> Option<NetAddr> {
     let Some([user, session, version, net, address, host]) = fields(rest) else {
         return None;
     };
-    if user != "-"
+    if !user_name(user)
         || canonical_u64(session).is_none()
         || canonical_u64(version).is_none()
         || net != "IN"
@@ -203,15 +262,135 @@ fn timing(line: &str) -> bool {
     canonical_u64(start).is_some() && canonical_u64(stop).is_some()
 }
 
-/// One, two, or three audio `m=` lines. Every line shares one protocol.
+/// `%x21`–`%x7E`. `-` is inside the range. Space and an empty name are not.
+fn user_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty() && bytes.iter().all(|byte| (0x21..=0x7E).contains(byte))
+}
+
+/// `text`: one or more bytes other than NUL. CR and LF never sit inside a line.
+fn text_bytes(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
+}
+
+fn session_name(line: &str) -> bool {
+    line.strip_prefix("s=").is_some_and(text_bytes)
+}
+
+fn info_line(line: &str) -> bool {
+    line.strip_prefix("i=").is_some_and(text_bytes)
+}
+
+/// `b=<token>:<canonical decimal>`. An empty side or a missing colon fails.
+fn bandwidth(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("b=") else {
+        return false;
+    };
+    let Some((token, value)) = rest.split_once(':') else {
+        return false;
+    };
+    token_chars(token) && canonical_u64(value).is_some()
+}
+
+/// `prompt`, `clear:<text>`, `base64:<alphabet>`, or `uri:<text without a space>`.
+fn key_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("k=") else {
+        return false;
+    };
+    if rest == "prompt" {
+        return true;
+    }
+    let Some((method, value)) = rest.split_once(':') else {
+        return false;
+    };
+    if value.is_empty() {
+        return false;
+    }
+    match method {
+        "clear" => text_bytes(value),
+        "base64" => base64_alphabet(value),
+        "uri" => text_bytes(value) && !value.contains(' '),
+        _ => false,
+    }
+}
+
+fn base64_alphabet(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+        })
+}
+
+/// Interval, duration, and one or more offsets. Each field is a canonical
+/// decimal with an optional suffix `d`, `h`, `m`, or `s`.
+fn repeat_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("r=") else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(' ') || rest.ends_with(' ') || rest.contains("  ") {
+        return false;
+    }
+    let mut count = 0usize;
+    for field in rest.split(' ') {
+        if !typed_time(field) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// One or more pairs. Time has no suffix. The offset may start with `-`.
+fn zone_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("z=") else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(' ') || rest.ends_with(' ') || rest.contains("  ") {
+        return false;
+    }
+    let mut fields = rest.split(' ');
+    let mut pairs = 0usize;
+    loop {
+        let Some(time) = fields.next() else {
+            break;
+        };
+        let Some(offset) = fields.next() else {
+            return false;
+        };
+        if canonical_u64(time).is_none() || !zone_offset(offset) {
+            return false;
+        }
+        pairs += 1;
+    }
+    pairs >= 1
+}
+
+fn typed_time(text: &str) -> bool {
+    let number = match text.as_bytes().last() {
+        Some(b'd' | b'h' | b'm' | b's') => &text[..text.len() - 1],
+        _ => text,
+    };
+    canonical_u64(number).is_some()
+}
+
+fn zone_offset(text: &str) -> bool {
+    typed_time(text.strip_prefix('-').unwrap_or(text))
+}
+
+/// One, two, or three `m=` lines. Every line shares one protocol.
 ///
-/// One `m=` is fmt `96`, or `96` then `97`. Two `m=` lines are fmt `96` and
-/// fmt `97`, and each opens with `a=rtpmap`. A third `m=` is fmt `96` or `97`
-/// and also opens with `a=rtpmap`. A second `a=` is `a=fmtp:96` beside one
-/// `a=rtpmap` of a listed fmt when `96` is on the line, or, on `96 97`, the
-/// other fmt's single `a=rtpmap`. A second `a=rtpmap` of the same fmt, a
-/// second `a=fmtp:96`, a third `a=`, and a fourth `m=` are refused.
-fn sections(lines: &[&str]) -> bool {
+/// One `m=` carries one fmt from 0 to 127, or the pair `96 97`. A lone fmt
+/// `97` on that single `m=` is refused. Two `m=` lines are fmt `96` and fmt
+/// `97`, and each opens with `a=rtpmap`. A third `m=` is fmt `96` or `97` and
+/// also opens with `a=rtpmap`. Under one `m=`, `i=` is first, then `c=` when
+/// the session has none, then `b=`, then `k=`, then at most two `a=`. A second
+/// `a=` is `a=fmtp:96` beside one `a=rtpmap` of a listed fmt when `96` is on
+/// the line, or, on `96 97`, the other fmt's single `a=rtpmap`. A second
+/// `a=rtpmap` of the same fmt, a second `a=fmtp:96`, a third `a=`, and a
+/// fourth `m=` are refused.
+fn sections(lines: &[&str], session_c: bool, origin_addr: NetAddr) -> bool {
     let mut index = 0;
     let mut count = 0usize;
     let mut proto: Option<&str> = None;
@@ -231,6 +410,53 @@ fn sections(lines: &[&str]) -> bool {
             None => proto = Some(line_proto),
         }
         index += 1;
+        if index < lines.len() && lines[index].starts_with("i=") {
+            if !info_line(lines[index]) {
+                return false;
+            }
+            index += 1;
+            if index < lines.len() && lines[index].starts_with("i=") {
+                return false;
+            }
+        }
+        let mut saw_media_c = false;
+        if index < lines.len() && lines[index].starts_with("c=") {
+            if session_c {
+                return false;
+            }
+            let Some(addr) = connection(lines[index]) else {
+                return false;
+            };
+            if addr != origin_addr {
+                return false;
+            }
+            saw_media_c = true;
+            index += 1;
+            if index < lines.len() && lines[index].starts_with("c=") {
+                return false;
+            }
+        }
+        if !session_c && !saw_media_c {
+            return false;
+        }
+        if index < lines.len() && lines[index].starts_with("b=") {
+            if !bandwidth(lines[index]) {
+                return false;
+            }
+            index += 1;
+            if index < lines.len() && lines[index].starts_with("b=") {
+                return false;
+            }
+        }
+        if index < lines.len() && lines[index].starts_with("k=") {
+            if !key_line(lines[index]) {
+                return false;
+            }
+            index += 1;
+            if index < lines.len() && lines[index].starts_with("k=") {
+                return false;
+            }
+        }
         let mut attr_len = 0usize;
         let mut saw_rtpmap = false;
         let mut saw_fmtp = false;
@@ -279,7 +505,11 @@ fn sections(lines: &[&str]) -> bool {
         count += 1;
     }
     match count {
-        1 => fmts[0][0] == "96",
+        1 => match fmt_lens[0] {
+            1 => fmts[0][0] != "97",
+            2 => fmts[0][0] == "96" && fmts[0][1] == "97",
+            _ => false,
+        },
         2 => {
             one_fmt(&fmts[0], fmt_lens[0], "96")
                 && one_fmt(&fmts[1], fmt_lens[1], "97")
@@ -306,7 +536,7 @@ fn fmtp_for(line: &str, fmts: &[&str]) -> bool {
     fmts.contains(&"96") && fmtp(line)
 }
 
-/// Kind `audio`, protocol `RTP/AVP` or `RTP/SAVP`, and one fmt or `96 97`.
+/// Media `token`, one port, one of the four protocols, and one fmt or `96 97`.
 fn media_line(line: &str) -> Option<(&'static str, [&str; 2], usize)> {
     let Some(rest) = line.strip_prefix("m=") else {
         return None;
@@ -329,16 +559,18 @@ fn media_line(line: &str) -> Option<(&'static str, [&str; 2], usize)> {
     let proto = match parts[2] {
         "RTP/AVP" => "RTP/AVP",
         "RTP/SAVP" => "RTP/SAVP",
+        "RTP/AVPF" => "RTP/AVPF",
+        "RTP/SAVPF" => "RTP/SAVPF",
         _ => return None,
     };
     let fmt_len = count - 3;
     let fmts = [parts[3], if fmt_len == 2 { parts[4] } else { "" }];
     let fmts_ok = match fmt_len {
-        1 => fmts[0] == "96" || fmts[0] == "97",
+        1 => canonical_u64(fmts[0]).is_some_and(|value| value <= 127),
         2 => fmts[0] == "96" && fmts[1] == "97",
         _ => false,
     };
-    if parts[0] == "audio"
+    if token_chars(parts[0])
         && canonical_u64(parts[1]).is_some_and(|value| value <= 65_535)
         && fmts_ok
     {
@@ -472,6 +704,27 @@ m=audio 0 RTP/AVP 96\r\n";
         assert!(response.get("result").is_none());
     }
 
+    fn crlf(rows: &[&str]) -> String {
+        let mut text = String::new();
+        for row in rows {
+            text.push_str(row);
+            text.push_str("\r\n");
+        }
+        text
+    }
+
+    async fn expect_same(text: &str, id: i64) {
+        let response = call(json!({ "sdp": text }), id).await;
+        assert_same(&response, text, id);
+    }
+
+    async fn expect_invalid(text: &str) {
+        let response = call(json!({ "sdp": text }), 8).await;
+        assert_invalid(&response);
+        assert_eq!(response["id"], 8);
+        assert_eq!(response["jsonrpc"], "2.0");
+    }
+
     #[tokio::test]
     async fn rpc_sdp_golden_and_second_origin_are_returned_unchanged() {
         assert_eq!(
@@ -524,7 +777,6 @@ s=-\r\n\
 c=IN IP4 127.0.0.1\r\n\
 t=0 0\r\n";
         let version = GOLDEN.replacen("v=0\r\n", "v=1\r\n", 1);
-        let format = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 0", 1);
         let lone_lf = GOLDEN.replace("\r\n", "\n");
         let octet = GOLDEN.replacen("127.0.0.1", "127.0.0.01", 1);
         let session = GOLDEN.replacen("o=- 0 ", "o=- 01 ", 1);
@@ -565,7 +817,6 @@ m=audio 9 RTP/AVP 96\r\n";
         let rejected = [
             without_media,
             version.as_str(),
-            format.as_str(),
             "",
             lone_lf.as_str(),
             octet.as_str(),
@@ -743,7 +994,7 @@ c=IN IP4 127.0.0.1\r\n\
 t=0 0\r\n\
 m=audio 9 RTP/AVP 96\r\n";
         let mut rejected = Vec::new();
-        for proto in ["RTP/AVPF", "RTP/SAVPF", "udp", "rtp/savp", "RTP/SAVP/"] {
+        for proto in ["udp", "rtp/savp", "RTP/SAVP/"] {
             rejected.push(six.replacen("RTP/AVP", proto, 1));
         }
         rejected.push(NINE.replacen("m=audio 9 RTP/AVP 96", "m=audio 9 RTP/SAVP 96", 1));
@@ -782,7 +1033,6 @@ a=rtpmap:96 json-rpc/8000\r\n";
         let third = format!("{NINE}m=audio 9 RTP/AVP 96\r\na=rtpmap:96 json-rpc/8000\r\n");
         let fourth = format!("{third}m=audio 9 RTP/AVP 97\r\na=rtpmap:97 opus/48000\r\n");
         let savp = NINE.replacen("RTP/AVP 97", "RTP/SAVP 97", 1);
-        let video = NINE.replacen("m=audio 9 RTP/AVP 97", "m=video 9 RTP/AVP 97", 1);
         let port_wide = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 65536 RTP/AVP 97", 1);
         let port_zero = NINE.replacen("m=audio 9 RTP/AVP 97", "m=audio 09 RTP/AVP 97", 1);
         let mismatch = NINE.replacen("a=rtpmap:97 opus/48000", "a=rtpmap:96 opus/48000", 1);
@@ -797,7 +1047,6 @@ a=rtpmap:96 json-rpc/8000\r\n";
             fmtp.as_str(),
             fourth.as_str(),
             savp.as_str(),
-            video.as_str(),
             port_wide.as_str(),
             port_zero.as_str(),
             mismatch.as_str(),
@@ -850,16 +1099,6 @@ a=rtpmap:96 json-rpc/8000\r\n";
         rejected.push(
             "\
 v=0\r\n\
-o=- 0 0 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-m=audio 9 RTP/AVP 96\r\n\
-c=IN IP4 127.0.0.1\r\n"
-                .to_string(),
-        );
-        rejected.push(
-            "\
-v=0\r\n\
 o=- 0 0 IN IP6 ::1\r\n\
 s=-\r\n\
 c=IN IP6 ::1\r\n\
@@ -874,6 +1113,506 @@ m=audio 9 RTP/AVP 96\r\n"
             assert_eq!(response["id"], 8);
             assert_eq!(response["jsonrpc"], "2.0");
         }
+    }
+
+    const HEAD: &[&str] = &[
+        "v=0",
+        "o=- 0 0 IN IP4 127.0.0.1",
+        "s=-",
+        "c=IN IP4 127.0.0.1",
+        "t=0 0",
+    ];
+
+    fn headed(tail: &[&str]) -> String {
+        let mut rows = HEAD.to_vec();
+        rows.extend_from_slice(tail);
+        crlf(&rows)
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_a_printable_username() {
+        expect_same(GOLDEN, 60).await;
+        let mut id = 61;
+        for user in ["alice", "!", "~", "user-1"] {
+            let text = GOLDEN.replacen("o=- ", &format!("o={user} "), 1);
+            expect_same(&text, id).await;
+            id += 1;
+        }
+        let spaced = GOLDEN.replacen("o=- ", "o=a b ", 1);
+        let empty = GOLDEN.replacen("o=- ", "o= ", 1);
+        let del = GOLDEN.replacen("o=- ", &format!("o={} ", '\u{7f}'), 1);
+        let low = GOLDEN.replacen("o=- ", &format!("o={} ", '\u{1f}'), 1);
+        for text in [spaced, empty, del, low] {
+            expect_invalid(&text).await;
+        }
+        println!("witness sdp: username - and printable, space and DEL refused");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_a_session_name_with_a_space() {
+        expect_same(GOLDEN, 70).await;
+        let spaced = GOLDEN.replacen("s=-\r\n", "s=A session\r\n", 1);
+        expect_same(&spaced, 71).await;
+        expect_invalid(&GOLDEN.replacen("s=-\r\n", "s=\r\n", 1)).await;
+        expect_invalid(&GOLDEN.replacen("s=-\r\n", "s=\0\r\n", 1)).await;
+        expect_invalid(&GOLDEN.replacen("s=-\r\n", "s=-\r\nu=https://example.test\r\n", 1)).await;
+        expect_invalid(&GOLDEN.replacen("s=-\r\n", "s=-\r\ne=a@b.test\r\n", 1)).await;
+        expect_invalid(&GOLDEN.replacen("s=-\r\n", "s=-\r\np=+1\r\n", 1)).await;
+        println!("witness sdp: s=- and s= with a space");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_one_information_line() {
+        let before_c = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "i=A title",
+            "c=IN IP4 127.0.0.1",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]);
+        let before_t = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "i=A title",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+        ]);
+        let media = format!("{GOLDEN}i=track one\r\n");
+        let media_before_c = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "i=track one",
+            "c=IN IP4 127.0.0.1",
+        ]);
+        expect_same(&before_c, 80).await;
+        expect_same(&before_t, 81).await;
+        expect_same(&media, 82).await;
+        expect_same(&media_before_c, 83).await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "i=A title",
+            "i=other",
+            "c=IN IP4 127.0.0.1",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&format!("{GOLDEN}i=track one\r\ni=other\r\n")).await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "i=late",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+            "i=late",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "i=",
+            "c=IN IP4 127.0.0.1",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        println!("witness sdp: one i= at session and under m=");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_one_bandwidth_line() {
+        let after_c = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "b=AS:64",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]);
+        let after_i = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "i=A title",
+            "b=CT:128",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+        ]);
+        let under_m = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "i=track one",
+            "c=IN IP4 127.0.0.1",
+            "b=AS:64",
+            "k=prompt",
+            "a=rtpmap:96 json-rpc/8000",
+        ]);
+        let under_m_with_session_c = format!("{GOLDEN}b=TIAS:128000\r\na=rtpmap:96 json-rpc/8000\r\n");
+        expect_same(&after_c, 90).await;
+        expect_same(&after_i, 91).await;
+        expect_same(&under_m, 92).await;
+        expect_same(&under_m_with_session_c, 93).await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "b=AS:64",
+            "b=CT:128",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&format!("{GOLDEN}b=AS:64\r\nb=CT:128\r\n")).await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "b=AS64",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "b=AS:",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "b=:64",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "b=AS:64",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "b=AS:64",
+            "c=IN IP4 127.0.0.1",
+        ]))
+        .await;
+        println!("witness sdp: one b= at session and under m=");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_one_key_line() {
+        let mut id = 100;
+        for key in [
+            "k=prompt",
+            "k=clear:visible text",
+            "k=base64:ab/+=",
+            "k=uri:https://example.test/key",
+        ] {
+            let session = crlf(&[
+                "v=0",
+                "o=- 0 0 IN IP4 127.0.0.1",
+                "s=-",
+                "c=IN IP4 127.0.0.1",
+                "t=0 0",
+                key,
+                "m=audio 9 RTP/AVP 96",
+            ]);
+            expect_same(&session, id).await;
+            id += 1;
+            let media = format!("{GOLDEN}{key}\r\na=rtpmap:96 json-rpc/8000\r\n");
+            expect_same(&media, id).await;
+            id += 1;
+        }
+        let after_zone = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "t=0 0",
+            "r=7d 1h 0",
+            "z=28800 -1h",
+            "k=prompt",
+            "m=audio 9 RTP/AVP 96",
+        ]);
+        expect_same(&after_zone, id).await;
+        for key in [
+            "k=unknown:x",
+            "k=clear:",
+            "k=base64:",
+            "k=uri:",
+            "k=uri:https://example.test/a b",
+            "k=",
+            "k=prompt:extra",
+            "k=base64:*",
+        ] {
+            let text = crlf(&[
+                "v=0",
+                "o=- 0 0 IN IP4 127.0.0.1",
+                "s=-",
+                "c=IN IP4 127.0.0.1",
+                "t=0 0",
+                key,
+                "m=audio 9 RTP/AVP 96",
+            ]);
+            expect_invalid(&text).await;
+        }
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "c=IN IP4 127.0.0.1",
+            "t=0 0",
+            "k=prompt",
+            "k=clear:visible",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&format!("{GOLDEN}k=prompt\r\nk=clear:visible\r\n")).await;
+        println!("witness sdp: four k= forms, packet untouched");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_one_repeat_and_one_zone() {
+        let repeat = headed(&["r=7d 1h 0 25h", "m=audio 9 RTP/AVP 96"]);
+        let plain = headed(&["r=604800 3600 0", "m=audio 9 RTP/AVP 96"]);
+        let zone = headed(&["z=28800 -1h", "m=audio 9 RTP/AVP 96"]);
+        let zone_plain = headed(&["z=0 0", "m=audio 9 RTP/AVP 96"]);
+        let both = headed(&["r=7d 1h 0", "z=28800 -1h", "m=audio 9 RTP/AVP 96"]);
+        let two_pairs = headed(&["z=28800 -1h 3600 0", "m=audio 9 RTP/AVP 96"]);
+        let mut id = 120;
+        for text in [&repeat, &plain, &zone, &zone_plain, &both, &two_pairs] {
+            expect_same(text, id).await;
+            id += 1;
+        }
+        let full = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "i=one",
+            "c=IN IP4 127.0.0.1",
+            "b=AS:64",
+            "t=0 0",
+            "r=7d 1h 0",
+            "z=28800 -1h",
+            "k=prompt",
+            "m=audio 9 RTP/AVP 96",
+            "i=two",
+            "b=CT:128",
+            "a=rtpmap:96 json-rpc/8000",
+        ]);
+        assert_eq!(full.bytes().filter(|byte| *byte == b'\r').count(), 14);
+        expect_same(&full, id).await;
+        let fifteenth = format!("{full}a=fmtp:96 level=0\r\n");
+        assert_eq!(fifteenth.bytes().filter(|byte| *byte == b'\r').count(), 15);
+        expect_invalid(&fifteenth).await;
+        expect_invalid(&headed(&[
+            "r=7d 1h 0",
+            "r=1 2 3",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&headed(&["z=0 0", "r=7d 1h 0", "m=audio 9 RTP/AVP 96"])).await;
+        expect_invalid(&format!("{GOLDEN}r=7d 1h 0\r\n")).await;
+        expect_invalid(&headed(&["r=1 2", "m=audio 9 RTP/AVP 96"])).await;
+        expect_invalid(&headed(&["r=01 1 1", "m=audio 9 RTP/AVP 96"])).await;
+        expect_invalid(&headed(&[
+            "z=0 0",
+            "z=3600 -1h",
+            "m=audio 9 RTP/AVP 96",
+        ]))
+        .await;
+        expect_invalid(&headed(&["k=prompt", "z=0 0", "m=audio 9 RTP/AVP 96"])).await;
+        expect_invalid(&format!("{GOLDEN}z=0 0\r\n")).await;
+        expect_invalid(&headed(&["z=28800s -1h", "m=audio 9 RTP/AVP 96"])).await;
+        expect_invalid(&headed(&["z=28800", "m=audio 9 RTP/AVP 96"])).await;
+        expect_invalid(&headed(&["z=-1 0", "m=audio 9 RTP/AVP 96"])).await;
+        println!("witness sdp: r= after t=, z= after t= and after r=, 15th CR refused");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_a_connection_under_every_media_line() {
+        let one = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 192.0.2.1",
+        ]);
+        let two = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+            "a=rtpmap:96 json-rpc/8000",
+            "m=audio 9 RTP/AVP 97",
+            "c=IN IP4 192.0.2.1",
+            "a=rtpmap:97 opus/48000",
+        ]);
+        let v6 = crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP6 ::1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP6 2001:db8::1",
+            "a=rtpmap:96 json-rpc/8000",
+            "m=audio 9 RTP/AVP 97",
+            "c=IN IP6 ::1",
+            "a=rtpmap:97 opus/48000",
+        ]);
+        expect_same(&one, 140).await;
+        expect_same(&two, 141).await;
+        expect_same(&v6, 142).await;
+        expect_same(GOLDEN, 143).await;
+        expect_invalid(&format!("{GOLDEN}c=IN IP4 127.0.0.1\r\n")).await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+            "c=IN IP4 192.0.2.1",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "a=rtpmap:96 json-rpc/8000",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP4 127.0.0.1",
+            "a=rtpmap:96 json-rpc/8000",
+            "m=audio 9 RTP/AVP 97",
+            "a=rtpmap:97 opus/48000",
+        ]))
+        .await;
+        expect_invalid(&crlf(&[
+            "v=0",
+            "o=- 0 0 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=audio 9 RTP/AVP 96",
+            "c=IN IP6 ::1",
+        ]))
+        .await;
+        println!("witness sdp: session c= and c= under every m=");
+    }
+
+    #[tokio::test]
+    async fn rpc_sdp_accepts_video_fmt_and_feedback_protocols() {
+        let video = GOLDEN.replacen("m=audio", "m=video", 1);
+        let second = NINE.replacen("m=audio 9 RTP/AVP 97", "m=video 9 RTP/AVP 97", 1);
+        let both_video = NINE.replace("m=audio", "m=video");
+        let zero = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 0", 1);
+        let zero_map = format!("{zero}a=rtpmap:0 json-rpc/8000\r\n");
+        let wide = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 127", 1);
+        let wide_map = format!("{wide}a=rtpmap:127 opus/48000/2\r\n");
+        let mid = GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 98", 1);
+        let mid_map = format!("{mid}a=rtpmap:98 json-rpc/8000\r\n");
+        let mut id = 150;
+        for text in [
+            video,
+            second,
+            both_video,
+            zero.clone(),
+            zero_map,
+            wide,
+            wide_map,
+            mid,
+            mid_map,
+        ] {
+            expect_same(&text, id).await;
+            id += 1;
+        }
+        for proto in ["RTP/AVPF", "RTP/SAVPF"] {
+            let six = GOLDEN.replace("RTP/AVP", proto);
+            expect_same(&six, id).await;
+            id += 1;
+            let nine = NINE.replace("RTP/AVP", proto);
+            expect_same(&nine, id).await;
+            id += 1;
+        }
+        let names = ["RTP/AVP", "RTP/SAVP", "RTP/AVPF", "RTP/SAVPF"];
+        for first in names {
+            for second_name in names {
+                if first == second_name {
+                    continue;
+                }
+                let text = NINE
+                    .replacen("m=audio 9 RTP/AVP 96", &format!("m=audio 9 {first} 96"), 1)
+                    .replacen("m=audio 9 RTP/AVP 97", &format!("m=audio 9 {second_name} 97"), 1);
+                expect_invalid(&text).await;
+            }
+        }
+        expect_invalid(&GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 128", 1)).await;
+        expect_invalid(&GOLDEN.replacen("RTP/AVP 96", "RTP/AVP 00", 1)).await;
+        expect_invalid(&format!("{zero}a=rtpmap:97 json-rpc/8000\r\n")).await;
+        expect_invalid(&format!("{zero}a=fmtp:96 level=0\r\n")).await;
+        expect_invalid(&GOLDEN.replacen("m=audio", "m= ", 1)).await;
+        let second_zero = NINE
+            .replacen("RTP/AVP 97", "RTP/AVP 0", 1)
+            .replacen("a=rtpmap:97", "a=rtpmap:0", 1);
+        expect_invalid(&second_zero).await;
+        let third_zero = format!("{NINE}m=audio 9 RTP/AVP 0\r\na=rtpmap:0 json-rpc/8000\r\n");
+        expect_invalid(&third_zero).await;
+        println!("witness sdp: video, fmt 0 and 127, AVPF and SAVPF, mixed pair refused");
     }
 
     #[tokio::test]
