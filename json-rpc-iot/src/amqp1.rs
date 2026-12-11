@@ -663,6 +663,581 @@ fn sasl_frame(code: u8, count: u8, elements: &[u8]) -> Result<Vec<u8>, Transport
     Ok(out)
 }
 
+fn role_code(role: Amqp1Role) -> u8 {
+    match role {
+        Amqp1Role::Sender => 0x42,
+        Amqp1Role::Receiver => 0x41,
+    }
+}
+
+fn push_durability(out: &mut Vec<u8>, durable: u8) -> Result<(), TransportError> {
+    match durable {
+        0 => out.push(0x43),
+        1 => out.extend_from_slice(&[0x52, 0x01]),
+        2 => out.extend_from_slice(&[0x52, 0x02]),
+        _ => return Err(TransportError::new("AMQP attach durability is rejected")),
+    }
+    Ok(())
+}
+
+fn push_terminus_durable(
+    out: &mut Vec<u8>,
+    code: u8,
+    address: &str,
+    durable: u8,
+) -> Result<(), TransportError> {
+    let mut encoded = Vec::new();
+    if address.is_empty() {
+        encoded.push(0x40);
+    } else {
+        push_str(&mut encoded, address)?;
+    }
+    push_durability(&mut encoded, durable)?;
+    out.extend_from_slice(&[0x00, 0x53, code]);
+    push_list(out, 2, &encoded)
+}
+
+/// Attach whose source and target each carry an address and `durable`.
+///
+/// The terminus list count is 2. `0` is uint0 `0x43`, `1` is smalluint
+/// `0x52 0x01`, and `2` is `0x52 0x02`. The same value is written in both
+/// termini. An empty address stays null `0x40` and is followed by `durable`.
+/// [`encode_amqp1_attach_addresses`] stays count 1. This function does not
+/// open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP link name is empty` when `name` is empty,
+/// `AMQP link name is rejected` when `name` contains a zero byte,
+/// `AMQP attach address is rejected` when an address contains a zero byte,
+/// `AMQP attach durability is rejected` when `durable` is above 2, and
+/// `AMQP frame is too long` when the frame does not fit. The error text does
+/// not include the name, the address, or the rejected value.
+pub fn encode_amqp1_attach_durable(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role: Amqp1Role,
+    source: &str,
+    target: &str,
+    durable: u8,
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(name, "AMQP link name is empty", "AMQP link name is rejected")?;
+    if source.as_bytes().contains(&0) || target.as_bytes().contains(&0) {
+        return Err(TransportError::new("AMQP attach address is rejected"));
+    }
+    if durable > 2 {
+        return Err(TransportError::new("AMQP attach durability is rejected"));
+    }
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    push_uint(&mut elements, handle);
+    elements.push(role_code(role));
+    elements.push(0x40);
+    elements.push(0x40);
+    push_terminus_durable(&mut elements, 0x28, source, durable)?;
+    push_terminus_durable(&mut elements, 0x29, target, durable)?;
+    frame(channel, 0x12, 7, &elements)
+}
+
+fn push_vbin8_null(out: &mut Vec<u8>, tag: &[u8]) -> Result<(), TransportError> {
+    let Ok(tag_len) = u8::try_from(tag.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    out.push(0xa0);
+    out.push(tag_len);
+    out.extend_from_slice(tag);
+    out.push(0x40);
+    Ok(())
+}
+
+/// Attach with one map8 of two unsettled records.
+///
+/// Count is `4`. Each record is a vbin8 key and a null `0x40`. A map that
+/// does not fit in map8 is `AMQP frame is too long`; map32 is not written.
+/// [`encode_amqp1_attach_unsettled`] stays one record. This function does not
+/// open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP link name is empty`, `AMQP link name is rejected`,
+/// `AMQP unsettled tag is empty` when either tag is empty,
+/// `AMQP unsettled tag is rejected` when the tags are equal, and
+/// `AMQP frame is too long` when the map does not fit in map8. The error text
+/// does not include the name or the tag.
+pub fn encode_amqp1_attach_unsettled_pair(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role: Amqp1Role,
+    first: &[u8],
+    second: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(name, "AMQP link name is empty", "AMQP link name is rejected")?;
+    if first.is_empty() || second.is_empty() {
+        return Err(TransportError::new("AMQP unsettled tag is empty"));
+    }
+    if first == second {
+        return Err(TransportError::new("AMQP unsettled tag is rejected"));
+    }
+    let Some(body) = first.len().checked_add(second.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Some(map_size) = body.checked_add(7) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(map_size) = u8::try_from(map_size) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let mut map = Vec::new();
+    map.push(0xc1);
+    map.push(map_size);
+    map.push(0x04);
+    push_vbin8_null(&mut map, first)?;
+    push_vbin8_null(&mut map, second)?;
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    push_uint(&mut elements, handle);
+    elements.push(role_code(role));
+    elements.extend_from_slice(&[0x40, 0x40, 0x40, 0x40]);
+    elements.extend_from_slice(&map);
+    frame(channel, 0x12, 8, &elements)
+}
+
+/// Disposition with role, first, null last, null settled, and accepted.
+///
+/// Accepted is the described type `0x00 0x53 0x24` and an empty list8
+/// `c0 01 00`, not the code `0x45`. [`encode_amqp1_disposition`] stays two
+/// fields. This function does not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the frame does not fit.
+pub fn encode_amqp1_disposition_accepted(
+    channel: u16,
+    role: Amqp1Role,
+    first: u32,
+) -> Result<Vec<u8>, TransportError> {
+    let mut elements = Vec::new();
+    elements.push(role_code(role));
+    push_uint(&mut elements, first);
+    elements.push(0x40);
+    elements.push(0x40);
+    elements.extend_from_slice(&[0x00, 0x53, 0x24]);
+    push_list(&mut elements, 0, &[])?;
+    frame(channel, 0x15, 5, &elements)
+}
+
+/// Attach with one unsettled map32 record whose tag does not fit in map8.
+///
+/// Lengths `252..=255` are vbin8 inside map32. The map32 size counts the four
+/// count bytes and the body. Lengths `1..=251` stay on
+/// [`encode_amqp1_attach_unsettled`]. This function does not write a vbin32
+/// key, does not open a socket, and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP link name is empty`, `AMQP link name is rejected`,
+/// `AMQP unsettled tag is empty` when `tag` is empty,
+/// `AMQP unsettled map is rejected` when the length is `1..=251`, and
+/// `AMQP frame is too long` when the length is at least 256 or the frame does
+/// not fit. The error text does not include the name or the tag.
+pub fn encode_amqp1_attach_unsettled_map32(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role: Amqp1Role,
+    tag: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(name, "AMQP link name is empty", "AMQP link name is rejected")?;
+    if tag.is_empty() {
+        return Err(TransportError::new("AMQP unsettled tag is empty"));
+    }
+    if (1..=251).contains(&tag.len()) {
+        return Err(TransportError::new("AMQP unsettled map is rejected"));
+    }
+    if tag.len() >= 256 {
+        return Err(TransportError::new("AMQP frame is too long"));
+    }
+    let Ok(tag_len) = u8::try_from(tag.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Some(map_size) = tag.len().checked_add(7) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(map_size) = u32::try_from(map_size) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let mut map = Vec::new();
+    map.push(0xd1);
+    map.extend_from_slice(&map_size.to_be_bytes());
+    map.extend_from_slice(&2u32.to_be_bytes());
+    map.push(0xa0);
+    map.push(tag_len);
+    map.extend_from_slice(tag);
+    map.push(0x40);
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    push_uint(&mut elements, handle);
+    elements.push(role_code(role));
+    elements.extend_from_slice(&[0x40, 0x40, 0x40, 0x40]);
+    elements.extend_from_slice(&map);
+    frame(channel, 0x12, 8, &elements)
+}
+
+/// Attach whose target is the local-transaction coordinator.
+///
+/// Source is null `0x40`. The target is the described type `0x00 0x53 0x30`
+/// with one sym8 `amqp:local-transactions`. [`encode_amqp1_attach_addresses`]
+/// stays target `0x29`. This function does not open a socket and does not
+/// call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP link name is empty`, `AMQP link name is rejected`,
+/// and `AMQP frame is too long`. The error text does not include the name.
+pub fn encode_amqp1_attach_coordinator(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role: Amqp1Role,
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(name, "AMQP link name is empty", "AMQP link name is rejected")?;
+    let mut capability = Vec::new();
+    push_symbol(&mut capability, "amqp:local-transactions")?;
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    push_uint(&mut elements, handle);
+    elements.push(role_code(role));
+    elements.extend_from_slice(&[0x40, 0x40, 0x40]);
+    elements.extend_from_slice(&[0x00, 0x53, 0x30]);
+    push_list(&mut elements, 1, &capability)?;
+    frame(channel, 0x12, 7, &elements)
+}
+
+fn checked_short_binary(bytes: &[u8], empty: &str, rejected: &str) -> Result<(), TransportError> {
+    if bytes.is_empty() {
+        return Err(TransportError::new(empty));
+    }
+    if bytes.len() > 32 {
+        return Err(TransportError::new(rejected));
+    }
+    Ok(())
+}
+
+/// Disposition whose state is declared and one vbin8 txn-id.
+///
+/// The described type is `0x00 0x53 0x33`. The performative stays `0x15`.
+/// The id length is `1..=32`. This function does not write `0xa1` or `0xb0`,
+/// does not open a socket, and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP transaction id is empty` when `txn_id` is empty,
+/// `AMQP transaction id is rejected` when it is longer than 32 bytes, and
+/// `AMQP frame is too long` when the frame does not fit. The error text does
+/// not include the id.
+pub fn encode_amqp1_disposition_declared(
+    channel: u16,
+    role: Amqp1Role,
+    first: u32,
+    txn_id: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    checked_short_binary(
+        txn_id,
+        "AMQP transaction id is empty",
+        "AMQP transaction id is rejected",
+    )?;
+    let mut state = Vec::new();
+    push_binary(&mut state, txn_id)?;
+    let mut elements = Vec::new();
+    elements.push(role_code(role));
+    push_uint(&mut elements, first);
+    elements.push(0x40);
+    elements.push(0x40);
+    elements.extend_from_slice(&[0x00, 0x53, 0x33]);
+    push_list(&mut elements, 1, &state)?;
+    frame(channel, 0x15, 5, &elements)
+}
+
+/// Declare whose one field is a vbin8 global id, not a string.
+///
+/// [`encode_amqp1_declare`] stays a string. The id length is `1..=32`.
+/// This function does not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP global id is empty` when `global_id` is empty,
+/// `AMQP global id is rejected` when it is longer than 32 bytes, and
+/// `AMQP frame is too long` when the frame does not fit. The error text does
+/// not include the id.
+pub fn encode_amqp1_declare_global_id(
+    channel: u16,
+    global_id: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    checked_short_binary(
+        global_id,
+        "AMQP global id is empty",
+        "AMQP global id is rejected",
+    )?;
+    let mut elements = Vec::new();
+    push_binary(&mut elements, global_id)?;
+    frame(channel, 0x31, 1, &elements)
+}
+
+/// Discharge with the transaction name and a fail boolean.
+///
+/// `false` is `0x42` and `true` is `0x41`. [`encode_amqp1_discharge`] stays
+/// one string and does not gain `false`. This function does not write a
+/// binary txn-id, does not open a socket, and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP transaction name is empty`, `AMQP transaction name
+/// is rejected`, and `AMQP frame is too long`. The error text does not include
+/// the name.
+pub fn encode_amqp1_discharge_fail(
+    channel: u16,
+    name: &str,
+    fail: bool,
+) -> Result<Vec<u8>, TransportError> {
+    reject_text(
+        name,
+        "AMQP transaction name is empty",
+        "AMQP transaction name is rejected",
+    )?;
+    let mut elements = Vec::new();
+    push_str(&mut elements, name)?;
+    elements.push(if fail { 0x41 } else { 0x42 });
+    frame(channel, 0x32, 2, &elements)
+}
+
+/// Discharge whose one field is a vbin8 txn-id and not a fail flag.
+///
+/// [`encode_amqp1_discharge`] stays a string `0xa1`. The id length is
+/// `1..=32`. This function does not write `0xb0`, does not open a socket, and
+/// does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP transaction id is empty`, `AMQP transaction id is
+/// rejected` when the id is longer than 32 bytes, and `AMQP frame is too
+/// long`. The error text does not include the id.
+pub fn encode_amqp1_discharge_txn_id(channel: u16, txn_id: &[u8]) -> Result<Vec<u8>, TransportError> {
+    checked_short_binary(
+        txn_id,
+        "AMQP transaction id is empty",
+        "AMQP transaction id is rejected",
+    )?;
+    let mut elements = Vec::new();
+    push_binary(&mut elements, txn_id)?;
+    frame(channel, 0x32, 1, &elements)
+}
+
+fn append_to_frame(frame: &mut Vec<u8>, extra: &[u8]) -> Result<(), TransportError> {
+    let Some(total) = frame.len().checked_add(extra.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(size) = u32::try_from(total) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    frame[..4].copy_from_slice(&size.to_be_bytes());
+    frame.extend_from_slice(extra);
+    Ok(())
+}
+
+/// Transfer plus one described data section `0x00 0x53 0x75`.
+///
+/// An empty body returns the same bytes as [`encode_amqp1_transfer`]. A body
+/// of `1..=255` bytes is vbin8 `0xa0`. A longer body is vbin32 `0xb0`.
+/// [`encode_amqp1_transfer_data`] stays the bare constructor `0x75` and a
+/// uint32 length. This function does not open a socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP frame is too long` when the body or the frame does
+/// not fit in a `u32`. The error text does not include the body.
+pub fn encode_amqp1_transfer_described_data(
+    channel: u16,
+    handle: u32,
+    body: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let mut frame = encode_amqp1_transfer(channel, handle)?;
+    if body.is_empty() {
+        return Ok(frame);
+    }
+    let mut section = vec![0x00, 0x53, 0x75];
+    push_binary(&mut section, body)?;
+    append_to_frame(&mut frame, &section)?;
+    Ok(frame)
+}
+
+fn push_bare_data(out: &mut Vec<u8>, body: &[u8]) -> Result<(), TransportError> {
+    let Ok(len) = u32::try_from(body.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    out.push(0x75);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+/// Transfer plus exactly two bare data sections.
+///
+/// Each section is constructor `0x75` and a uint32 length. The described type
+/// `0x00 0x53 0x75` is not written. [`encode_amqp1_transfer_data`] of an empty
+/// body still writes no section. This function does not open a socket and does
+/// not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP data section is empty` when either body is empty,
+/// and `AMQP frame is too long` when a length or the frame does not fit. The
+/// error text does not include the body.
+pub fn encode_amqp1_transfer_two_data(
+    channel: u16,
+    handle: u32,
+    first: &[u8],
+    second: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    if first.is_empty() || second.is_empty() {
+        return Err(TransportError::new("AMQP data section is empty"));
+    }
+    let mut frame = encode_amqp1_transfer(channel, handle)?;
+    let mut extra = Vec::new();
+    push_bare_data(&mut extra, first)?;
+    push_bare_data(&mut extra, second)?;
+    append_to_frame(&mut frame, &extra)?;
+    Ok(frame)
+}
+
+/// SASL init with a mechanism and one initial-response.
+///
+/// The list count is 2. Hostname is not written. An empty response is
+/// `0xa0 0x00`. A value of 256 bytes is vbin32 `0xb0`.
+/// [`encode_amqp1_sasl_init`] stays one symbol. This function does not open a
+/// socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL mechanism is empty`, `AMQP SASL mechanism is
+/// rejected`, and `AMQP frame is too long`. The error text does not include
+/// the mechanism or the response.
+pub fn encode_amqp1_sasl_init_response(
+    mechanism: &str,
+    response: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    reject_mechanism(mechanism)?;
+    let mut elements = Vec::new();
+    push_symbol(&mut elements, mechanism)?;
+    push_binary(&mut elements, response)?;
+    sasl_frame(0x41, 2, &elements)
+}
+
+/// SASL init with a mechanism, null initial-response, and a hostname string.
+///
+/// The list count is 3. The null is `0x40`, not an empty vbin8. A byte above
+/// `0x7F` is allowed in the hostname. This function does not write an
+/// initial-response, does not open a socket, and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL mechanism is empty`, `AMQP SASL mechanism is
+/// rejected`, `AMQP SASL hostname is empty`, `AMQP SASL hostname is rejected`
+/// when the hostname contains a zero byte, and `AMQP frame is too long`. The
+/// error text does not include the mechanism or the hostname.
+pub fn encode_amqp1_sasl_init_hostname(
+    mechanism: &str,
+    hostname: &str,
+) -> Result<Vec<u8>, TransportError> {
+    reject_mechanism(mechanism)?;
+    if hostname.is_empty() {
+        return Err(TransportError::new("AMQP SASL hostname is empty"));
+    }
+    if hostname.as_bytes().contains(&0) {
+        return Err(TransportError::new("AMQP SASL hostname is rejected"));
+    }
+    let mut elements = Vec::new();
+    push_symbol(&mut elements, mechanism)?;
+    elements.push(0x40);
+    push_str(&mut elements, hostname)?;
+    sasl_frame(0x41, 3, &elements)
+}
+
+/// SASL outcome code 0 plus additional-data.
+///
+/// Codes `1..=4` are rejected here. [`encode_amqp1_sasl_outcome`] still writes
+/// `0..=4` without this field. This function does not open a socket and does
+/// not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL additional-data is rejected` when `code` is
+/// `1..=4`, `AMQP SASL outcome is rejected` when `code` is above 4, and
+/// `AMQP frame is too long`. The error text does not include the code or the
+/// data.
+pub fn encode_amqp1_sasl_outcome_data(code: u8, data: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if code == 0 {
+        let mut elements = vec![0x50, 0x00];
+        push_binary(&mut elements, data)?;
+        return sasl_frame(0x44, 2, &elements);
+    }
+    if (1..=4).contains(&code) {
+        return Err(TransportError::new("AMQP SASL additional-data is rejected"));
+    }
+    Err(TransportError::new("AMQP SASL outcome is rejected"))
+}
+
+/// SASL mechanisms as one array8 of two different sym8 names.
+///
+/// The element constructor `0xa3` is written once. [`encode_amqp1_sasl_mechanisms`]
+/// stays one symbol and does not write `0xe0`. This function does not open a
+/// socket and does not call lapin.
+///
+/// # Errors
+///
+/// [`TransportError`] `AMQP SASL mechanism is empty` when either name is empty,
+/// `AMQP SASL mechanism is rejected` when a name has a zero byte, a byte at or
+/// above `0x80`, or the two names are equal, and `AMQP frame is too long` when
+/// the array does not fit in array8. The error text does not include the name.
+pub fn encode_amqp1_sasl_mechanisms_pair(
+    first: &str,
+    second: &str,
+) -> Result<Vec<u8>, TransportError> {
+    reject_mechanism(first)?;
+    reject_mechanism(second)?;
+    if first == second {
+        return Err(TransportError::new("AMQP SASL mechanism is rejected"));
+    }
+    let left = first.as_bytes();
+    let right = second.as_bytes();
+    let Some(body) = left.len().checked_add(right.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Some(array_size) = body.checked_add(4) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(array_size) = u8::try_from(array_size) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(left_len) = u8::try_from(left.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let Ok(right_len) = u8::try_from(right.len()) else {
+        return Err(TransportError::new("AMQP frame is too long"));
+    };
+    let mut array = Vec::new();
+    array.push(0xe0);
+    array.push(array_size);
+    array.push(0x02);
+    array.push(0xa3);
+    array.push(left_len);
+    array.extend_from_slice(left);
+    array.push(right_len);
+    array.extend_from_slice(right);
+    sasl_frame(0x40, 1, &array)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,5 +2064,414 @@ mod tests {
         let upper = encode_amqp1_sasl_outcome(Some(255)).unwrap_err();
         assert_eq!(upper.to_string(), "AMQP SASL outcome is rejected");
         assert!(!upper.to_string().contains("255"));
+    }
+
+    #[test]
+    fn amqp1_attach_durable_is_the_second_terminus_field() {
+        let frame =
+            encode_amqp1_attach_durable(0, "rpc", 0, Amqp1Role::Sender, "src", "dst", 1).unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x00, 0x00, 0x00, 0x31, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x24, 0x07,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40, 0x40, 0x00, 0x53, 0x28, 0xc0, 0x08,
+                0x02, 0xa1, 0x03, 0x73, 0x72, 0x63, 0x52, 0x01, 0x00, 0x53, 0x29, 0xc0, 0x08, 0x02,
+                0xa1, 0x03, 0x64, 0x73, 0x74, 0x52, 0x01,
+            ]
+        );
+        let zero =
+            encode_amqp1_attach_durable(0, "rpc", 0, Amqp1Role::Sender, "src", "dst", 0).unwrap();
+        assert!(zero
+            .windows(9)
+            .any(|bytes| bytes == [0xc0, 0x07, 0x02, 0xa1, 0x03, 0x73, 0x72, 0x63, 0x43]));
+        let two =
+            encode_amqp1_attach_durable(0, "rpc", 0, Amqp1Role::Sender, "src", "dst", 2).unwrap();
+        assert!(two.windows(2).any(|pair| pair == [0x52, 0x02]));
+        let empty =
+            encode_amqp1_attach_durable(0, "rpc", 0, Amqp1Role::Sender, "", "dst", 1).unwrap();
+        assert!(empty
+            .windows(6)
+            .any(|bytes| bytes == [0xc0, 0x04, 0x02, 0x40, 0x52, 0x01]));
+        let above =
+            encode_amqp1_attach_durable(0, "rpc", 0, Amqp1Role::Sender, "src", "dst", 3)
+                .unwrap_err();
+        assert_eq!(above.to_string(), "AMQP attach durability is rejected");
+        assert!(!above.to_string().contains('3'));
+        let plain =
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "src", "dst").unwrap();
+        assert!(plain.windows(3).any(|bytes| bytes == [0xc0, 0x06, 0x01]));
+        assert!(!plain.windows(2).any(|pair| pair == [0x52, 0x01]));
+    }
+
+    #[test]
+    fn amqp1_unsettled_map_holds_two_tags() {
+        let frame = encode_amqp1_attach_unsettled_pair(
+            0,
+            "rpc",
+            0,
+            Amqp1Role::Sender,
+            &[0x01],
+            &[0x02],
+        )
+        .unwrap();
+        assert!(frame
+            .windows(11)
+            .any(|bytes| bytes == [0xc1, 0x09, 0x04, 0xa0, 0x01, 0x01, 0x40, 0xa0, 0x01, 0x02, 0x40]));
+        assert!(!frame.contains(&0xd1));
+        let same = encode_amqp1_attach_unsettled_pair(0, "rpc", 0, Amqp1Role::Sender, b"aa", b"aa")
+            .unwrap_err();
+        assert_eq!(same.to_string(), "AMQP unsettled tag is rejected");
+        assert!(!same.to_string().contains("aa"));
+        let empty =
+            encode_amqp1_attach_unsettled_pair(0, "rpc", 0, Amqp1Role::Sender, &[], &[0x01])
+                .unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP unsettled tag is empty");
+        let wide = encode_amqp1_attach_unsettled_pair(
+            0,
+            "rpc",
+            0,
+            Amqp1Role::Sender,
+            &[0x61; 200],
+            &[0x62; 200],
+        )
+        .unwrap_err();
+        assert_eq!(wide.to_string(), "AMQP frame is too long");
+        let one = encode_amqp1_attach_unsettled(0, "rpc", 0, Amqp1Role::Sender, Some(&[0x01]))
+            .unwrap();
+        assert!(one
+            .windows(7)
+            .any(|bytes| bytes == [0xc1, 0x05, 0x02, 0xa0, 0x01, 0x01, 0x40]));
+        assert_eq!(
+            encode_amqp1_attach_unsettled(0, "rpc", 0, Amqp1Role::Sender, None).unwrap(),
+            encode_amqp1_attach(0, "rpc", 0, Amqp1Role::Sender).unwrap()
+        );
+        let held = encode_amqp1_attach_unsettled(
+            0,
+            "rpc",
+            0,
+            Amqp1Role::Sender,
+            Some(&[0x61; 251]),
+        )
+        .unwrap();
+        assert!(held.windows(2).any(|pair| pair == [0xc1, 0xff]));
+        assert!(!held.contains(&0xd1));
+    }
+
+    #[test]
+    fn amqp1_disposition_accepted_is_an_empty_list() {
+        assert_eq!(
+            encode_amqp1_disposition_accepted(0, Amqp1Role::Sender, 0).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x18, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x15, 0xc0, 0x0b, 0x05,
+                0x42, 0x43, 0x40, 0x40, 0x00, 0x53, 0x24, 0xc0, 0x01, 0x00,
+            ]
+        );
+        let plain = encode_amqp1_disposition(0, Amqp1Role::Sender, 0).unwrap();
+        assert!(plain.windows(3).any(|bytes| bytes == [0xc0, 0x03, 0x02]));
+        assert!(!plain.windows(3).any(|bytes| bytes == [0x00, 0x53, 0x24]));
+        assert!(!plain.contains(&0x45));
+    }
+
+    #[test]
+    fn amqp1_unsettled_map32_holds_a_wide_tag() {
+        let tag = vec![0x61; 252];
+        let frame =
+            encode_amqp1_attach_unsettled_map32(0, "rpc", 0, Amqp1Role::Sender, &tag).unwrap();
+        let prefix = [
+            0x00, 0x00, 0x01, 0x27, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xd0, 0x00, 0x00,
+            0x01, 0x17, 0x00, 0x00, 0x00, 0x08, 0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40,
+            0x40, 0x40, 0x40, 0xd1, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0xa0, 0xfc,
+        ];
+        assert_span(&frame, &prefix, 0x61, 252, &[0x40]);
+        assert!(!frame.contains(&0xb0));
+        let empty =
+            encode_amqp1_attach_unsettled_map32(0, "rpc", 0, Amqp1Role::Sender, &[]).unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP unsettled tag is empty");
+        let narrow =
+            encode_amqp1_attach_unsettled_map32(0, "rpc", 0, Amqp1Role::Sender, &[0x01])
+                .unwrap_err();
+        assert_eq!(narrow.to_string(), "AMQP unsettled map is rejected");
+        let over =
+            encode_amqp1_attach_unsettled_map32(0, "rpc", 0, Amqp1Role::Sender, &[0x61; 256])
+                .unwrap_err();
+        assert_eq!(over.to_string(), "AMQP frame is too long");
+        let old =
+            encode_amqp1_attach_unsettled(0, "rpc", 0, Amqp1Role::Sender, Some(&[0x61; 252]))
+                .unwrap_err();
+        assert_eq!(old.to_string(), "AMQP frame is too long");
+    }
+
+    #[test]
+    fn amqp1_attach_coordinator_is_one_symbol() {
+        let frame = encode_amqp1_attach_coordinator(0, "rpc", 0, Amqp1Role::Sender).unwrap();
+        let mut golden = vec![
+            0x00, 0x00, 0x00, 0x37, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x12, 0xc0, 0x2a, 0x07,
+            0xa1, 0x03, 0x72, 0x70, 0x63, 0x43, 0x42, 0x40, 0x40, 0x40, 0x00, 0x53, 0x30, 0xc0,
+            0x1a, 0x01, 0xa3, 0x17,
+        ];
+        golden.extend_from_slice(b"amqp:local-transactions");
+        assert_eq!(frame, golden);
+        assert!(!frame.windows(3).any(|bytes| bytes == [0x00, 0x53, 0x28]));
+        assert!(!frame.contains(&0xe0));
+        let addresses =
+            encode_amqp1_attach_addresses(0, "rpc", 0, Amqp1Role::Sender, "src", "dst").unwrap();
+        assert!(addresses.windows(3).any(|bytes| bytes == [0x00, 0x53, 0x29]));
+    }
+
+    #[test]
+    fn amqp1_disposition_declared_carries_a_txn_id() {
+        assert_eq!(
+            encode_amqp1_disposition_declared(0, Amqp1Role::Sender, 0, &[0x00]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x1b, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x15, 0xc0, 0x0e, 0x05,
+                0x42, 0x43, 0x40, 0x40, 0x00, 0x53, 0x33, 0xc0, 0x04, 0x01, 0xa0, 0x01, 0x00,
+            ]
+        );
+        let wide = encode_amqp1_disposition_declared(0, Amqp1Role::Sender, 0, &[0x61; 32]).unwrap();
+        assert!(wide.windows(2).any(|pair| pair == [0xa0, 0x20]));
+        assert!(!wide.contains(&0xa1));
+        assert!(!wide.contains(&0xb0));
+        let empty = encode_amqp1_disposition_declared(0, Amqp1Role::Sender, 0, &[]).unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP transaction id is empty");
+        let long =
+            encode_amqp1_disposition_declared(0, Amqp1Role::Sender, 0, &[0x61; 33]).unwrap_err();
+        assert_eq!(long.to_string(), "AMQP transaction id is rejected");
+        assert!(!long.to_string().contains("33"));
+    }
+
+    #[test]
+    fn amqp1_declare_global_id_is_binary() {
+        assert_eq!(
+            encode_amqp1_declare_global_id(0, &[0x00]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x11, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x31, 0xc0, 0x04, 0x01,
+                0xa0, 0x01, 0x00,
+            ]
+        );
+        let empty = encode_amqp1_declare_global_id(0, &[]).unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP global id is empty");
+        let long = encode_amqp1_declare_global_id(0, &[0x61; 33]).unwrap_err();
+        assert_eq!(long.to_string(), "AMQP global id is rejected");
+        assert!(!long.to_string().contains("33"));
+        let named = encode_amqp1_declare(0, "rpc").unwrap();
+        assert!(named.windows(2).any(|pair| pair == [0xa1, 0x03]));
+        assert!(!named.contains(&0xa0));
+    }
+
+    #[test]
+    fn amqp1_discharge_fail_is_the_second_field() {
+        assert_eq!(
+            encode_amqp1_discharge_fail(0, "rpc", false).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x32, 0xc0, 0x07, 0x02,
+                0xa1, 0x03, 0x72, 0x70, 0x63, 0x42,
+            ]
+        );
+        let yes = encode_amqp1_discharge_fail(0, "rpc", true).unwrap();
+        assert_eq!(*yes.last().unwrap(), 0x41);
+        let absent = encode_amqp1_discharge(0, "rpc").unwrap();
+        assert!(absent.windows(3).any(|bytes| bytes == [0xc0, 0x06, 0x01]));
+        assert_ne!(absent, yes);
+        let empty = encode_amqp1_discharge_fail(0, "", false).unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP transaction name is empty");
+        let name = "ab\0cd";
+        let nul = encode_amqp1_discharge_fail(0, name, false).unwrap_err();
+        assert_eq!(nul.to_string(), "AMQP transaction name is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("ab"));
+        assert!(!nul.to_string().contains("cd"));
+        assert!(!yes.contains(&0xa0));
+    }
+
+    #[test]
+    fn amqp1_discharge_txn_id_is_binary() {
+        assert_eq!(
+            encode_amqp1_discharge_txn_id(0, &[0x00]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x11, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x32, 0xc0, 0x04, 0x01,
+                0xa0, 0x01, 0x00,
+            ]
+        );
+        let wide = encode_amqp1_discharge_txn_id(0, &[0x61; 32]).unwrap();
+        assert!(wide.windows(2).any(|pair| pair == [0xa0, 0x20]));
+        assert!(!wide.contains(&0xa1));
+        assert!(!wide.contains(&0xb0));
+        let empty = encode_amqp1_discharge_txn_id(0, &[]).unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP transaction id is empty");
+        let long = encode_amqp1_discharge_txn_id(0, &[0x61; 33]).unwrap_err();
+        assert_eq!(long.to_string(), "AMQP transaction id is rejected");
+        let named = encode_amqp1_discharge(0, "rpc").unwrap();
+        assert!(named.windows(2).any(|pair| pair == [0xa1, 0x03]));
+    }
+
+    #[test]
+    fn amqp1_transfer_described_data_uses_vbin8() {
+        let bare = encode_amqp1_transfer(0, 0).unwrap();
+        assert_eq!(
+            encode_amqp1_transfer_described_data(0, 0, b"").unwrap(),
+            bare
+        );
+        let body = encode_amqp1_transfer_described_data(0, 0, b"{}").unwrap();
+        assert_eq!(
+            &body[body.len() - 7..],
+            &[0x00, 0x53, 0x75, 0xa0, 0x02, 0x7b, 0x7d]
+        );
+        let zero = encode_amqp1_transfer_described_data(0, 0, &[0x00]).unwrap();
+        assert_eq!(&zero[zero.len() - 6..], &[0x00, 0x53, 0x75, 0xa0, 0x01, 0x00]);
+        let old = encode_amqp1_transfer_data(0, 0, b"{}").unwrap();
+        assert_eq!(&old[old.len() - 7..], &[0x75, 0x00, 0x00, 0x00, 0x02, 0x7b, 0x7d]);
+        assert!(!old.windows(3).any(|bytes| bytes == [0x00, 0x53, 0x75]));
+    }
+
+    #[test]
+    fn amqp1_transfer_described_data_uses_vbin32() {
+        let body = encode_amqp1_transfer_described_data(0, 0, &[0x61; 256]).unwrap();
+        let prefix = [
+            0x00, 0x00, 0x01, 0x17, 0x02, 0x00, 0x00, 0x00, 0x00, 0x53, 0x14, 0xc0, 0x02, 0x01,
+            0x43, 0x00, 0x53, 0x75, 0xb0, 0x00, 0x00, 0x01, 0x00,
+        ];
+        assert_span(&body, &prefix, 0x61, 256, &[]);
+        let old = encode_amqp1_transfer_data(0, 0, &[0x61; 256]).unwrap();
+        assert_eq!(&old[old.len() - 261..old.len() - 256], &[0x75, 0x00, 0x00, 0x01, 0x00]);
+        assert!(!old.windows(3).any(|bytes| bytes == [0x00, 0x53, 0x75]));
+    }
+
+    #[test]
+    fn amqp1_transfer_writes_two_data_sections() {
+        let frame = encode_amqp1_transfer_two_data(0, 0, b"{}", b"[]").unwrap();
+        assert_eq!(
+            &frame[frame.len() - 14..],
+            &[
+                0x75, 0x00, 0x00, 0x00, 0x02, 0x7b, 0x7d, 0x75, 0x00, 0x00, 0x00, 0x02, 0x5b, 0x5d,
+            ]
+        );
+        assert!(!frame.windows(3).any(|bytes| bytes == [0x00, 0x53, 0x75]));
+        assert!(!frame.contains(&0x70));
+        let first = encode_amqp1_transfer_two_data(0, 0, b"", b"{}").unwrap_err();
+        assert_eq!(first.to_string(), "AMQP data section is empty");
+        let second = encode_amqp1_transfer_two_data(0, 0, b"{}", b"").unwrap_err();
+        assert_eq!(second.to_string(), "AMQP data section is empty");
+        assert_eq!(
+            encode_amqp1_transfer_data(0, 0, b"").unwrap(),
+            encode_amqp1_transfer(0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn amqp1_sasl_init_writes_an_initial_response() {
+        assert_eq!(
+            encode_amqp1_sasl_init_response("PLAIN", &[]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x17, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x41, 0xc0, 0x0a, 0x02,
+                0xa3, 0x05, 0x50, 0x4c, 0x41, 0x49, 0x4e, 0xa0, 0x00,
+            ]
+        );
+        let zero = encode_amqp1_sasl_init_response("PLAIN", &[0x00]).unwrap();
+        assert_eq!(&zero[zero.len() - 3..], &[0xa0, 0x01, 0x00]);
+        let wide = encode_amqp1_sasl_init_response("PLAIN", &[0x61; 256]).unwrap();
+        let prefix = [
+            0x00, 0x00, 0x01, 0x20, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x41, 0xd0, 0x00, 0x00,
+            0x01, 0x10, 0x00, 0x00, 0x00, 0x02, 0xa3, 0x05, 0x50, 0x4c, 0x41, 0x49, 0x4e, 0xb0,
+            0x00, 0x00, 0x01, 0x00,
+        ];
+        assert_span(&wide, &prefix, 0x61, 256, &[]);
+        let plain = encode_amqp1_sasl_init("PLAIN").unwrap();
+        assert!(plain.windows(3).any(|bytes| bytes == [0xc0, 0x08, 0x01]));
+        assert!(!plain.contains(&0xa0));
+    }
+
+    #[test]
+    fn amqp1_sasl_init_writes_a_hostname() {
+        assert_eq!(
+            encode_amqp1_sasl_init_hostname("PLAIN", "rpc").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x1b, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x41, 0xc0, 0x0e, 0x03,
+                0xa3, 0x05, 0x50, 0x4c, 0x41, 0x49, 0x4e, 0x40, 0xa1, 0x03, 0x72, 0x70, 0x63,
+            ]
+        );
+        let high = encode_amqp1_sasl_init_hostname("PLAIN", "é").unwrap();
+        assert_eq!(&high[high.len() - 4..], &[0xa1, 0x02, 0xc3, 0xa9]);
+        assert!(high.contains(&0x40));
+        assert!(!high.windows(2).any(|pair| pair == [0xa0, 0x00]));
+        let empty = encode_amqp1_sasl_init_hostname("PLAIN", "").unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP SASL hostname is empty");
+        let name = "ab\0cd";
+        let nul = encode_amqp1_sasl_init_hostname("PLAIN", name).unwrap_err();
+        assert_eq!(nul.to_string(), "AMQP SASL hostname is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("ab"));
+        assert!(!nul.to_string().contains("cd"));
+    }
+
+    #[test]
+    fn amqp1_sasl_outcome_writes_additional_data() {
+        assert_eq!(
+            encode_amqp1_sasl_outcome_data(0, &[]).unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x12, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x44, 0xc0, 0x05, 0x02,
+                0x50, 0x00, 0xa0, 0x00,
+            ]
+        );
+        let zero = encode_amqp1_sasl_outcome_data(0, &[0x00]).unwrap();
+        assert_eq!(&zero[zero.len() - 3..], &[0xa0, 0x01, 0x00]);
+        for code in 1u8..=4 {
+            let err = encode_amqp1_sasl_outcome_data(code, &[]).unwrap_err();
+            assert_eq!(err.to_string(), "AMQP SASL additional-data is rejected");
+            assert!(!err.to_string().contains(char::from(b'0' + code)));
+        }
+        let plain = encode_amqp1_sasl_outcome(Some(0)).unwrap();
+        assert!(!plain.contains(&0xa0));
+        assert_eq!(
+            encode_amqp1_sasl_outcome(None).unwrap_err().to_string(),
+            "AMQP SASL outcome is empty"
+        );
+        let five = encode_amqp1_sasl_outcome(Some(5)).unwrap_err();
+        assert_eq!(five.to_string(), "AMQP SASL outcome is rejected");
+    }
+
+    #[test]
+    fn amqp1_sasl_mechanisms_are_one_array() {
+        let frame = encode_amqp1_sasl_mechanisms_pair("PLAIN", "ANONYMOUS").unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x00, 0x00, 0x00, 0x22, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x40, 0xc0, 0x15, 0x01,
+                0xe0, 0x12, 0x02, 0xa3, 0x05, 0x50, 0x4c, 0x41, 0x49, 0x4e, 0x09, 0x41, 0x4e, 0x4f,
+                0x4e, 0x59, 0x4d, 0x4f, 0x55, 0x53,
+            ]
+        );
+        let same = encode_amqp1_sasl_mechanisms_pair("PLAIN", "PLAIN").unwrap_err();
+        assert_eq!(same.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!same.to_string().contains("PLAIN"));
+        let empty = encode_amqp1_sasl_mechanisms_pair("", "PLAIN").unwrap_err();
+        assert_eq!(empty.to_string(), "AMQP SASL mechanism is empty");
+        let one = encode_amqp1_sasl_mechanisms("PLAIN").unwrap();
+        assert!(one.windows(2).any(|pair| pair == [0xa3, 0x05]));
+        assert!(!one.contains(&0xe0));
+    }
+
+    #[test]
+    fn amqp1_sasl_symbol_accepts_a_space() {
+        assert_eq!(
+            encode_amqp1_sasl_mechanisms("A B").unwrap(),
+            [
+                0x00, 0x00, 0x00, 0x13, 0x02, 0x01, 0x00, 0x00, 0x00, 0x53, 0x40, 0xc0, 0x06, 0x01,
+                0xa3, 0x03, 0x41, 0x20, 0x42,
+            ]
+        );
+        let high = encode_amqp1_sasl_mechanisms("\u{80}").unwrap_err();
+        assert_eq!(high.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!high.to_string().contains('\u{80}'));
+        assert_eq!(
+            encode_amqp1_sasl_mechanisms("").unwrap_err().to_string(),
+            "AMQP SASL mechanism is empty"
+        );
+        let name = "ab\0cd";
+        let nul = encode_amqp1_sasl_mechanisms(name).unwrap_err();
+        assert_eq!(nul.to_string(), "AMQP SASL mechanism is rejected");
+        assert!(!nul.to_string().contains('\0'));
+        assert!(!nul.to_string().contains("ab"));
+        let wide = encode_amqp1_sasl_mechanisms(&"a".repeat(256)).unwrap();
+        assert!(wide.windows(4).any(|bytes| bytes == [0xb3, 0x00, 0x00, 0x01]));
     }
 }
