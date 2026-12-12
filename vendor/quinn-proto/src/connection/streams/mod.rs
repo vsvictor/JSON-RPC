@@ -287,6 +287,9 @@ impl<'a> SendStream<'a> {
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
             self.state.pending.push_pending(self.id, stream.priority);
+            if written.bytes > 0 {
+                self.state.note_fresh_document(self.id);
+            }
         }
         Ok(written)
     }
@@ -435,6 +438,10 @@ impl PendingStreamsQueue {
 
     fn pop(&mut self) -> Option<PendingStream> {
         self.next.take().or_else(|| self.streams.pop())
+    }
+
+    fn restore(&mut self, stream: PendingStream) {
+        self.streams.push(stream);
     }
 
     fn clear(&mut self) {

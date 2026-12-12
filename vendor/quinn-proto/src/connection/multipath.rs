@@ -4,18 +4,20 @@
 //! Path 0 keeps Quinn's existing Data-space loss and congestion state. Every
 //! other path id gets its own number space, starting at 0, and its own copy of
 //! Quinn's congestion controller and MTU discovery. This module does not bind
-//! a socket and does not choose an address.
+//! a socket. The local address is the one the caller supplied, or the one a
+//! datagram already carried. It is never invented here.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::config::TransportConfig;
 use crate::connection::RttEstimator;
 use crate::connection::mtud::MtuDiscovery;
+use crate::frame::StreamMeta;
 use crate::packet::SpaceId;
 use crate::range_set::ArrayRangeSet;
 use crate::token::ResetToken;
-use crate::{ConnectionId, Instant, TransportError, VarInt, congestion};
+use crate::{ConnectionId, Duration, Instant, TransportError, VarInt, congestion};
 
 /// A datagram of this size is what RFC 9000 requires before a path is usable.
 pub(super) const MIN_PATH_DATAGRAM: usize = 1200;
@@ -34,6 +36,9 @@ pub(super) struct Multipath {
     paths_blocked: Option<u64>,
     /// Non-probing packet from a new address, applied after the frames are known.
     migration_candidate: Option<(u32, SocketAddr, usize)>,
+    /// STREAM frames a PATH_ACK just retired or lost. The connection applies them.
+    acked_streams: Vec<StreamMeta>,
+    lost_streams: Vec<StreamMeta>,
 }
 
 pub(super) struct QueuedPathCid {
@@ -83,8 +88,14 @@ struct Path {
     retired_peer_below: u64,
     peer_cid: Option<ConnectionId>,
     peer_cid_seq: Option<u64>,
-    /// Address taken from a datagram. Never invented, and never a stand-in for localhost.
+    /// Address taken from a datagram, or the path-0 peer when this endpoint opens the path.
     remote: Option<SocketAddr>,
+    /// Local address the caller named, or the second address of this host.
+    local: Option<SocketAddr>,
+    /// Last measured sample. `None` until the validation probe or a PATH_ACK.
+    last_rtt: Option<Duration>,
+    /// Instant the PATH_CHALLENGE left. The response turns it into `last_rtt`.
+    probe_sent: Option<Instant>,
     /// Largest packet number received on this path. Zero until the first packet.
     rx_packet: u64,
     received: ArrayRangeSet,
@@ -119,6 +130,8 @@ struct Sent {
     size: u16,
     /// Largest received number this packet acknowledged. `None` when it carried no PATH_ACK.
     largest_acked: Option<u64>,
+    /// STREAM frames this packet carried. Empty for a challenge or an ack.
+    streams: Vec<StreamMeta>,
 }
 
 struct PathBooks {
@@ -170,6 +183,9 @@ impl Path {
             peer_cid: None,
             peer_cid_seq: None,
             remote: None,
+            local: None,
+            last_rtt: None,
+            probe_sent: None,
             rx_packet: 0,
             received: ArrayRangeSet::new(),
             pending_acks: ArrayRangeSet::new(),
@@ -203,6 +219,8 @@ impl Multipath {
             new_cids: VecDeque::new(),
             paths_blocked: None,
             migration_candidate: None,
+            acked_streams: Vec::new(),
+            lost_streams: Vec::new(),
         }
     }
 
@@ -412,10 +430,11 @@ impl Multipath {
 
     /// `padded` means the datagram was at least 1200 bytes. A shorter one stays pending
     /// until the anti-amplification budget can carry the padded challenge.
-    pub(super) fn note_challenge_sent(&mut self, path_id: u32, padded: bool) {
+    pub(super) fn note_challenge_sent(&mut self, path_id: u32, padded: bool, now: Instant) {
         let Some(path) = self.paths.get_mut(&path_id) else {
             return;
         };
+        path.probe_sent = Some(now);
         if padded {
             path.challenge_pending = false;
             path.challenge_short_sent = false;
@@ -426,7 +445,8 @@ impl Multipath {
     }
 
     /// `true` only when `token` matches the challenge stored for this path id.
-    pub(super) fn on_path_response(&mut self, path_id: u32, token: u64) -> bool {
+    /// A stored probe becomes this path's last RTT.
+    pub(super) fn on_path_response(&mut self, path_id: u32, token: u64, now: Instant) -> bool {
         let Some(path) = self.paths.get_mut(&path_id) else {
             return false;
         };
@@ -437,6 +457,9 @@ impl Multipath {
             return false;
         }
         if path.challenge == Some(token) {
+            if let Some(sent) = path.probe_sent {
+                path.last_rtt = Some(now.checked_duration_since(sent).unwrap_or(Duration::ZERO));
+            }
             path.validated = true;
             path.challenge = None;
             path.challenge_pending = false;
@@ -746,6 +769,7 @@ impl Multipath {
         now: Instant,
         size: u16,
         largest_acked: Option<u64>,
+        streams: Vec<StreamMeta>,
     ) {
         let Some(path) = self.paths.get_mut(&path_id) else {
             return;
@@ -759,6 +783,7 @@ impl Multipath {
                 time: now,
                 size,
                 largest_acked,
+                streams,
             },
         );
         let bytes = u64::from(size);
@@ -796,13 +821,23 @@ impl Multipath {
         let mut acked = Vec::new();
         for range in ack.iter() {
             for (&pn, sent) in path.sent.range(range.clone()) {
-                acked.push((pn, sent.time, sent.size, sent.largest_acked));
+                acked.push((
+                    pn,
+                    sent.time,
+                    sent.size,
+                    sent.largest_acked,
+                    sent.streams.clone(),
+                ));
             }
         }
 
+        let mut acked_frames = Vec::new();
+        let mut lost_frames = Vec::new();
         let mut books = path.books.take().expect("books checked");
-        for (pn, sent_at, size, covered) in acked {
+        let mut newest: Option<(u64, Instant)> = None;
+        for (pn, sent_at, size, covered, streams) in acked {
             path.sent.remove(&pn);
+            acked_frames.extend(streams);
             // The peer has the ranges this packet carried. A packet that carried
             // none does not cut them. Loss does not either: that entry is dropped below.
             if let Some(covered) = covered {
@@ -810,9 +845,10 @@ impl Multipath {
             }
             let bytes = u64::from(size);
             books.in_flight = books.in_flight.saturating_sub(bytes);
+            let rtt = books.rtt;
             books
                 .congestion
-                .on_ack(now, sent_at, bytes, false, &books.rtt);
+                .on_ack(now, sent_at, bytes, false, &rtt);
             if books.mtud.on_acked(SpaceId::Data, pn, size) {
                 let mtu = books.mtud.current_mtu();
                 books.congestion.on_mtu_update(mtu);
@@ -820,6 +856,14 @@ impl Multipath {
             if path.largest_acked.is_none_or(|largest| pn > largest) {
                 path.largest_acked = Some(pn);
             }
+            if newest.is_none_or(|(best, _)| pn > best) {
+                newest = Some((pn, sent_at));
+            }
+        }
+        if let Some((_, sent_at)) = newest {
+            let rtt = now.checked_duration_since(sent_at).unwrap_or(Duration::ZERO);
+            books.rtt.update(Duration::ZERO, rtt);
+            path.last_rtt = books.rtt.latest_sample();
         }
 
         let largest = ack.largest;
@@ -838,6 +882,7 @@ impl Multipath {
         let mut lost_at = None;
         for pn in lost {
             if let Some(sent) = path.sent.remove(&pn) {
+                lost_frames.extend(sent.streams);
                 lost_bytes = lost_bytes.saturating_add(u64::from(sent.size));
                 books.in_flight = books.in_flight.saturating_sub(u64::from(sent.size));
                 lost_at = Some(sent.time);
@@ -853,7 +898,16 @@ impl Multipath {
             .congestion
             .on_end_acks(now, books.in_flight, false, largest_acked);
         path.books = Some(books);
+        self.acked_streams.append(&mut acked_frames);
+        self.lost_streams.append(&mut lost_frames);
         Ok(())
+    }
+
+    pub(super) fn take_stream_effects(&mut self) -> (Vec<StreamMeta>, Vec<StreamMeta>) {
+        (
+            std::mem::take(&mut self.acked_streams),
+            std::mem::take(&mut self.lost_streams),
+        )
     }
 
     pub(super) fn next_packet_number(&self, path_id: u32) -> u64 {
@@ -1097,6 +1151,79 @@ impl Multipath {
         }
     }
 
+    pub(super) fn allows_extra_path(&self) -> bool {
+        self.negotiated && self.max_id() >= 1
+    }
+
+    pub(super) fn both_cids(&self, path_id: u32) -> bool {
+        self.paths.get(&path_id).is_some_and(|path| {
+            path.local_has_cid && path.peer_has_cid && !path.abandoned
+        })
+    }
+
+    /// Store the path-0 peer and the local address. An address a datagram already
+    /// brought is kept. This does not bind a socket.
+    pub(super) fn bind_known(&mut self, path_id: u32, remote: SocketAddr, local: SocketAddr) {
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            return;
+        };
+        if path.remote.is_none() {
+            path.remote = Some(remote);
+        }
+        if path.local.is_none() {
+            path.local = Some(local);
+        }
+    }
+
+    pub(super) fn local_ip(&self, path_id: u32) -> Option<IpAddr> {
+        self.paths
+            .get(&path_id)
+            .and_then(|path| path.local.map(|addr| addr.ip()))
+    }
+
+    pub(super) fn send_target(&self, path_id: u32) -> Option<(SocketAddr, ConnectionId)> {
+        let path = self.paths.get(&path_id)?;
+        Some((path.remote?, path.peer_cid?))
+    }
+
+    /// Validated, not abandoned, and already probed. Path 0 is not in this list.
+    pub(super) fn carries_document(&self, path_id: u32) -> bool {
+        let Some(path) = self.paths.get(&path_id) else {
+            return false;
+        };
+        path_id > 0
+            && path.validated
+            && !path.abandoned
+            && path.last_rtt.is_some()
+            && path.remote.is_some()
+            && path.peer_cid.is_some()
+            && path.books.is_some()
+    }
+
+    pub(super) fn document_rtts(&self) -> Vec<(u32, Duration)> {
+        self.paths
+            .iter()
+            .filter_map(|(&id, path)| {
+                if id == 0
+                    || !path.validated
+                    || path.abandoned
+                    || path.remote.is_none()
+                    || path.peer_cid.is_none()
+                    || path.books.is_none()
+                {
+                    return None;
+                }
+                path.last_rtt.map(|rtt| (id, rtt))
+            })
+            .collect()
+    }
+
+    /// Last raw sample. Production reads the field through `document_rtts`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn last_rtt(&self, path_id: u32) -> Option<Duration> {
+        self.paths.get(&path_id).and_then(|path| path.last_rtt)
+    }
+
     #[cfg(test)]
     pub(super) fn local_cid(&self, path_id: u32) -> Option<ConnectionId> {
         self.local_cids
@@ -1328,12 +1455,12 @@ mod tests {
             .expect("open");
         assert!(!mp.is_validated(1));
         assert!(mp.is_validated(0));
-        assert!(!mp.on_path_response(1, 1));
+        assert!(!mp.on_path_response(1, 1, now));
         assert!(!mp.is_validated(1));
         // A response for a different path id does not validate path 1.
-        assert!(!mp.on_path_response(0, 0x1111_2222_3333_4444));
+        assert!(!mp.on_path_response(0, 0x1111_2222_3333_4444, now));
         assert!(!mp.is_validated(1));
-        assert!(mp.on_path_response(1, 0x1111_2222_3333_4444));
+        assert!(mp.on_path_response(1, 0x1111_2222_3333_4444, now));
         assert!(mp.is_validated(1));
 
         // The client may send the challenge before any byte has come back.
@@ -1478,7 +1605,7 @@ mod tests {
         assert!(mp.congestion_window(0).is_none());
         let pn = mp.allocate_packet_number(1).unwrap();
         assert_eq!(pn, 0);
-        mp.note_sent(1, pn, now, 1200, None);
+        mp.note_sent(1, pn, now, 1200, None, Vec::new());
         mp.on_path_ack(1, &ack_one(0), now, 3).unwrap();
         assert!(mp.congestion_window(1).unwrap() > before);
         assert!(mp.congestion_window(0).is_none());
@@ -1500,7 +1627,7 @@ mod tests {
             .unwrap();
         for pn in 0..4 {
             assert_eq!(mp.allocate_packet_number(1).unwrap(), pn);
-            mp.note_sent(1, pn, now, 100, None);
+            mp.note_sent(1, pn, now, 100, None, Vec::new());
         }
         mp.on_path_ack(1, &ack_one(3), now, 3).unwrap();
         assert!(!mp.has_sent(1, 3));

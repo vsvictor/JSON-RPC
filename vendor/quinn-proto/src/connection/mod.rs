@@ -1,6 +1,6 @@
 use std::{
     cmp,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     convert::TryFrom,
     fmt, io, mem,
     net::{IpAddr, SocketAddr},
@@ -50,6 +50,7 @@ mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
+mod host_addr;
 mod mtud;
 mod multipath;
 mod pacing;
@@ -146,6 +147,20 @@ pub struct Connection {
     path: PathData,
     /// RFC 10069 automaton. Inactive until both peers advertise `initial_max_path_id`.
     multipath: multipath::Multipath,
+    /// Copied from the transport config. The server never opens a path.
+    open_extra_path: bool,
+    /// Caller-supplied local address for path 1. `Some` skips the interface list.
+    path_one_local: Option<SocketAddr>,
+    /// Path 1 was opened, or the search found no second address.
+    path_one_decided: bool,
+    /// The interface list was read. Stays false when the caller passed an address.
+    #[cfg_attr(not(test), allow(dead_code))]
+    scanned_host: bool,
+    /// Path chosen for a stream at the poll that first sends it.
+    stream_path: HashMap<StreamId, u32>,
+    /// Test double: the scan reports no second address and does not read the host.
+    #[cfg(test)]
+    path_one_scan_empty: bool,
     /// Incremented every time we see a new path
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
@@ -345,6 +360,8 @@ impl Connection {
             client_hello: None,
         });
         let mut rng = StdRng::from_seed(rng_seed);
+        let open_extra_path = config.open_extra_path;
+        let path_one_local = config.path_one_local;
         let mut this = Self {
             endpoint_config,
             crypto,
@@ -358,6 +375,13 @@ impl Connection {
             ),
             path: PathData::new(remote, allow_mtud, None, 0, now, &config),
             multipath: multipath::Multipath::inactive(),
+            open_extra_path,
+            path_one_local,
+            path_one_decided: false,
+            scanned_host: false,
+            stream_path: HashMap::new(),
+            #[cfg(test)]
+            path_one_scan_empty: false,
             path_counter: 0,
             allow_mtud,
             local_ip,
@@ -558,8 +582,14 @@ impl Connection {
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
+        self.try_open_path_one(now);
+        self.pin_fresh_documents();
+
         if let Some(extra) = self.poll_extra_path(now, buf) {
             return Some(extra);
+        }
+        if let Some(document) = self.poll_document_on_extra(now, buf) {
+            return Some(document);
         }
 
         if let Some(challenge) = self.send_path_challenge(now, buf) {
@@ -1127,8 +1157,8 @@ impl Connection {
         let mtu_ok = self.multipath.mtu_ok(path_id);
         // A padded PATH_CHALLENGE is probing. PATH_ACK or PATH_ABANDON in that same
         // 1200-byte datagram would make it non-probing, which must wait for `mtu_ok`.
-        // STREAM stays on path 0, including after PATH_ABANDON. This datagram does
-        // not carry the JSON-RPC document.
+        // A challenge datagram does not carry the document. The document rides on
+        // the path chosen at its start, from `poll_document_on_extra`.
         let pad_challenge = outbound.challenge.is_some() && allowance >= usize::from(MIN_INITIAL_SIZE);
         if pad_challenge && !mtu_ok {
             for &(abandon_id, error_code) in &outbound.abandons {
@@ -1232,6 +1262,7 @@ impl Connection {
             now,
             u16::try_from(size).unwrap_or(u16::MAX),
             acked_through,
+            Vec::new(),
         );
         if acked_through.is_some() {
             self.multipath.acks_sent(path_id);
@@ -1241,7 +1272,7 @@ impl Connection {
         }
         if sent_challenge {
             let padded = size >= usize::from(MIN_INITIAL_SIZE);
-            self.multipath.note_challenge_sent(path_id, padded);
+            self.multipath.note_challenge_sent(path_id, padded, now);
             let deadline = now + 3 * self.pto(SpaceId::Data);
             self.multipath.arm_validation(path_id, deadline);
         }
@@ -1252,8 +1283,254 @@ impl Connection {
             size,
             ecn: None,
             segment_size: None,
-            src_ip: self.local_ip,
+            src_ip: self.multipath.local_ip(path_id).or(self.local_ip),
         })
+    }
+
+    /// Client only. Opens path 1 toward the path-0 peer once both CIDs exist.
+    /// No second address ends the search and leaves path 1 closed.
+    fn try_open_path_one(&mut self, now: Instant) {
+        if self.path_one_decided || !self.side.is_client() {
+            return;
+        }
+        // A stored address waits for the flag. The handshake must not emit the
+        // challenge before the caller has a path-0 sample to compare.
+        if !self.open_extra_path {
+            return;
+        }
+        if !self.multipath.allows_extra_path() || !self.multipath.both_cids(1) {
+            return;
+        }
+        let local = if let Some(addr) = self.path_one_local {
+            addr
+        } else {
+            self.scanned_host = true;
+            let Some(addr) = self.scan_path_one() else {
+                self.path_one_decided = true;
+                return;
+            };
+            addr
+        };
+        if self.local_ip == Some(local.ip()) {
+            self.path_one_decided = true;
+            return;
+        }
+        let remote = self.path.remote;
+        let challenge = self.rng.random::<u64>();
+        match self.multipath.open_path(
+            true,
+            1,
+            challenge,
+            now,
+            &self.config,
+            self.allow_mtud,
+        ) {
+            Ok(()) => {
+                self.multipath.bind_known(1, remote, local);
+                self.path_one_decided = true;
+            }
+            Err(multipath::OpenPathError::MissingCid) => {}
+            Err(_) => self.path_one_decided = true,
+        }
+    }
+
+    fn scan_path_one(&self) -> Option<SocketAddr> {
+        #[cfg(test)]
+        if self.path_one_scan_empty {
+            return None;
+        }
+        host_addr::second_global(self.local_ip)
+    }
+
+    /// Pin each new stream once, at the poll that can first send it.
+    fn pin_fresh_documents(&mut self) {
+        let fresh = self.streams.take_fresh_documents();
+        for id in fresh {
+            if self.stream_path.contains_key(&id) {
+                continue;
+            }
+            self.stream_path.insert(id, self.choose_document_path());
+        }
+    }
+
+    /// Smallest last RTT among validated paths. Path 0 until an extra path has a sample.
+    fn choose_document_path(&self) -> u32 {
+        let samples = self.multipath.document_rtts();
+        if samples.is_empty() {
+            return 0;
+        }
+        let mut best_id = 0u32;
+        let mut best = self.path.rtt.latest_sample();
+        for (id, rtt) in samples {
+            match best {
+                None => {
+                    best = Some(rtt);
+                    best_id = id;
+                }
+                Some(current) if rtt < current || (rtt == current && id < best_id) => {
+                    best = Some(rtt);
+                    best_id = id;
+                }
+                Some(_) => {}
+            }
+        }
+        best_id
+    }
+
+    fn extra_document_ids(&self) -> Vec<StreamId> {
+        self.stream_path
+            .iter()
+            .filter_map(|(&id, &path)| {
+                (path > 0 && self.multipath.carries_document(path)).then_some(id)
+            })
+            .collect()
+    }
+
+    fn ids_on_path(&self, path_id: u32) -> Vec<StreamId> {
+        self.stream_path
+            .iter()
+            .filter_map(|(&id, &path)| (path == path_id).then_some(id))
+            .collect()
+    }
+
+    /// One document datagram on a validated extra path. Unvalidated paths stay quiet.
+    fn poll_document_on_extra(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
+        if self.state.is_drained() || self.spaces[SpaceId::Data].crypto.is_none() {
+            return None;
+        }
+        let mut paths: Vec<u32> = self
+            .stream_path
+            .values()
+            .copied()
+            .filter(|&id| self.multipath.carries_document(id))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        for path_id in paths {
+            if let Some(sent) = self.send_document_on(path_id, now, buf) {
+                return Some(sent);
+            }
+        }
+        None
+    }
+
+    fn send_document_on(
+        &mut self,
+        path_id: u32,
+        now: Instant,
+        buf: &mut Vec<u8>,
+    ) -> Option<Transmit> {
+        if !self.multipath.carries_document(path_id) {
+            return None;
+        }
+        let (remote, dst_cid) = self.multipath.send_target(path_id)?;
+        let ids = self.ids_on_path(path_id);
+        if ids.is_empty() {
+            return None;
+        }
+        let peek = self.multipath.next_packet_number(path_id);
+        let pn_len = PacketNumber::new(peek, 0).len();
+        let header_len = 1 + dst_cid.len() + pn_len;
+        let (tag_len, sample) = {
+            let crypto = self.spaces[SpaceId::Data].crypto.as_ref().unwrap();
+            (
+                crypto.packet.local.tag_len(),
+                crypto.header.local.sample_size(),
+            )
+        };
+        let sample_min = header_len - pn_len + 4 + sample;
+        let mtu_ok = self.multipath.mtu_ok(path_id);
+        let allowance = self.multipath.allowance(path_id);
+        // A non-probing 1200-byte datagram waits until a 1200-byte datagram has arrived.
+        let cap = if mtu_ok {
+            allowance.min(usize::from(self.path.current_mtu()))
+        } else {
+            allowance.min(usize::from(MIN_INITIAL_SIZE) - 1)
+        };
+        if cap <= header_len + tag_len + frame::Stream::SIZE_BOUND {
+            return None;
+        }
+        let max_frame = cap - header_len - tag_len;
+        let mut payload = Vec::new();
+        let metas = self.streams.write_stream_frames(
+            &mut payload,
+            max_frame,
+            self.config.send_fairness,
+            Some(&ids),
+            &[],
+        );
+        if metas.is_empty() {
+            return None;
+        }
+        let bare = header_len + payload.len() + tag_len;
+        let target = bare.max(sample_min);
+        if !mtu_ok && target >= usize::from(MIN_INITIAL_SIZE) || target > allowance {
+            for meta in metas {
+                self.streams.retransmit(meta);
+            }
+            return None;
+        }
+        let pn = match self.multipath.allocate_packet_number(path_id) {
+            Ok(pn) => pn,
+            Err(_) => {
+                for meta in metas {
+                    self.streams.retransmit(meta);
+                }
+                return None;
+            }
+        };
+        debug_assert!(buf.is_empty());
+        let header = Header::Short {
+            spin: false,
+            key_phase: self.key_phase,
+            dst_cid,
+            number: PacketNumber::new(pn, 0),
+        };
+        let partial = header.encode(buf);
+        buf.extend_from_slice(&payload);
+        let without_tag = target - tag_len;
+        if buf.len() < without_tag {
+            buf.resize(without_tag, 0);
+        }
+        buf.resize(buf.len() + tag_len, 0);
+        {
+            let crypto = self.spaces[SpaceId::Data].crypto.as_ref().unwrap();
+            partial.finish(
+                buf,
+                &*crypto.header.local,
+                Some((pn, Some(path_id), &*crypto.packet.local)),
+            );
+        }
+        let size = buf.len();
+        self.multipath.admit_send(path_id, size);
+        self.multipath.note_sent(
+            path_id,
+            pn,
+            now,
+            u16::try_from(size).unwrap_or(u16::MAX),
+            None,
+            metas.to_vec(),
+        );
+        self.stats.udp_tx.on_sent(1, size);
+        self.stats.frame_tx.stream += 1;
+        self.reset_keep_alive(now);
+        Some(Transmit {
+            destination: remote,
+            size,
+            ecn: None,
+            segment_size: None,
+            src_ip: self.multipath.local_ip(path_id).or(self.local_ip),
+        })
+    }
+
+    fn apply_path_stream_effects(&mut self) {
+        let (acked, lost) = self.multipath.take_stream_effects();
+        for frame in acked {
+            self.streams.received_ack_of(frame);
+        }
+        for frame in lost {
+            self.streams.retransmit(frame);
+        }
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
@@ -3149,6 +3426,7 @@ impl Connection {
                             now,
                             u64::from(self.config.packet_threshold),
                         )?;
+                        self.apply_path_stream_effects();
                     }
                 }
                 Frame::PathAbandon {
@@ -3229,7 +3507,7 @@ impl Connection {
                     }
                     if self.multipath.active() {
                         let path_id = self.multipath.path_of_local_cid(dst_cid).unwrap_or(0);
-                        self.multipath.on_path_response(path_id, token);
+                        self.multipath.on_path_response(path_id, token, now);
                     }
                 }
                 Frame::MaxData(bytes) => {
@@ -3646,6 +3924,13 @@ impl Connection {
                 self.multipath.requeue_path_cid(cid);
             }
         }
+        // Taken before `space` is borrowed. Streams pinned to a carrying extra path
+        // stay out of this path-0 packet.
+        let skip_extra = if space_id == SpaceId::Data {
+            self.extra_document_ids()
+        } else {
+            Vec::new()
+        };
         let space = &mut self.spaces[space_id];
         let is_0rtt = space_id == SpaceId::Data && space.crypto.is_none();
         space.pending_acks.maybe_ack_non_eliciting();
@@ -3892,9 +4177,13 @@ impl Connection {
 
         // STREAM
         if space_id == SpaceId::Data {
-            sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
+            sent.stream_frames = self.streams.write_stream_frames(
+                buf,
+                max_size,
+                self.config.send_fairness,
+                None,
+                &skip_extra,
+            );
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 
@@ -4835,6 +5124,36 @@ impl Connection {
     }
 
     #[cfg(test)]
+    pub(crate) fn scanned_host(&self) -> bool {
+        self.scanned_host
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open_extra_path(&mut self, enabled: bool) {
+        self.open_extra_path = enabled;
+        if enabled {
+            self.path_one_decided = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_path_one_scan_empty(&mut self) {
+        self.path_one_scan_empty = true;
+        self.path_one_local = None;
+        self.open_extra_path = true;
+        self.path_one_decided = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_last_rtt(&self, path_id: u32) -> Option<Duration> {
+        if path_id == 0 {
+            self.path.rtt.latest_sample()
+        } else {
+            self.multipath.last_rtt(path_id)
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn path_remote(&self, path_id: u32) -> Option<SocketAddr> {
         self.multipath.remote_at(path_id)
     }
@@ -4930,6 +5249,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn active_rem_cid_seq(&self) -> u64 {
         self.rem_cids.active_seq()
+    }
+
+    /// The CID path 0 writes into a short header. A later `NEW_CONNECTION_ID`
+    /// can sit in the multipath book before this queue retires the active one.
+    #[cfg(test)]
+    pub(crate) fn active_remote_cid(&self) -> ConnectionId {
+        self.rem_cids.active()
     }
 
     /// Returns the detected maximum udp payload size for the current path

@@ -21,11 +21,11 @@ EXPECTED = (
     ),
     (
         "vendor/quinn-proto/src/config/transport.rs",
-        "f3210ffb469c551f87990b3c0e88405c91bcbb3c75dcf6adf561906046ef7c11",
+        "98ca7b42ac8807b05e2b6e8b652c107fcbf5c2a82054f45c1fd8bb2e6eb6ee45",
     ),
     (
         "json-rpc-quic/src/profile.rs",
-        "1e180862fa9876bc9e2cd065114fca7055452dc991e618eadb885687e9b82539",
+        "bc93435d73e1099161d172d73650b59e9f2d77c1973519dd0f030ea4e6544d8c",
     ),
 )
 

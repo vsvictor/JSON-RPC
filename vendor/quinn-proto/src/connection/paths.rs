@@ -314,6 +314,12 @@ impl RttEstimator {
         self.smoothed.unwrap_or(self.latest)
     }
 
+    /// The last measured sample. `None` until the first probe, so the initial
+    /// 333 ms guess is not a measurement.
+    pub(super) fn latest_sample(&self) -> Option<Duration> {
+        self.smoothed.map(|_| self.latest)
+    }
+
     /// Conservative estimate of RTT
     ///
     /// Takes the maximum of smoothed and latest RTT, as recommended

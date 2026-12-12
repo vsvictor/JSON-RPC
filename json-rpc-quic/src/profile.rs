@@ -1,10 +1,11 @@
 //! QUIC extension profile for the existing `quinn` 0.11 endpoint.
 //!
-//! JSON-RPC stays on one bidirectional stream on path 0. RFC 9221 datagrams are
+//! JSON-RPC stays on one bidirectional stream. RFC 9221 datagrams are
 //! a side channel: they carry no JSON-RPC document and no `seq`. Version 2 and
 //! compatible negotiation are installed on the patched `quinn-proto`. The
-//! typical profile advertises `initial_max_path_id` 1 and does not open path 1.
-//! `multipath: false` omits the parameter. A keep-alive outside
+//! typical profile advertises `initial_max_path_id` 1. Path 1 opens after
+//! negotiation when a second address exists. `multipath: false` omits the
+//! parameter. A keep-alive outside
 //! 15 seconds inclusive and strictly below 30 seconds is refused before any
 //! setter runs.
 
@@ -48,7 +49,7 @@ pub enum QuicExtension {
     CompatibleVersionNegotiation,
     /// RFC 9369 QUIC version 2, version `0x6b3343cf`.
     Version2,
-    /// RFC 10069 multipath. The JSON-RPC stream stays on path 0.
+    /// RFC 10069 multipath. Until the first probe the document is on path 0.
     Multipath,
     /// RFC 9001 0-RTT. Recorded when the switch is off.
     ZeroRtt,
@@ -111,8 +112,9 @@ pub struct QuicProfile {
     pub version_2: bool,
     /// RFC 9368 parameter `0x11`. `false` omits it.
     pub compatible_version_negotiation: bool,
-    /// RFC 10069 parameter `0x3e`. `true` sets `initial_max_path_id` to 1 and
-    /// does not open path 1. `false` omits the parameter.
+    /// RFC 10069 parameter `0x3e`. `true` sets `initial_max_path_id` to 1.
+    /// Path 1 opens after negotiation when a second address exists.
+    /// `false` omits the parameter.
     pub multipath: bool,
     /// BBR. `true` installs `BbrConfig` and the report names [`QuicCongestion::Bbr`].
     pub bbr: bool,
@@ -289,8 +291,8 @@ impl std::error::Error for QuicDatagramError {}
 /// `BbrConfig` only when both switches are on. qlog is attached only when crate feature `qlog`
 /// is enabled, and this function does not open a file. A successful default
 /// profile sets `initial_max_path_id` to 1, so parameter `0x3e` is sent.
-/// That value allows path 0 and one extra and does not open path 1.
-/// `multipath: false` leaves the parameter unset.
+/// That value allows path 0 and one extra. Path 1 opens after negotiation
+/// when a second address exists. `multipath: false` leaves the parameter unset.
 ///
 /// # Errors
 ///
@@ -319,6 +321,7 @@ pub fn apply_quic_profile(
         None
     };
     transport.initial_max_path_id(path_id);
+    transport.open_extra_path(profile.multipath);
     if profile.datagrams {
         transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
         transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
@@ -642,6 +645,7 @@ mod tests {
         assert!(transport_text.contains("keep_alive_interval: None"));
         assert!(transport_text.contains("send_version_information: true"));
         assert!(transport_text.contains("initial_max_path_id: Some(1)"));
+        assert!(transport_text.contains("open_extra_path: true"));
         assert!(transport_text.contains("ack_frequency_config: None"));
         assert_transport_keeps_idle_and_mtu(&transport_text);
     }
@@ -715,6 +719,7 @@ mod tests {
         let transport_text = format!("{transport:?}");
         assert!(transport_text.contains("send_version_information: false"));
         assert!(transport_text.contains("initial_max_path_id: None"));
+        assert!(transport_text.contains("open_extra_path: false"));
         let _ = endpoint;
     }
 
@@ -753,6 +758,7 @@ mod tests {
         let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
         let transport_text = format!("{transport:?}");
         assert!(transport_text.contains("initial_max_path_id: Some(1)"));
+        assert!(transport_text.contains("open_extra_path: true"));
         assert!(!report.unsupported().contains(&QuicExtension::Multipath));
         assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
 

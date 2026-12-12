@@ -1,7 +1,7 @@
 use std::{
     convert::TryInto,
     iter, mem,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
 };
 
@@ -5946,6 +5946,29 @@ fn multipath_pair() -> (Pair, ConnectionHandle, ConnectionHandle) {
     (pair, handles.0, handles.1)
 }
 
+/// Path 0 is `path0`. Path 1's local address is stored and the flag stays off
+/// until the test has a path-0 sample.
+fn multipath_pair_with_path_one(
+    path0: SocketAddr,
+    path1: SocketAddr,
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut server_config = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport.initial_max_path_id(Some(VarInt::from_u32(1)));
+    server_config.transport = Arc::new(server_transport);
+
+    let mut client_cfg = client_config();
+    let mut client_transport = TransportConfig::default();
+    client_transport.initial_max_path_id(Some(VarInt::from_u32(1)));
+    client_transport.path_one_local(path1);
+    client_cfg.transport = Arc::new(client_transport);
+
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    pair.client.addr = path0;
+    let handles = pair.connect_with(client_cfg);
+    (pair, handles.0, handles.1)
+}
+
 fn path_ack_covers(payload: &[u8], path_id: u64, numbers: &[u64]) -> bool {
     let mut saw = false;
     for frame in crate::frame::Iter::with_multipath(Bytes::copy_from_slice(payload), true)
@@ -6548,4 +6571,264 @@ fn issued_path(event: &ConnectionEvent) -> (Option<u32>, ConnectionId) {
         }
         _ => panic!("expected new identifiers"),
     }
+}
+
+fn header_has_cid(buf: &[u8], cid: &ConnectionId) -> bool {
+    let len = cid.len();
+    buf.len() >= 1 + len && &buf[1..1 + len] == &cid[..]
+}
+
+fn write_document(pair: &mut Pair, client_ch: ConnectionHandle, body: &[u8]) {
+    let client = pair.client_conn_mut(client_ch);
+    let stream = client.streams().open(Dir::Uni).expect("uni stream");
+    assert_eq!(
+        client.send_stream(stream).write(body).expect("write"),
+        body.len()
+    );
+}
+
+fn leave_with(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    server_ch: ConnectionHandle,
+    now: Instant,
+    body: &[u8],
+) -> (SocketAddr, Option<IpAddr>, Vec<u8>) {
+    for _ in 0..12 {
+        let mut buf = Vec::new();
+        let Some(sent) = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now, 1, &mut buf)
+        else {
+            break;
+        };
+        let bytes = buf[..sent.size].to_vec();
+        let destination = sent.destination;
+        let src_ip = sent.src_ip;
+        let Some((_, payload)) = pair.server_conn_mut(server_ch).decode_datagram(&bytes) else {
+            continue;
+        };
+        if payload.windows(body.len()).any(|window| window == body) {
+            return (destination, src_ip, bytes);
+        }
+    }
+    panic!("document did not leave");
+}
+
+/// Two local sockets. The client opens path 1 itself. The smaller path-1 RTT
+/// carries the next document, and PATH_ABANDON returns the one after it to path 0.
+#[test]
+fn path_one_smaller_rtt_carries_the_next_document() {
+    let _guard = subscribe();
+    let sock_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("path 0 socket");
+    // 127.0.0.2 is a second loopback on some hosts. This host keeps one
+    // loopback address, so the second socket is another port on it.
+    let sock_b = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+        .or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
+        .expect("path 1 socket");
+    sock_a
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    sock_b
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let path0_addr = sock_a.local_addr().unwrap();
+    let path1_addr = sock_b.local_addr().unwrap();
+    sock_a.send_to(&[0x7e], path1_addr).unwrap();
+    let mut poke = [0u8; 1];
+    let (_, from) = sock_b.recv_from(&mut poke).unwrap();
+    assert_eq!(poke, [0x7e]);
+    assert_eq!(from, path0_addr);
+
+    let (mut pair, client_ch, server_ch) = multipath_pair_with_path_one(path0_addr, path1_addr);
+    let path0_remote = pair.client_conn_mut(client_ch).primary_path_remote();
+    // Path 0 packets carry `rem_cids.active()`. `path_peer_cid(0)` may already
+    // be a newer NEW_CONNECTION_ID that this queue has not retired onto.
+    let path0_cid = pair.client_conn_mut(client_ch).active_remote_cid();
+    let path1_cid = pair
+        .client_conn_mut(client_ch)
+        .path_peer_cid(1)
+        .expect("path 1 cid");
+    assert_ne!(path0_cid, path1_cid);
+    let opened = pair.time;
+    assert!(pair
+        .server_conn_mut(server_ch)
+        .open_path(1, opened)
+        .is_err());
+
+    let t0 = pair.time;
+    pair.client_conn_mut(client_ch).ping();
+    let mut client_pkts = Vec::new();
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        let Some(sent) = pair.client_conn_mut(client_ch).poll_transmit(t0, 1, &mut buf) else {
+            break;
+        };
+        client_pkts.push(buf[..sent.size].to_vec());
+    }
+    assert!(!client_pkts.is_empty(), "ping did not leave");
+    for pkt in &client_pkts {
+        pair.server_conn_mut(server_ch)
+            .handle_test_datagram(t0, path0_addr, pkt);
+    }
+    let mut server_pkts = Vec::new();
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        if let Some(sent) = pair.server_conn_mut(server_ch).poll_transmit(t0, 1, &mut buf) {
+            server_pkts.push(buf[..sent.size].to_vec());
+            continue;
+        }
+        break;
+    }
+    if server_pkts.is_empty() {
+        if let Some(when) = pair.server_conn_mut(server_ch).poll_timeout() {
+            let when = when.min(t0 + Duration::from_millis(25));
+            pair.server_conn_mut(server_ch).handle_timeout(when);
+            for _ in 0..8 {
+                let mut buf = Vec::new();
+                let Some(sent) = pair
+                    .server_conn_mut(server_ch)
+                    .poll_transmit(when, 1, &mut buf)
+                else {
+                    break;
+                };
+                server_pkts.push(buf[..sent.size].to_vec());
+            }
+        }
+    }
+    assert!(!server_pkts.is_empty(), "server sent no acknowledgement");
+    let t1 = t0 + Duration::from_millis(40);
+    for pkt in &server_pkts {
+        pair.client_conn_mut(client_ch)
+            .handle_test_datagram(t1, path0_remote, pkt);
+    }
+    let path0_rtt = pair
+        .client_conn_mut(client_ch)
+        .path_last_rtt(0)
+        .expect("path 0 sample");
+    assert!(
+        path0_rtt >= Duration::from_millis(40),
+        "path 0 sample {path0_rtt:?}"
+    );
+
+    let pre = br#"{"jsonrpc":"2.0","id":1,"method":"pre"}"#;
+    write_document(&mut pair, client_ch, pre);
+    let path0_cid = pair.client_conn_mut(client_ch).active_remote_cid();
+    let (dest, src, bytes) = leave_with(&mut pair, client_ch, server_ch, t1, pre);
+    assert_eq!(dest, path0_remote);
+    assert!(
+        header_has_cid(&bytes, &path0_cid),
+        "pre-probe document left path 0: {:02x?} path0 {} path1 {}",
+        &bytes[..1 + path0_cid.len()],
+        path0_cid,
+        path1_cid
+    );
+    assert!(!header_has_cid(&bytes, &path1_cid));
+    assert_ne!(src, Some(path1_addr.ip()));
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+
+    pair.client_conn_mut(client_ch).set_open_extra_path(true);
+    let t2 = t1;
+    let mut challenge = None;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        let Some(sent) = pair.client_conn_mut(client_ch).poll_transmit(t2, 1, &mut buf) else {
+            break;
+        };
+        if sent.size >= 1200 && header_has_cid(&buf, &path1_cid) {
+            challenge = Some((sent.destination, sent.src_ip, buf[..sent.size].to_vec()));
+            break;
+        }
+    }
+    let (destination, src_ip, challenge_bytes) = challenge.expect("path 1 challenge");
+    assert_eq!(destination, path0_remote);
+    assert_eq!(src_ip, Some(path1_addr.ip()));
+    assert!(challenge_bytes.len() >= 1200);
+    assert!(!pair.client_conn_mut(client_ch).scanned_host());
+
+    let mid = br#"{"jsonrpc":"2.0","id":2,"method":"mid"}"#;
+    write_document(&mut pair, client_ch, mid);
+    let path0_cid = pair.client_conn_mut(client_ch).active_remote_cid();
+    let (dest, src, bytes) = leave_with(&mut pair, client_ch, server_ch, t2, mid);
+    assert_eq!(dest, path0_remote);
+    assert!(
+        header_has_cid(&bytes, &path0_cid),
+        "document before the probe sample stays on path 0"
+    );
+    assert!(!header_has_cid(&bytes, &path1_cid));
+    assert_ne!(src, Some(path1_addr.ip()));
+
+    pair.server_conn_mut(server_ch)
+        .handle_test_datagram(t2, path1_addr, &challenge_bytes);
+    let mut response = None;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        let Some(sent) = pair.server_conn_mut(server_ch).poll_transmit(t2, 1, &mut buf) else {
+            break;
+        };
+        if sent.destination != path1_addr {
+            continue;
+        }
+        let bytes = buf[..sent.size].to_vec();
+        let (_, payload) = pair
+            .client_conn_mut(client_ch)
+            .decode_datagram(&bytes)
+            .expect("client opens the path response");
+        let frames = frames_of(&payload);
+        assert!(frames
+            .iter()
+            .any(|frame| matches!(frame, crate::frame::Frame::PathResponse(_))));
+        assert!(!frames
+            .iter()
+            .any(|frame| matches!(frame, crate::frame::Frame::Stream(_))));
+        assert!(!payload.windows(4).any(|window| window == b"json"));
+        response = Some(bytes);
+        break;
+    }
+    let response = response.expect("PATH_RESPONSE on path 1");
+    let t3 = t2 + Duration::from_millis(1);
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram(t3, path0_remote, &response);
+    assert!(pair.client_conn_mut(client_ch).path_validated(1));
+    let path1_rtt = pair
+        .client_conn_mut(client_ch)
+        .path_last_rtt(1)
+        .expect("path 1 sample");
+    assert!(path1_rtt < path0_rtt, "path 1 {path1_rtt:?} path 0 {path0_rtt:?}");
+    assert!(!pair.client_conn_mut(client_ch).scanned_host());
+    assert!(pair.server_conn_mut(server_ch).open_path(1, t3).is_err());
+
+    let next = br#"{"jsonrpc":"2.0","id":3,"method":"next"}"#;
+    write_document(&mut pair, client_ch, next);
+    let (dest, src, bytes) = leave_with(&mut pair, client_ch, server_ch, t3, next);
+    assert_eq!(dest, path0_remote);
+    assert_eq!(src, Some(path1_addr.ip()));
+    assert!(header_has_cid(&bytes, &path1_cid), "smaller RTT carries the next document");
+
+    pair.client_conn_mut(client_ch).fail_path_validation(1);
+    assert!(pair.client_conn_mut(client_ch).path_abandoned(1));
+    let last = br#"{"jsonrpc":"2.0","id":4,"method":"last"}"#;
+    write_document(&mut pair, client_ch, last);
+    let path0_cid = pair.client_conn_mut(client_ch).active_remote_cid();
+    let (dest, src, bytes) = leave_with(&mut pair, client_ch, server_ch, t3, last);
+    assert_eq!(dest, path0_remote);
+    assert!(
+        header_has_cid(&bytes, &path0_cid),
+        "PATH_ABANDON returns the next document to path 0"
+    );
+    assert_ne!(src, Some(path1_addr.ip()));
+    assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0_remote);
+
+    let (mut quiet, quiet_client, _) = multipath_pair();
+    quiet.client_conn_mut(quiet_client).set_path_one_scan_empty();
+    let now = quiet.time;
+    for _ in 0..4 {
+        let mut buf = Vec::new();
+        let _ = quiet
+            .client_conn_mut(quiet_client)
+            .poll_transmit(now, 1, &mut buf);
+    }
+    assert!(quiet.client_conn_mut(quiet_client).scanned_host());
+    assert!(!quiet.client_conn_mut(quiet_client).path_validated(1));
+    assert!(quiet.client_conn_mut(quiet_client).path_remote(1).is_none());
 }

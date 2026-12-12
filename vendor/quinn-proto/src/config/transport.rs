@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, net::SocketAddr, sync::Arc};
 #[cfg(feature = "qlog")]
 use std::{io, sync::Mutex, time::Instant};
 
@@ -62,6 +62,11 @@ pub struct TransportConfig {
     pub(crate) initial_max_path_id: Option<VarInt>,
     /// RFC 9368 `version_information`. Off unless an endpoint asks for it.
     pub(crate) send_version_information: bool,
+    /// After negotiation the client opens path 1 when a second address exists.
+    /// The server never opens a path. `false` leaves path 1 closed.
+    pub(crate) open_extra_path: bool,
+    /// Caller-supplied local address for path 1. `Some` skips the interface list.
+    pub(crate) path_one_local: Option<SocketAddr>,
 }
 
 impl TransportConfig {
@@ -374,6 +379,21 @@ impl TransportConfig {
         self
     }
 
+    /// Open path 1 after the handshake when multipath is negotiated.
+    ///
+    /// The client uses another address of this host, or [`Self::path_one_local`]
+    /// when the caller passed one. The server does not open a path.
+    pub fn open_extra_path(&mut self, enabled: bool) -> &mut Self {
+        self.open_extra_path = enabled;
+        self
+    }
+
+    /// Local address path 1 sends from. The interface list is not read.
+    pub fn path_one_local(&mut self, addr: SocketAddr) -> &mut Self {
+        self.path_one_local = Some(addr);
+        self
+    }
+
     /// qlog capture configuration to use for a particular connection
     #[cfg(feature = "qlog")]
     pub fn qlog_stream(&mut self, stream: Option<QlogStream>) -> &mut Self {
@@ -425,6 +445,8 @@ impl Default for TransportConfig {
             qlog_sink: QlogSink::default(),
             initial_max_path_id: None,
             send_version_information: false,
+            open_extra_path: false,
+            path_one_local: None,
         }
     }
 }
@@ -460,6 +482,8 @@ impl fmt::Debug for TransportConfig {
             qlog_sink,
             initial_max_path_id,
             send_version_information,
+            open_extra_path,
+            path_one_local,
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
 
@@ -490,7 +514,9 @@ impl fmt::Debug for TransportConfig {
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload)
             .field("initial_max_path_id", initial_max_path_id)
-            .field("send_version_information", send_version_information);
+            .field("send_version_information", send_version_information)
+            .field("open_extra_path", open_extra_path)
+            .field("path_one_local", path_one_local);
         if cfg!(feature = "qlog") {
             s.field("qlog_stream", &qlog_sink.is_enabled());
         }
