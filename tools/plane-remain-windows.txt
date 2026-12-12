@@ -1,0 +1,13 @@
+Прогін 48929151566, подія push, репозиторій vsvictor/JSON-RPC.
+headSha 218f1a7a9fae8a208053f8037e080a1af63e161d.
+https://github.com/vsvictor/JSON-RPC/actions/runs/48929151566
+status completed. Висновок прогону — success.
+
+Job check — success.
+Architecture and locked tests — success.
+
+Job libsrt — success.
+Успіх libsrt успіхом check не є. Висновок check — success.
+
+Попередні прогони цього кроку зеленими не є.
+Журнал tools/plan-after-9-windows.txt лишається записом прогону 47695644531 і зеленим не є.
