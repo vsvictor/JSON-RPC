@@ -1153,7 +1153,10 @@ mod tests {
         drop(stream);
         accept.abort();
 
+        #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "windows")))]
         assert!(report.mss().is_some());
+        #[cfg(any(target_os = "redox", target_os = "wasi", target_os = "windows"))]
+        assert!(report.mss().is_none());
         assert!(report.fast_open() || report.unsupported().contains(&TcpExtension::FastOpen));
         assert!(!report.authentication());
         assert_eq!(

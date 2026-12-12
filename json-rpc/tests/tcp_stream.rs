@@ -275,7 +275,10 @@ fn profile_with_user_timeout() -> TcpProfile {
 }
 
 fn assert_socket_report(report: &TcpSocketReport) {
+    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "windows")))]
     assert!(report.mss().is_some());
+    #[cfg(any(target_os = "redox", target_os = "wasi", target_os = "windows"))]
+    assert!(report.mss().is_none());
     assert!(report.fast_open() || report.unsupported().contains(&TcpExtension::FastOpen));
     assert!(matches!(
         report.congestion(),
