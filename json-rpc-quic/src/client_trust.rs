@@ -206,13 +206,22 @@ pub fn quic_client_from_tls(
 ) -> Result<(crate::engine::Endpoint, QuicEndpointReport), QuicPemError> {
     let report =
         apply_quic_profile(profile).map_err(|error| QuicPemError::new(error.to_string()))?;
-    let client = s2n_quic::Client::builder()
+    let builder = s2n_quic::Client::builder()
         .with_tls(s2n_quic::provider::tls::rustls::Client::from(tls))
         .map_err(|error| QuicPemError::new(error.to_string()))?
         .with_io((Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|error| QuicPemError::new(error.to_string()))?
-        .start()
         .map_err(|error| QuicPemError::new(error.to_string()))?;
+    let client = if profile.datagrams {
+        builder
+            .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
+            .map_err(|error| QuicPemError::new(error.to_string()))?
+            .start()
+            .map_err(|error| QuicPemError::new(error.to_string()))?
+    } else {
+        builder
+            .start()
+            .map_err(|error| QuicPemError::new(error.to_string()))?
+    };
     Ok((
         crate::engine::Endpoint::client(client, profile.clone()),
         report,

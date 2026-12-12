@@ -378,6 +378,10 @@ impl Connection {
         }
     }
 
+    /// Queue one RFC 9221 datagram on the provider already in `vendor/s2n-quic`.
+    ///
+    /// A body longer than 1200 bytes is refused before the provider sees it.
+    /// The JSON-RPC document stays on the bidirectional stream.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         if !self.datagrams {
             return Err(SendDatagramError::Disabled);
@@ -385,11 +389,45 @@ impl Connection {
         if data.len() > 1200 {
             return Err(SendDatagramError::TooLarge);
         }
-        Err(SendDatagramError::UnsupportedByPeer)
+        match self.handle.datagram_mut(
+            |sender: &mut s2n_quic::provider::datagram::default::Sender| {
+                sender.send_datagram(data)
+            },
+        ) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(datagram_error(error)),
+            Err(_) => Err(SendDatagramError::UnsupportedByPeer),
+        }
     }
 
+    /// Next datagram the peer queued. The connection lock is not held across the wait.
     pub async fn read_datagram(&self) -> Result<Bytes, SendDatagramError> {
-        Err(SendDatagramError::UnsupportedByPeer)
+        if !self.datagrams {
+            return Err(SendDatagramError::UnsupportedByPeer);
+        }
+        std::future::poll_fn(|cx| {
+            match self.handle.datagram_mut(
+                |receiver: &mut s2n_quic::provider::datagram::default::Receiver| {
+                    receiver.poll_recv_datagram(cx)
+                },
+            ) {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(Ok(bytes))) => Poll::Ready(Ok(bytes)),
+                Ok(Poll::Ready(Err(error))) => Poll::Ready(Err(datagram_error(error))),
+                Err(_) => Poll::Ready(Err(SendDatagramError::UnsupportedByPeer)),
+            }
+        })
+        .await
+    }
+}
+
+fn datagram_error(error: s2n_quic::provider::datagram::default::DatagramError) -> SendDatagramError {
+    // Variants of this error are private outside `s2n-quic-core`. The text is the public distinction.
+    let message = error.to_string();
+    if message == "Datagram size is larger than peer's transport parameters." {
+        SendDatagramError::UnsupportedByPeer
+    } else {
+        SendDatagramError::ConnectionLost(message)
     }
 }
 
@@ -642,21 +680,15 @@ mod tests {
             .expect("handshake wait")
             .expect("handshake");
 
-        assert!(matches!(
-            connection.send_datagram(Bytes::from_static(b"ping")),
-            Err(SendDatagramError::UnsupportedByPeer)
-        ));
-        assert!(matches!(
-            connection.send_datagram(Bytes::from(vec![0u8; 1200])),
-            Err(SendDatagramError::UnsupportedByPeer)
-        ));
+        connection
+            .send_datagram(Bytes::from_static(b"ping"))
+            .expect("short datagram");
+        connection
+            .send_datagram(Bytes::from(vec![0u8; 1200]))
+            .expect("1200-byte datagram");
         assert!(matches!(
             connection.send_datagram(Bytes::from(vec![0u8; 1201])),
             Err(SendDatagramError::TooLarge)
-        ));
-        assert!(matches!(
-            connection.read_datagram().await,
-            Err(SendDatagramError::UnsupportedByPeer)
         ));
 
         let waker = std::task::Waker::noop();
@@ -675,5 +707,83 @@ mod tests {
         ));
 
         accepted.abort();
+    }
+
+    async fn connected_pair(profile: QuicProfile) -> (super::Connection, super::Connection) {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+        let identity = quic_identity_from_pem(
+            issued.cert.pem().as_bytes(),
+            issued.key_pair.serialize_pem().as_bytes(),
+        )
+        .expect("identity");
+        let server = crate::identity::quic_endpoint_with_profile(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            identity,
+            QUIC_ALPN,
+            &profile,
+        )
+        .expect("server");
+        let server_addr = server.clone();
+        let address = tokio::task::spawn_blocking(move || server_addr.local_addr())
+            .await
+            .expect("address join")
+            .expect("server address");
+        let mut trust = QuicClientTrust::new();
+        trust
+            .replace_roots(issued.cert.pem().as_bytes())
+            .expect("roots");
+        let (client, _report) = trust.endpoint(QUIC_ALPN, &profile).expect("client");
+        let accepted = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(5), server.accept())
+                .await
+                .expect("accept wait")
+                .expect("incoming");
+            incoming
+                .accept()
+                .expect("server accept")
+                .await
+                .expect("server handshake")
+        });
+        let connection = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect(address, "localhost").expect("connect"),
+        )
+        .await
+        .expect("handshake wait")
+        .expect("handshake");
+        let peer = accepted.await.expect("server task");
+        (connection, peer)
+    }
+
+    #[tokio::test]
+    async fn short_datagram_arrives_at_the_peer() {
+        let (connection, peer) = connected_pair(QuicProfile::default()).await;
+        assert!(matches!(
+            connection.send_datagram(Bytes::from(vec![1u8; 1201])),
+            Err(SendDatagramError::TooLarge)
+        ));
+        let body = Bytes::from_static(b"ping");
+        connection
+            .send_datagram(body.clone())
+            .expect("short datagram");
+        let read = tokio::time::timeout(Duration::from_secs(5), peer.read_datagram())
+            .await
+            .expect("datagram wait")
+            .expect("datagram");
+        assert_eq!(read, body);
+
+        let disabled = QuicProfile {
+            datagrams: false,
+            ..QuicProfile::default()
+        };
+        let (connection, peer) = connected_pair(disabled).await;
+        assert!(matches!(
+            connection.send_datagram(Bytes::from_static(b"off")),
+            Err(SendDatagramError::Disabled)
+        ));
+        assert!(matches!(
+            peer.read_datagram().await,
+            Err(SendDatagramError::UnsupportedByPeer)
+        ));
     }
 }

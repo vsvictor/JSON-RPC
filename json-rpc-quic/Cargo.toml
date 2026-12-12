@@ -18,7 +18,7 @@ h3 = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547a
 http = "1"
 json-rpc-core = { path = "../json-rpc-core" }
 json-rpc-transport = { path = "../json-rpc-transport" }
-s2n-quic = { path = "../vendor/s2n-quic/quic/s2n-quic", default-features = false, features = ["provider-address-token-default", "provider-tls-rustls"] }
+s2n-quic = { path = "../vendor/s2n-quic/quic/s2n-quic", default-features = false, features = ["provider-address-token-default", "provider-tls-rustls", "unstable-provider-datagram"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = { version = "0.8.5", optional = true }
 serde_json = "1"

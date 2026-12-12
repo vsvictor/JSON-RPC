@@ -13,11 +13,11 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/src/client_trust.rs",
-        "91bd26c56b958fa38ba01b452a306b3ee4fb8f1df993d9bb15916ce90df4bd3b",
+        "a7d6287528ec788ac98639a99471a8f6b19adc90a315a8e2c4d3356f06fba351",
     ),
     (
         "json-rpc-quic/src/identity.rs",
-        "6aff4bc3325eabbb5b7da4d963456e38b102da012ab6ae4007450a2fb8016ad5",
+        "c6c206dfa47178c557b5af8fbc10d8d6dbaafe1e69ee937847d9944479038b74",
     ),
     (
         "json-rpc-quic/src/client/transports/quic.rs",
@@ -33,7 +33,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/Cargo.toml",
-        "e9c70e987bad939386d73ad331d27640edb3bc02704f4cacbe96340bef4d1123",
+        "6b4b68cf0f0e6a7dfd4485a8bff2870496f3120d969b0ce5ef9c8205e4fe7bb3",
     ),
 )
 
