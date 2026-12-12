@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn new_reno_is_read_from_the_report() {
+    fn new_reno_names_cubic_in_the_report() {
         let profile = QuicProfile {
             congestion: QuicCongestion::NewReno,
             ..QuicProfile::default()
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn bbr_true_names_bbr_in_the_report() {
+    fn bbr_true_names_cubic_in_the_report() {
         let profile = QuicProfile {
             bbr: true,
             ..QuicProfile::default()
