@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::profile::{QUIC_VERSION_1, QUIC_VERSION_2, QuicProfile};
+use crate::profile::QuicProfile;
 
 /// Close or reset code. The engine takes the low 32 bits.
 #[derive(Clone, Copy, Debug)]
@@ -274,12 +274,8 @@ pub struct Connection {
 
 impl Connection {
     fn from_s2n(connection: s2n_quic::Connection, profile: &QuicProfile) -> Self {
+        let version = connection.quic_version();
         let (handle, acceptor) = connection.split();
-        let version = if profile.version_2 {
-            QUIC_VERSION_2
-        } else {
-            QUIC_VERSION_1
-        };
         Self {
             handle,
             acceptor: Arc::new(Mutex::new(acceptor)),

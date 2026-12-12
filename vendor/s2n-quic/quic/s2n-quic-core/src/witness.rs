@@ -67,9 +67,17 @@ pub struct Sent {
     pub has_stream: bool,
 }
 
+/// Sender address and a short prefix of one datagram the server socket received.
+#[derive(Clone, Debug)]
+pub struct Received {
+    pub remote: SocketAddr,
+    pub payload: Vec<u8>,
+}
+
 struct State {
     status: Status,
     sent: Vec<Sent>,
+    received: Vec<Received>,
     abandon: Vec<u8>,
 }
 
@@ -78,6 +86,7 @@ impl Default for State {
         Self {
             status: Status::default(),
             sent: Vec::new(),
+            received: Vec::new(),
             abandon: Vec::new(),
         }
     }
@@ -101,11 +110,14 @@ static STATE: Mutex<State> = Mutex::new(State {
         path1_rtt_us: 0,
     },
     sent: Vec::new(),
+    received: Vec::new(),
     abandon: Vec::new(),
 });
 
 std::thread_local! {
     static STREAM_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// One-shot server version list. `true` offers version 2. `take` restores `true`.
+    static SERVER_OFFERS_V2: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 pub fn reset() {
@@ -128,6 +140,23 @@ pub fn reset() {
     hold.held = 0;
     HOLD_CV.notify_all();
     STREAM_FRAME.with(|cell| cell.set(false));
+    SERVER_OFFERS_V2.with(|cell| cell.set(true));
+}
+
+/// The next server endpoint on this thread offers `0x6b3343cf` when `on` is set.
+///
+/// `take_server_offers_v2` reads the flag once and restores the typical `true`.
+pub fn set_server_offers_v2(on: bool) {
+    SERVER_OFFERS_V2.with(|cell| cell.set(on));
+}
+
+/// Reads the one-shot server offer and restores the typical `true`.
+pub fn take_server_offers_v2() -> bool {
+    SERVER_OFFERS_V2.with(|cell| {
+        let on = cell.get();
+        cell.set(true);
+        on
+    })
 }
 
 pub fn clock_offset() -> Duration {
@@ -303,9 +332,29 @@ pub fn sent() -> Vec<Sent> {
     STATE.lock().expect("state").sent.clone()
 }
 
+pub fn record_received(remote: SocketAddr, payload: &[u8]) {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    let n = payload.len().min(64);
+    let mut state = STATE.lock().expect("state");
+    if state.received.len() == 64 {
+        state.received.remove(0);
+    }
+    state.received.push(Received {
+        remote,
+        payload: payload[..n].to_vec(),
+    });
+}
+
+pub fn received() -> Vec<Received> {
+    STATE.lock().expect("state").received.clone()
+}
+
 pub fn clear_sent() {
     let mut state = STATE.lock().expect("state");
     state.sent.clear();
+    state.received.clear();
     state.abandon.clear();
     STREAM_FRAME.with(|cell| cell.set(false));
 }
@@ -385,6 +434,10 @@ fn link_local(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
     }
+}
+
+pub fn host_owns(ip: IpAddr) -> bool {
+    list_host().iter().any(|addr| addr.up && addr.ip == ip)
 }
 
 pub fn second_from(path0: IpAddr) -> Option<IpAddr> {

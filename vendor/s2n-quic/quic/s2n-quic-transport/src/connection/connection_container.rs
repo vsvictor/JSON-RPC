@@ -319,6 +319,11 @@ impl<C: connection::Trait, L: connection::Lock<C>> ConnectionApiProvider for Con
         self.internal_connection_id.into()
     }
 
+    fn quic_version(&self) -> u32 {
+        self.api_read_call(|conn| Ok::<u32, connection::Error>(conn.quic_version()))
+            .unwrap_or(0)
+    }
+
     fn ping(&self) -> Result<(), connection::Error> {
         self.api_write_call(|conn| conn.ping())
     }

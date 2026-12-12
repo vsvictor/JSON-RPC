@@ -4,23 +4,36 @@
 use crate::{aws_lc_aead as aead, constant_time};
 use s2n_quic_core::crypto::{
     self, packet_protection,
-    retry::{IntegrityTag, NONCE_BYTES, SECRET_KEY_BYTES},
+    retry::{IntegrityTag, NONCE_BYTES, NONCE_V2, SECRET_KEY_BYTES, SECRET_KEY_V2},
 };
 
 lazy_static::lazy_static! {
-    /// Compute the Initial salt once, as the seed is constant
+    /// RFC 9001 §5.8 Retry integrity key.
     static ref SECRET_KEY: aead::LessSafeKey = aead::LessSafeKey::new(
         aead::UnboundKey::new(&aead::AES_128_GCM, &SECRET_KEY_BYTES).unwrap(),
     );
+    /// RFC 9369 §3.3.3 Retry integrity key for version `0x6b3343cf`.
+    static ref SECRET_KEY_VERSION_2: aead::LessSafeKey = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_128_GCM, &SECRET_KEY_V2).unwrap(),
+    );
+}
+
+fn key_and_nonce(version: u32) -> (&'static aead::LessSafeKey, [u8; 12]) {
+    if version == 0x6b33_43cf {
+        (&SECRET_KEY_VERSION_2, NONCE_V2)
+    } else {
+        (&SECRET_KEY, NONCE_BYTES)
+    }
 }
 
 #[derive(Debug)]
 pub struct RetryKey;
 
 impl crypto::RetryKey for RetryKey {
-    fn generate_tag(pseudo_packet: &[u8]) -> IntegrityTag {
-        let nonce = aead::Nonce::assume_unique_for_key(NONCE_BYTES);
-        let tag = SECRET_KEY
+    fn generate_tag(pseudo_packet: &[u8], version: u32) -> IntegrityTag {
+        let (key, nonce_bytes) = key_and_nonce(version);
+        let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+        let tag = key
             .seal_in_place_separate_tag(nonce, aead::Aad::from(pseudo_packet), &mut [])
             .expect("in_out len is 0 and should always be less than the nonce max bytes");
 
@@ -29,8 +42,12 @@ impl crypto::RetryKey for RetryKey {
             .expect("AES_128_GCM tag len should always be 128 bits")
     }
 
-    fn validate(pseudo_packet: &[u8], tag: IntegrityTag) -> Result<(), packet_protection::Error> {
-        let expected = Self::generate_tag(pseudo_packet);
+    fn validate(
+        pseudo_packet: &[u8],
+        tag: IntegrityTag,
+        version: u32,
+    ) -> Result<(), packet_protection::Error> {
+        let expected = Self::generate_tag(pseudo_packet, version);
 
         constant_time::verify_slices_are_equal(&expected, &tag)
             .map_err(|_| packet_protection::Error::DECRYPT_ERROR)
@@ -56,11 +73,15 @@ mod tests {
     fn test_tag_validation() {
         let invalid_tag: [u8; 16] = hex!("00112233445566778899aabbccddeeff");
 
+        assert!(RetryKey::validate(
+            &retry::example::PSEUDO_PACKET,
+            retry::example::EXPECTED_TAG,
+            0x0000_0001,
+        )
+        .is_ok());
         assert!(
-            RetryKey::validate(&retry::example::PSEUDO_PACKET, retry::example::EXPECTED_TAG)
-                .is_ok()
+            RetryKey::validate(&retry::example::PSEUDO_PACKET, invalid_tag, 0x0000_0001).is_err()
         );
-        assert!(RetryKey::validate(&retry::example::PSEUDO_PACKET, invalid_tag).is_err());
     }
 
     fn pn(space: PacketNumberSpace) -> TruncatedPacketNumber {
@@ -110,6 +131,51 @@ mod tests {
                 assert_eq!(&output_buf[range], &retry::example::PACKET[..]);
             }
         }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc9369#appendix-A.4
+    //# cf6b3343cf0008f067a5502a4262b574 6f6b656ec8646ce8bfe33952d9555436
+    //# 65dcc7b6
+    #[test]
+    fn test_packet_encode_version_2_matches_rfc9369_a4() {
+        const PACKET_V2: [u8; 36] = hex!(
+            "cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6"
+        );
+        let remote_address = inet::ip::SocketAddress::default();
+        let mut token_format = token::testing::Format::new();
+        let packet = packet::initial::Initial {
+            version: 0x6b33_43cf,
+            destination_connection_id: &retry::example::ODCID[..],
+            source_connection_id: &retry::example::DCID[..],
+            token: &retry::example::TOKEN[..],
+            packet_number: pn(PacketNumberSpace::Initial),
+            payload: &[1u8, 2, 3, 4, 5][..],
+        };
+
+        let mut buf = vec![0u8; 1200];
+        let mut encoder = EncoderBuffer::new(&mut buf);
+        encoder.encode(&packet);
+        let len = encoder.len();
+        let decoder = DecoderBufferMut::new(&mut buf[..len]);
+        let connection_info = ConnectionInfo::new(&remote_address);
+        let mut output_buf = vec![0u8; 1200];
+
+        let packet = match packet::ProtectedPacket::decode(decoder, &connection_info, &3).unwrap()
+        {
+            (packet::ProtectedPacket::Initial(packet), _) => packet,
+            _ => panic!("expected an Initial"),
+        };
+        let local_conn_id = connection::LocalId::try_from_bytes(&retry::example::SCID).unwrap();
+        let range = packet::retry::Retry::encode_packet::<_, RetryKey>(
+            &remote_address,
+            &packet,
+            &local_conn_id,
+            &mut random::testing::Generator(5),
+            &mut token_format,
+            &mut output_buf,
+        )
+        .expect("version-2 Retry");
+        assert_eq!(&output_buf[range], &PACKET_V2[..]);
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9000#section-7.2

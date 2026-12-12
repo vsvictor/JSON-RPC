@@ -85,7 +85,11 @@ impl MessageTrait for Message {
             path,
             ecn: Default::default(),
         };
+        #[cfg(feature = "std")]
+        let remote: std::net::SocketAddr = self.address.into();
         let payload = self.payload_mut();
+        #[cfg(feature = "std")]
+        s2n_quic_core::witness::record_received(remote, payload);
 
         let message = super::RxMessage {
             header,

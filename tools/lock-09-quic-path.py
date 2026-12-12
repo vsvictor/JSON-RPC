@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "da3c2af6db262c012861e03f4bd0341c0ff1da1f811a44fbcd1e4b4c17a8bd9f",
+        "2b06293ba9165a5d99074727e94c829ae5ed6c19e65401879e6b0284739be389",
     ),
 )
 

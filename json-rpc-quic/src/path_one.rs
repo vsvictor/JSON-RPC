@@ -44,6 +44,16 @@ mod tests {
             .collect()
     }
 
+    /// Sender address of a short-header datagram whose DCID is `dcid`.
+    fn wire_source_is(dcid: &[u8], ip: IpAddr) -> bool {
+        path_witness::received().iter().any(|got| {
+            let payload = got.payload.as_slice();
+            payload.first().is_some_and(|byte| byte & 0x80 == 0)
+                && payload.get(1..1 + dcid.len()) == Some(dcid)
+                && got.remote.ip() == ip
+        })
+    }
+
     fn mark(label: &str) {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -64,10 +74,14 @@ mod tests {
             if std::time::Instant::now() > deadline {
                 path_witness::release_hold();
                 panic!(
-                    "{label} timed out status={:?} offset_us={} holds={} sent={:?} abandon={:02x?}",
+                    "{label} timed out status={:?} offset_us={} holds={} received={:?} sent={:?} abandon={:02x?}",
                     path_witness::status(),
                     path_witness::clock_offset().as_micros(),
                     path_witness::hold_entries(),
+                    path_witness::received()
+                        .iter()
+                        .map(|got| (got.remote, got.payload.first().copied(), got.payload.len()))
+                        .collect::<Vec<_>>(),
                     path_witness::sent(),
                     path_witness::abandon_wire()
                 );
@@ -115,7 +129,6 @@ mod tests {
         drop(path1_sock);
 
         path_witness::reset();
-        path_witness::set_send_path_source(false);
         path_witness::observe(true);
         path_witness::record(true);
         path_witness::set_defer_extra_sample(true);
@@ -202,10 +215,12 @@ mod tests {
         .await;
         wait_until("rtt-40ms", || path_witness::status().path0_rtt_us >= 40_000).await;
 
-        path_witness::set_caller(Some(SocketAddr::new(path1_addr.ip(), 0)));
         path_witness::clear_sent();
         tokio::time::sleep(Duration::from_millis(30)).await;
         path_witness::arm_hold();
+        // The challenge must leave after the hold is armed. Setting the caller
+        // earlier lets the server answer before the clock offset is applied.
+        path_witness::set_caller(Some(SocketAddr::new(path1_addr.ip(), 0)));
         mark("send-mid");
         stream.send(bytes::Bytes::from_static(MID)).await.expect("mid");
         wait_until("mid", || {
@@ -214,8 +229,8 @@ mod tests {
             let challenge = sent.iter().any(|pkt| {
                 pkt.len >= 1200
                     && pkt.path_id == 1
-                    && pkt.local.ip() == path1_addr.ip()
                     && pkt.remote == server_addr
+                    && wire_source_is(&pkt.dcid, path1_addr.ip())
             });
             document && challenge
         })
@@ -259,7 +274,9 @@ mod tests {
             status.path1_rtt_us > 0
                 && status.path1_rtt_us < status.path0_rtt_us
                 && sent.iter().any(|pkt| {
-                    pkt.has_stream && pkt.path_id == 1 && pkt.local.ip() == path1_addr.ip()
+                    pkt.has_stream
+                        && pkt.path_id == 1
+                        && wire_source_is(&pkt.dcid, path1_addr.ip())
                 })
         })
         .await;

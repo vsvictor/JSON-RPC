@@ -63,13 +63,7 @@ pub trait Encoder {
     fn encode_local_address(&mut self, address: &SocketAddress) -> Result<usize, Error> {
         use s2n_quic_core::inet::Unspecified;
 
-        // A test that shares one socket keeps the kernel source on that socket.
-        // The path handle still names the address the scheduler chose.
-        #[cfg(feature = "std")]
-        if !s2n_quic_core::witness::send_path_source() {
-            return Ok(0);
-        }
-
+        // Production sends path 1 from the address on the path handle.
         match address {
             SocketAddress::IpV4(addr) => {
                 use features::pktinfo_v4 as pktinfo;

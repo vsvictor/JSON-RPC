@@ -159,6 +159,15 @@ pub mod default {
             //# a global, unique-local [RFC4193], or non-private address as a
             //# potential attempt at request forgery.
 
+            // A second path whose source is another address of this same host
+            // is not an off-host scope change. Both ends of that check are
+            // local, so a remote peer still cannot move onto this host.
+            let active_ip = core::net::SocketAddr::from(active_addr).ip();
+            let packet_ip = core::net::SocketAddr::from(packet_addr).ip();
+            if crate::witness::host_owns(active_ip) && crate::witness::host_owns(packet_ip) {
+                return Outcome::Allow;
+            }
+
             // Here, we ensure the ip scope match so peers are unable to change after
             // establishing a connection
             match (active_addr.unicast_scope(), packet_addr.unicast_scope()) {

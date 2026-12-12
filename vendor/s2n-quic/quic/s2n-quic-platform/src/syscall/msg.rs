@@ -172,6 +172,11 @@ pub fn recv<'a, Sock: AsRawFd, P: IntoIterator<Item = &'a mut msghdr>, E: Socket
                 unsafe {
                     msg.set_payload_len(payload_len.min(u16::MAX as _).max(0) as _);
                 }
+                // The event loop holds receive before rx_read. The path-1 witness
+                // reads the sender while that hold is armed, so the address is
+                // copied here, at recvmsg, before the hold.
+                #[cfg(feature = "std")]
+                record_recv_source(msg);
                 events.on_complete(1)
             }
             Err(err) => events.on_error(err),
@@ -184,4 +189,25 @@ pub fn recv<'a, Sock: AsRawFd, P: IntoIterator<Item = &'a mut msghdr>, E: Socket
         // don't block the follow-up calls
         flags = libc::MSG_DONTWAIT;
     }
+}
+
+#[cfg(feature = "std")]
+fn record_recv_source(msg: &msghdr) {
+    use crate::message::msg::Ext as _;
+
+    let Some(addr) = msg.remote_address() else {
+        return;
+    };
+    if msg.msg_iov.is_null() {
+        return;
+    }
+    // recvmsg wrote `iov_len` bytes at `iov_base`. set_payload_len already
+    // stored that length. Copy at most 64 bytes; record_received caps again.
+    let iov = unsafe { &*msg.msg_iov };
+    let len = (iov.iov_len as usize).min(64);
+    if iov.iov_base.is_null() || len == 0 {
+        return;
+    }
+    let payload = unsafe { core::slice::from_raw_parts(iov.iov_base as *const u8, len) };
+    s2n_quic_core::witness::record_received(addr.into(), payload);
 }

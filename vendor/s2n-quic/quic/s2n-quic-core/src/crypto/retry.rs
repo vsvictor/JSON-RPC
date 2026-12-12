@@ -8,8 +8,12 @@ pub const INTEGRITY_TAG_LEN: usize = 16;
 pub type IntegrityTag = [u8; INTEGRITY_TAG_LEN];
 
 pub trait RetryKey {
-    fn generate_tag(payload: &[u8]) -> IntegrityTag;
-    fn validate(payload: &[u8], tag: IntegrityTag) -> Result<(), packet_protection::Error>;
+    fn generate_tag(payload: &[u8], version: u32) -> IntegrityTag;
+    fn validate(
+        payload: &[u8],
+        tag: IntegrityTag,
+        version: u32,
+    ) -> Result<(), packet_protection::Error>;
 }
 
 //= https://www.rfc-editor.org/rfc/rfc9001#section-5.8
@@ -25,6 +29,26 @@ pub const SECRET_KEY_BYTES: [u8; 16] = hex!("be0c690b9f66575a1d766b54e368c84e");
 //#   *  The nonce, N, is 96 bits equal to 0x461599d35d632bf2239825bb.
 
 pub const NONCE_BYTES: [u8; 12] = hex!("461599d35d632bf2239825bb");
+
+//= https://www.rfc-editor.org/rfc/rfc9369#section-3.3.3
+//# The secret key, K, is 128 bits equal to
+//# 0x8fb4b01b56ac48e260fbcbcead7ccc92.
+pub const SECRET_KEY_V2: [u8; 16] = hex!("8fb4b01b56ac48e260fbcbcead7ccc92");
+
+//= https://www.rfc-editor.org/rfc/rfc9369#section-3.3.3
+//# The nonce, N, is 96 bits equal to 0xd86969bc2d7c6d9990efb04a.
+pub const NONCE_V2: [u8; 12] = hex!("d86969bc2d7c6d9990efb04a");
+
+/// Retry integrity key and nonce for the packet version.
+///
+/// `0x6b3343cf` uses RFC 9369 §3.3.3. Every other version keeps RFC 9001 §5.8.
+pub fn retry_material(version: u32) -> (&'static [u8; 16], &'static [u8; 12]) {
+    if version == 0x6b33_43cf {
+        (&SECRET_KEY_V2, &NONCE_V2)
+    } else {
+        (&SECRET_KEY_BYTES, &NONCE_BYTES)
+    }
+}
 
 pub mod example {
     use super::*;

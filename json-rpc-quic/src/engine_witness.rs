@@ -226,12 +226,48 @@ mod tests {
         assert!(listed.contains(&VERSION_2));
         assert!(!listed.contains(&0x709a_50c4));
         drop(server);
+
+        s2n_quic::path_witness::set_server_offers_v2(false);
+        let server = s2n_quic::Server::builder()
+            .with_tls((cert_pem.as_str(), key_pem.as_str()))
+            .expect("server tls")
+            .with_io("127.0.0.1:0")
+            .expect("server socket")
+            .start()
+            .expect("server");
+        let server_addr = server.local_addr().expect("server address");
+        let offered_v1 = padded_initial(VERSION_2);
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        sender
+            .send_to(&offered_v1, server_addr)
+            .expect("send version 2");
+        let response = tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 2048];
+            let n = sender.recv(&mut buf).expect("version negotiation");
+            buf[..n].to_vec()
+        })
+        .await
+        .expect("vn recv");
+        assert_eq!(&response[1..5], &0u32.to_be_bytes());
+        let listed = version_list(&response);
+        assert!(listed.contains(&VERSION_1));
+        assert!(!listed.contains(&VERSION_2));
+        drop(server);
     }
 
     fn padded_unknown_initial() -> Vec<u8> {
+        padded_initial(0x709a_50c4)
+    }
+
+    fn padded_initial(version: u32) -> Vec<u8> {
         let mut packet = vec![0u8; 1200];
-        packet[0] = 0xc0;
-        packet[1..5].copy_from_slice(&0x709a_50c4u32.to_be_bytes());
+        // RFC 9369 rotates the long-header type bits. A version-2 Initial is
+        // 0xd0; any other version in this witness uses the version-1 Initial 0xc0.
+        packet[0] = if version == 0x6b33_43cf { 0xd0 } else { 0xc0 };
+        packet[1..5].copy_from_slice(&version.to_be_bytes());
         packet[5] = 8;
         packet[6..14].copy_from_slice(b"unknown!");
         packet[14] = 0;

@@ -185,6 +185,12 @@ impl Connection {
         self.api.id()
     }
 
+    /// First-flight wire version stored on the connection.
+    #[inline]
+    pub fn quic_version(&self) -> u32 {
+        self.api.quic_version()
+    }
+
     #[inline]
     pub fn ping(&self) -> Result<(), connection::Error> {
         self.api.ping()

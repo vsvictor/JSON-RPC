@@ -140,10 +140,14 @@ pub mod testing {
     }
     impl ZeroRttKey for Key {}
     impl RetryKey for Key {
-        fn generate_tag(_payload: &[u8]) -> IntegrityTag {
+        fn generate_tag(_payload: &[u8], _version: u32) -> IntegrityTag {
             [0u8; INTEGRITY_TAG_LEN]
         }
-        fn validate(_payload: &[u8], _tag: IntegrityTag) -> Result<(), packet_protection::Error> {
+        fn validate(
+            _payload: &[u8],
+            _tag: IntegrityTag,
+            _version: u32,
+        ) -> Result<(), packet_protection::Error> {
             Ok(())
         }
     }

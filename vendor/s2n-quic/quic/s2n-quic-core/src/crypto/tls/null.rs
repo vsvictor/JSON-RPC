@@ -433,7 +433,7 @@ mod key {
 
     impl crypto::RetryKey for NoCrypto {
         #[inline(always)]
-        fn generate_tag(_payload: &[u8]) -> crypto::retry::IntegrityTag {
+        fn generate_tag(_payload: &[u8], _version: u32) -> crypto::retry::IntegrityTag {
             Default::default()
         }
 
@@ -441,6 +441,7 @@ mod key {
         fn validate(
             _payload: &[u8],
             _tag: crypto::retry::IntegrityTag,
+            _version: u32,
         ) -> Result<(), crypto::packet_protection::Error> {
             Ok(())
         }

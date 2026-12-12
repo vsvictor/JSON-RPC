@@ -76,15 +76,15 @@ pub enum QuicExtension {
 
 /// Congestion controller named on the report.
 ///
-/// [`QuicProfile::bbr`] names BBR. Otherwise this value names Cubic or NewReno.
-/// The typical profile keeps BBR off, so the report names Cubic.
+/// The engine installs Cubic, so the report names Cubic.
+/// The profile field still stores Cubic, NewReno, or Bbr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuicCongestion {
     /// RFC 9438. The typical controller.
     Cubic,
     /// RFC 9002 NewReno example.
     NewReno,
-    /// BBR. Named when the profile switch is on. The typical profile keeps it off.
+    /// Stored on the profile. The report names Cubic while the engine installs Cubic.
     Bbr,
 }
 
@@ -95,7 +95,7 @@ pub struct QuicProfile {
     pub datagrams: bool,
     /// RFC 9287 grease of the reserved bit.
     pub grease_quic_bit: bool,
-    /// RFC 9438 or the RFC 9002 NewReno example. Ignored when `bbr` is set.
+    /// Stored on the profile. The report names Cubic. The engine installs Cubic.
     pub congestion: QuicCongestion,
     /// RFC 9312 spin bit.
     pub spin: bool,
@@ -114,7 +114,8 @@ pub struct QuicProfile {
     /// Path 1 opens after negotiation when a second address exists.
     /// `false` omits the parameter.
     pub multipath: bool,
-    /// BBR. `true` names [`QuicCongestion::Bbr`] on the report. The typical profile keeps this off.
+    /// BBR. The engine installs Cubic, so the report names Cubic while this is set.
+    /// The typical profile keeps this off.
     pub bbr: bool,
     /// ACK frequency extension. The typical profile keeps this off.
     pub ack_frequency: bool,
@@ -279,9 +280,8 @@ impl std::error::Error for QuicDatagramError {}
 /// `Some(1)` when `multipath` is set, so parameter `0x3e` is offered. That
 /// value allows path 0 and one extra. Path 1 opens after negotiation when a
 /// second address exists. `multipath: false` leaves the parameter unset.
-/// `bbr` names BBR in the report. With the switch off the report names Cubic,
-/// including when the field is `Bbr`. The typical profile keeps that switch
-/// off. qlog stays off unless the crate feature and the profile switch are
+/// The report names Cubic. The engine installs Cubic, so `bbr: true` does not
+/// name BBR. qlog stays off unless the crate feature and the profile switch are
 /// both on. This function does not open a file.
 ///
 /// # Errors
@@ -296,14 +296,7 @@ pub fn apply_quic_profile(profile: &QuicProfile) -> Result<QuicEndpointReport, Q
         return Err(QuicProfileError::keep_alive());
     }
     let versions = advertised_versions(profile);
-    let congestion = if profile.bbr {
-        QuicCongestion::Bbr
-    } else {
-        match profile.congestion {
-            QuicCongestion::NewReno => QuicCongestion::NewReno,
-            QuicCongestion::Cubic | QuicCongestion::Bbr => QuicCongestion::Cubic,
-        }
-    };
+    let congestion = QuicCongestion::Cubic;
     Ok(QuicEndpointReport {
         grease_quic_bit: profile.grease_quic_bit,
         versions,
@@ -740,7 +733,8 @@ mod tests {
             ..QuicProfile::default()
         };
         let report = apply_quic_profile(&profile).expect("profile");
-        assert_eq!(report.congestion(), QuicCongestion::NewReno);
+        assert_eq!(report.congestion(), QuicCongestion::Cubic);
+        assert_eq!(profile.congestion, QuicCongestion::NewReno);
         assert_eq!(
             &report.unsupported()[..FIXED_UNSUPPORTED.len()],
             FIXED_UNSUPPORTED.as_slice()
@@ -754,7 +748,7 @@ mod tests {
             ..QuicProfile::default()
         };
         let report = apply_quic_profile(&profile).expect("profile");
-        assert_eq!(report.congestion(), QuicCongestion::Bbr);
+        assert_eq!(report.congestion(), QuicCongestion::Cubic);
         assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         assert!(profile.bbr);
     }
@@ -767,7 +761,7 @@ mod tests {
             ..QuicProfile::default()
         };
         let report = apply_quic_profile(&profile).expect("profile");
-        assert_eq!(report.congestion(), QuicCongestion::Bbr);
+        assert_eq!(report.congestion(), QuicCongestion::Cubic);
         assert!(profile.ack_frequency);
         assert!(profile.bbr);
     }

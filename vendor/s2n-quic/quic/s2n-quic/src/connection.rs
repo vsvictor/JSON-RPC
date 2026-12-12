@@ -53,6 +53,12 @@ impl Connection {
         Handle(self.0.clone())
     }
 
+    /// First-flight wire version. A compatible start that began on v1 stays v1.
+    #[inline]
+    pub fn quic_version(&self) -> u32 {
+        self.0.quic_version()
+    }
+
     /// Splits the connection into a  [`connection::Handle`](crate::connection::Handle) and
     /// [`connection::StreamAcceptor`](crate::connection::StreamAcceptor) halves
     ///

@@ -146,6 +146,10 @@ impl MessageTrait for msghdr {
             header.path.local_address = *local_address;
         }
 
+        #[cfg(feature = "std")]
+        if let Some(addr) = self.remote_address() {
+            s2n_quic_core::witness::record_received(addr.into(), self.payload_mut());
+        }
         let payload = self.payload_mut();
 
         let segment_size = if cmsg.segment_size == 0 {

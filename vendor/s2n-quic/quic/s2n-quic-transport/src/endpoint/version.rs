@@ -18,6 +18,8 @@ use s2n_quic_core::{
 pub struct Negotiator<Config: endpoint::Config> {
     transmissions: VecDeque<Transmission<Config::PathHandle>>,
     max_peers: usize,
+    versions: [u32; 2],
+    version_len: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,38 +30,13 @@ const SUPPORTED_VERSIONS: &[u32] = &[
     0x6b33_43cf,
 ];
 
-macro_rules! is_supported {
-    ($packet:ident, $publisher:ident) => {{
-        let supported = SUPPORTED_VERSIONS
-            .iter()
-            .cloned()
-            .any(|v| v == $packet.version);
-
-        if supported {
-            //= https://tools.ietf.org/id/draft-marx-qlog-event-definitions-quic-h3-02#5.3.1
-            //# Upon receiving a client initial with a supported version, the
-            //# server logs this event with server_versions and chosen_version set
-            $publisher.on_version_information(event::builder::VersionInformation {
-                server_versions: &SUPPORTED_VERSIONS,
-                client_versions: &[],
-                chosen_version: Some($packet.version),
-            });
-        } else {
-            //= https://tools.ietf.org/id/draft-marx-qlog-event-definitions-quic-h3-02#5.3.1
-            //# Upon receiving a client initial with an unsupported version, the
-            //# server logs this event with server_versions set and
-            //# client_versions to the single-element array containing the
-            //# client's attempted version.  The absence of chosen_version implies
-            //# no overlap was found.
-            $publisher.on_version_information(event::builder::VersionInformation {
-                server_versions: &SUPPORTED_VERSIONS,
-                client_versions: &[$packet.version],
-                chosen_version: None,
-            });
-        }
-
-        supported
-    }};
+fn server_offers() -> ([u32; 2], u8) {
+    let offers_v2 = s2n_quic_core::witness::take_server_offers_v2();
+    if offers_v2 {
+        ([SUPPORTED_VERSIONS[0], SUPPORTED_VERSIONS[1]], 2)
+    } else {
+        ([SUPPORTED_VERSIONS[0], 0], 1)
+    }
 }
 
 impl<Config: endpoint::Config> Default for Negotiator<Config> {
@@ -70,6 +47,11 @@ impl<Config: endpoint::Config> Default for Negotiator<Config> {
 
 impl<Config: endpoint::Config> Negotiator<Config> {
     pub fn new(max_peers: usize) -> Self {
+        let (versions, version_len) = if Config::ENDPOINT_TYPE.is_server() {
+            server_offers()
+        } else {
+            ([SUPPORTED_VERSIONS[0], SUPPORTED_VERSIONS[1]], 2)
+        };
         Self {
             transmissions: if Config::ENDPOINT_TYPE.is_server() {
                 VecDeque::with_capacity(max_peers)
@@ -77,7 +59,45 @@ impl<Config: endpoint::Config> Negotiator<Config> {
                 VecDeque::new()
             },
             max_peers,
+            versions,
+            version_len,
         }
+    }
+
+    fn offered(&self) -> &[u32] {
+        &self.versions[..usize::from(self.version_len)]
+    }
+
+    fn supports<Pub: event::EndpointPublisher>(
+        &self,
+        packet_version: u32,
+        publisher: &mut Pub,
+    ) -> bool {
+        let versions = self.offered();
+        let supported = versions.contains(&packet_version);
+        if supported {
+            //= https://tools.ietf.org/id/draft-marx-qlog-event-definitions-quic-h3-02#5.3.1
+            //# Upon receiving a client initial with a supported version, the
+            //# server logs this event with server_versions and chosen_version set
+            publisher.on_version_information(event::builder::VersionInformation {
+                server_versions: versions,
+                client_versions: &[],
+                chosen_version: Some(packet_version),
+            });
+        } else {
+            //= https://tools.ietf.org/id/draft-marx-qlog-event-definitions-quic-h3-02#5.3.1
+            //# Upon receiving a client initial with an unsupported version, the
+            //# server logs this event with server_versions set and
+            //# client_versions to the single-element array containing the
+            //# client's attempted version.  The absence of chosen_version implies
+            //# no overlap was found.
+            publisher.on_version_information(event::builder::VersionInformation {
+                server_versions: versions,
+                client_versions: &[packet_version],
+                chosen_version: None,
+            });
+        }
+        supported
     }
 
     pub fn on_packet<Pub: event::EndpointPublisher>(
@@ -94,13 +114,13 @@ impl<Config: endpoint::Config> Negotiator<Config> {
 
         let packet = match packet {
             ProtectedPacket::Initial(packet) => {
-                if is_supported!(packet, publisher) {
+                if self.supports(packet.version, publisher) {
                     return Ok(());
                 }
                 packet
             }
             ProtectedPacket::ZeroRtt(packet) => {
-                if is_supported!(packet, publisher) {
+                if self.supports(packet.version, publisher) {
                     return Ok(());
                 }
 
@@ -152,7 +172,7 @@ impl<Config: endpoint::Config> Negotiator<Config> {
                 //# Servers SHOULD respond with a Version
                 //# Negotiation packet, provided that the datagram is sufficiently long.
                 self.transmissions
-                    .push_back(Transmission::new(*path, packet));
+                    .push_back(Transmission::new(*path, packet, self.offered()));
             }
         }
 
@@ -212,11 +232,15 @@ impl<Path: path::Handle> core::fmt::Debug for Transmission<Path> {
 }
 
 impl<Path: path::Handle> Transmission<Path> {
-    pub fn new(path: Path, initial_packet: &packet::initial::ProtectedInitial) -> Self {
+    pub fn new(
+        path: Path,
+        initial_packet: &packet::initial::ProtectedInitial,
+        versions: &[u32],
+    ) -> Self {
         let mut packet_buf = [0u8; MINIMUM_MAX_DATAGRAM_SIZE as usize];
         let version_packet = packet::version_negotiation::VersionNegotiation::from_initial(
             initial_packet,
-            SupportedVersions,
+            SupportedVersions { versions },
         );
 
         let mut buffer = EncoderBuffer::new(&mut packet_buf);
@@ -275,11 +299,13 @@ impl<Path: path::Handle> tx::Message for &Transmission<Path> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct SupportedVersions;
+pub struct SupportedVersions<'a> {
+    versions: &'a [u32],
+}
 
-impl EncoderValue for SupportedVersions {
+impl EncoderValue for SupportedVersions<'_> {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
-        for version in SUPPORTED_VERSIONS {
+        for version in self.versions {
             encoder.encode(version);
         }
 
@@ -478,7 +504,9 @@ mod tests {
                 tag: 0,
                 destination_connection_id: &[1u8, 2, 3][..],
                 source_connection_id: &[4u8, 5, 6][..],
-                supported_versions: SupportedVersions,
+                supported_versions: SupportedVersions {
+                    versions: SUPPORTED_VERSIONS,
+                },
             }
         )
     }

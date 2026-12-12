@@ -170,7 +170,7 @@ impl<'a> Retry<'a> {
 
         outcome?;
 
-        let tag = C::generate_tag(buffer.as_mut_slice());
+        let tag = C::generate_tag(buffer.as_mut_slice(), retry_packet.version);
         buffer.write_slice(&tag);
         let end = buffer.len();
         let start =
@@ -203,7 +203,7 @@ impl<'a> Retry<'a> {
         //# of packets that have accidentally been corrupted by the network, and
         //# only an entity that observes an Initial packet can send a valid Retry
         //# packet.
-        Crypto::validate(buf, *self.retry_integrity_tag)?;
+        Crypto::validate(buf, *self.retry_integrity_tag, self.version)?;
 
         Ok(())
     }
