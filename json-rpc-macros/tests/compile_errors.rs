@@ -207,6 +207,13 @@ impl api::Api for Demo {}
 "#,
     )
     .unwrap();
+    // A fresh offline resolve rejects yanked crates. The workspace lock already
+    // pins those versions, and the registry cache from `cargo test --locked` has them.
+    let workspace_lock = macros
+        .parent()
+        .expect("macros parent")
+        .join("Cargo.lock");
+    std::fs::copy(&workspace_lock, dir.join("Cargo.lock")).expect("workspace lock");
     let output = Command::new("cargo")
         .args(["check", "--offline", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))
