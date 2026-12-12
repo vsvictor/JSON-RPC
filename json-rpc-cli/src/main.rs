@@ -14,10 +14,11 @@ use std::{
 };
 
 use json_rpc::{
-    AmqpConfig, CallEvent, Http1ClientTransport, Http3ClientTransport, ListenHandle, ListenPlan,
-    MqttConfig, RpcClient, RpcClientConfig, RpcClientTransport, RpcServer, TcpClientTransport,
-    TlsClientTransport, TransportKind, WsHttp1ClientTransport, WsHttp3ClientTransport,
-    WsQuicClientTransport, WsTcpClientTransport, WsTlsClientTransport, listen, prepare_pem,
+    AmqpConfig, CallEvent, Dialect, DialectPreference, DialectSet, Http1ClientTransport,
+    Http3ClientTransport, ListenHandle, ListenPlan, MqttConfig, RpcClient, RpcClientConfig,
+    RpcClientTransport, RpcServer, TcpClientTransport, TlsClientTransport, TransportKind,
+    WsHttp1ClientTransport, WsHttp3ClientTransport, WsQuicClientTransport, WsTcpClientTransport,
+    WsTlsClientTransport, listen, prepare_pem,
 };
 use json_rpc_config::ProcessConfig;
 use rustls::pki_types::CertificateDer;
@@ -271,9 +272,24 @@ fn client_config(process: &ProcessConfig) -> RpcClientConfig {
     RpcClientConfig {
         request_timeout: process.request_timeout,
         limits: process.limits.clone(),
-        dialect: process.dialect.clone(),
+        dialect: client_dialect(process.dialect),
         liveness: process.liveness(),
         ..RpcClientConfig::default()
+    }
+}
+
+/// An offer of only `"4.0"` never sends `rpc.negotiate`. A stock server
+/// rejects `"4.0"` until that call, so the CLI also offers `"2.0"`.
+fn client_dialect(dialect: DialectPreference) -> DialectPreference {
+    match dialect {
+        DialectPreference::Offer { dialects, features }
+            if dialects == DialectSet::only(Dialect::V4) =>
+        {
+            let mut dialects = DialectSet::v2_only();
+            dialects.insert(Dialect::V4);
+            DialectPreference::Offer { dialects, features }
+        }
+        other => other,
     }
 }
 
@@ -1165,6 +1181,27 @@ mod broker_plan {
         );
         assert_eq!(amqp.request_queue, "json-rpc.requests");
         assert_ne!(amqp.broker_url, json_rpc::AmqpConfig::default().broker_url);
+    }
+
+    #[test]
+    fn only_v4_also_offers_2_so_negotiate_can_run() {
+        use json_rpc::{Dialect, DialectPreference, DialectSet, FeatureSet};
+
+        let only = DialectPreference::Offer {
+            dialects: DialectSet::only(Dialect::V4),
+            features: FeatureSet::default(),
+        };
+        let dialect = super::client_dialect(only);
+        let DialectPreference::Offer { dialects, .. } = dialect else {
+            panic!("only 4.0 became StayV2");
+        };
+        assert!(dialects.contains(Dialect::V2));
+        assert!(dialects.contains(Dialect::V4));
+        assert!(!dialects.contains(Dialect::V3));
+        assert_eq!(
+            super::client_dialect(DialectPreference::StayV2),
+            DialectPreference::StayV2
+        );
     }
 
     #[test]

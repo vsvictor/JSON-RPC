@@ -224,25 +224,37 @@ fn demo_prints_tcp_and_http1_echo_lines() {
 
 #[test]
 fn feature_gates_fail_before_a_socket() {
-    let cases = [
-        (
-            "mqtt",
-            "rumqttc is not linked; json-rpc-iot was built without feature mqtt",
-        ),
-        (
-            "amqp",
-            "lapin is not linked; json-rpc-iot was built without feature amqp",
-        ),
-        (
-            "srt",
-            "libsrt is not linked; json-rpc-datagram was built without feature srt",
-        ),
-    ];
-    for (name, text) in cases {
-        let output = run(&["client", name, "127.0.0.1:9", "echo"]);
-        assert_eq!(output.status.code(), Some(1), "{name} {output:?}");
+    // Default `full` links these three. The not-linked text is the gate only
+    // when that feature is off, and that path returns before a socket.
+    #[cfg(not(feature = "mqtt"))]
+    {
+        let output = run(&["client", "mqtt", "127.0.0.1:9", "echo"]);
+        assert_eq!(output.status.code(), Some(1), "mqtt {output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(text), "{name} {stderr}");
+        assert!(
+            stderr.contains("rumqttc is not linked; json-rpc-iot was built without feature mqtt"),
+            "mqtt {stderr}"
+        );
+    }
+    #[cfg(not(feature = "amqp"))]
+    {
+        let output = run(&["client", "amqp", "127.0.0.1:9", "echo"]);
+        assert_eq!(output.status.code(), Some(1), "amqp {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("lapin is not linked; json-rpc-iot was built without feature amqp"),
+            "amqp {stderr}"
+        );
+    }
+    #[cfg(not(feature = "srt"))]
+    {
+        let output = run(&["client", "srt", "127.0.0.1:9", "echo"]);
+        assert_eq!(output.status.code(), Some(1), "srt {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("libsrt is not linked; json-rpc-datagram was built without feature srt"),
+            "srt {stderr}"
+        );
     }
     let output = run(&["client", "sctp", "127.0.0.1:9", "echo"]);
     assert_eq!(output.status.code(), Some(1), "sctp {output:?}");
