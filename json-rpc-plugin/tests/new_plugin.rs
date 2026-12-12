@@ -343,6 +343,17 @@ fn crate_text(root: &Path) -> String {
 }
 
 fn assert_check(manifest: &Path, target: &Path, args: &[&str]) {
+    // A fresh offline resolve rejects yanked crates. The workspace lock already
+    // pins those versions, and the registry cache from `cargo test --locked` has them.
+    let workspace_lock = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("plugin parent")
+        .join("Cargo.lock");
+    let lock_dest = manifest
+        .parent()
+        .expect("manifest parent")
+        .join("Cargo.lock");
+    std::fs::copy(&workspace_lock, &lock_dest).expect("workspace lock");
     let mut command = Command::new("cargo");
     command
         .args(args)
