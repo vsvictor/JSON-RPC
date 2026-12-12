@@ -6,7 +6,6 @@
 use std::{
     collections::HashMap,
     future::poll_fn,
-    net::UdpSocket,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -16,12 +15,14 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use http::{Method, Request, StatusCode, header};
-use json_rpc_quic::{H3_ALPN, QuicProfile, RunningHttp3, apply_quic_profile, serve_http3};
+use json_rpc_quic::{
+    Endpoint, H3BidiStream, H3Connection, H3OpenStreams, H3_ALPN, QuicClientTrust, QuicProfile,
+    RunningHttp3, quic_endpoint_with_alpn, quic_identity_from_pem, serve_http3,
+};
 use json_rpc_transport::{
     Egress, JsonRpcProtocol, ProtocolFuture, STREAM_BUFFER, SessionFuture, SessionProtocol,
     TransportContext,
 };
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 
 const NOTIFY_PATH: &str = "/.well-known/json-rpc/notify";
 const PING_PATH: &str = "/.well-known/json-rpc/ping";
@@ -29,8 +30,8 @@ const NOTE: &[u8] = br#"{"jsonrpc":"2.0","method":"note","params":{"k":1}}"#;
 const NOTE_LINE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"note\",\"params\":{\"k\":1}}\n";
 const ECHO: &[u8] = br#"{"jsonrpc":"2.0","method":"echo","id":1}"#;
 
-type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type H3Send = h3::client::SendRequest<H3OpenStreams, Bytes>;
+type H3Stream = h3::client::RequestStream<H3BidiStream<Bytes>, Bytes>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeRefusal {
@@ -154,7 +155,7 @@ struct Session {
     probe: Arc<Probe>,
     sender: tokio::sync::Mutex<H3Send>,
     driver: tokio::task::JoinHandle<h3::error::ConnectionError>,
-    _client: quinn::Endpoint,
+    _client: Endpoint,
 }
 
 impl Session {
@@ -297,7 +298,7 @@ async fn connect() -> Session {
         .await
         .expect("handshake");
     let (mut driver, sender) = h3::client::builder()
-        .build::<_, _, Bytes>(h3_quinn::Connection::new(connection))
+        .build::<_, _, Bytes>(H3Connection::new(connection))
         .await
         .expect("h3");
     let driver = tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
@@ -429,68 +430,25 @@ async fn wait_unbound(probe: &Probe, id: &str) {
     assert_eq!(probe.try_notify(id, NOTE), Err(ProbeRefusal::Unbound));
 }
 
-fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
-    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert: rustls::pki_types::CertificateDer<'static> = identity.cert.into();
-    let key_der = identity.key_pair.serialize_der();
-    let server = bind_server(cert.clone(), &key_der);
-    let client = bind_client(cert);
-    (server, client)
-}
-
-fn bind_server(
-    cert: rustls::pki_types::CertificateDer<'static>,
-    key_der: &[u8],
-) -> quinn::Endpoint {
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.to_vec().into());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
+fn endpoints() -> (Endpoint, Endpoint) {
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let identity = quic_identity_from_pem(
+        issued.cert.pem().as_bytes(),
+        issued.key_pair.serialize_pem().as_bytes(),
+    )
     .unwrap();
-    tls.alpn_protocols = vec![H3_ALPN.to_vec()];
-    let profile = QuicProfile::default();
-    let mut server_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut server_endpoint, &mut transport, &profile).expect("profile");
-    let mut server_config =
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-    server_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("runtime");
-    quinn::Endpoint::new(server_endpoint, Some(server_config), udp_socket(), runtime).unwrap()
-}
-
-fn bind_client(cert: rustls::pki_types::CertificateDer<'static>) -> quinn::Endpoint {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert).unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![H3_ALPN.to_vec()];
-    let profile = QuicProfile::default();
-    let mut client_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut client_endpoint, &mut transport, &profile).expect("profile");
-    let mut client_config =
-        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    client_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("runtime");
-    let mut client = quinn::Endpoint::new(client_endpoint, None, udp_socket(), runtime).unwrap();
-    client.set_default_client_config(client_config);
-    client
-}
-
-fn udp_socket() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_nonblocking(true).unwrap();
-    socket
+    let server = quic_endpoint_with_alpn(
+        "127.0.0.1:0".parse().unwrap(),
+        identity,
+        H3_ALPN,
+    )
+    .unwrap();
+    let mut trust = QuicClientTrust::new();
+    trust
+        .replace_roots(issued.cert.pem().as_bytes())
+        .unwrap();
+    let (client, _) = trust.endpoint(H3_ALPN, &QuicProfile::default()).unwrap();
+    (server, client)
 }
 
 

@@ -20,8 +20,8 @@ use crate::prefix::{FramePrefix, PrefixRead, PrefixWrite};
 pub struct WsQuicClientTransport {
     inner: FramedClient<EnvelopeCodec>,
     frames: FramePrefix,
-    _endpoint: quinn::Endpoint,
-    _connection: quinn::Connection,
+    _endpoint: json_rpc_quic::Endpoint,
+    _connection: json_rpc_quic::Connection,
 }
 
 impl WsQuicClientTransport {
@@ -34,7 +34,7 @@ impl WsQuicClientTransport {
     ///
     /// [`TransportError`] when the QUIC handshake or the stream open fails.
     pub async fn connect(
-        endpoint: &quinn::Endpoint,
+        endpoint: &json_rpc_quic::Endpoint,
         address: SocketAddr,
         server_name: &str,
     ) -> Result<Self, TransportError> {

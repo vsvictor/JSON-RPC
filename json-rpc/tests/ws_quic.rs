@@ -3,17 +3,16 @@
 //! `ws-quic` puts each JSON document in a `WSU2` frame. `ws-http3` puts it in
 //! an RFC 6455 frame after HTTP/3 extended CONNECT.
 
-use std::{net::UdpSocket, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use json_rpc::{
     CallEvent, Dialect, DialectPreference, DialectSet, Feature, FeatureSet, MessageFlow, Options,
     RpcClient, RpcClientConfig, RpcClientTransport, RpcServer,
 };
-use json_rpc_quic::{H3_ALPN, QuicProfile, WS_QUIC_ALPN, apply_quic_profile};
+use json_rpc_quic::{H3_ALPN, QuicProfile, WS_QUIC_ALPN};
 use json_rpc_websockets::{
     FramePrefix, WsHttp3ClientTransport, WsQuicClientTransport, serve_ws_http3, serve_ws_quic,
 };
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use serde_json::json;
 
 fn offer_stream() -> DialectPreference {
@@ -45,7 +44,7 @@ fn stream_server() -> RpcServer {
     server
 }
 
-fn endpoints(alpn: &[u8]) -> (quinn::Endpoint, quinn::Endpoint) {
+fn endpoints(alpn: &[u8]) -> (json_rpc_quic::Endpoint, json_rpc_quic::Endpoint) {
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert: rustls::pki_types::CertificateDer<'static> = identity.cert.into();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(identity.key_pair.serialize_der().into());
@@ -58,24 +57,13 @@ fn endpoints(alpn: &[u8]) -> (quinn::Endpoint, quinn::Endpoint) {
     .with_single_cert(vec![cert.clone()], key)
     .unwrap();
     tls.alpn_protocols = vec![alpn.to_vec()];
-    let mut server_endpoint = quinn::EndpointConfig::default();
-    let mut client_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
     let profile = QuicProfile::default();
-    apply_quic_profile(&mut server_endpoint, &mut transport, &profile).expect("quic profile");
-    apply_quic_profile(&mut client_endpoint, &mut transport, &profile).expect("quic profile");
-    let transport = Arc::new(transport);
-    let mut server_config =
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-    server_config.transport_config(Arc::clone(&transport));
-    let runtime = quinn::default_runtime().expect("tokio runtime");
-    let server = quinn::Endpoint::new(
-        server_endpoint,
-        Some(server_config),
-        udp_socket(),
-        Arc::clone(&runtime),
+    let server = json_rpc_quic::quic_server_from_tls(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        tls,
+        &profile,
     )
-    .unwrap();
+    .expect("server");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -86,18 +74,8 @@ fn endpoints(alpn: &[u8]) -> (quinn::Endpoint, quinn::Endpoint) {
     .with_root_certificates(roots)
     .with_no_client_auth();
     tls.alpn_protocols = vec![alpn.to_vec()];
-    let mut client_config =
-        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    client_config.transport_config(transport);
-    let mut client = quinn::Endpoint::new(client_endpoint, None, udp_socket(), runtime).unwrap();
-    client.set_default_client_config(client_config);
+    let (client, _report) = json_rpc_quic::quic_client_from_tls(tls, &profile).expect("client");
     (server, client)
-}
-
-fn udp_socket() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_nonblocking(true).unwrap();
-    socket
 }
 
 fn client_on<T>(transport: T) -> RpcClient<T>
@@ -245,7 +223,7 @@ fn assert_rfc6455_has(bytes: &[u8], masked: bool, needle: &[u8]) {
     );
 }
 
-async fn exchange_quic(endpoint: &quinn::Endpoint, address: std::net::SocketAddr) {
+async fn exchange_quic(endpoint: &json_rpc_quic::Endpoint, address: std::net::SocketAddr) {
     assert_eq!(address.ip().to_string(), "127.0.0.1");
     let transport = WsQuicClientTransport::connect(endpoint, address, "localhost")
         .await
@@ -257,7 +235,7 @@ async fn exchange_quic(endpoint: &quinn::Endpoint, address: std::net::SocketAddr
     assert_frames(&frames, assert_wsu2_has);
 }
 
-async fn exchange_http3(endpoint: &quinn::Endpoint, address: std::net::SocketAddr) {
+async fn exchange_http3(endpoint: &json_rpc_quic::Endpoint, address: std::net::SocketAddr) {
     assert_eq!(address.ip().to_string(), "127.0.0.1");
     let transport = WsHttp3ClientTransport::connect(endpoint, address, "localhost")
         .await

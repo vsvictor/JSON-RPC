@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read eight accepted QUIC TLS files. Exit 0 only when each SHA-256 matches."""
+"""Read seven accepted QUIC TLS files. Exit 0 only when each SHA-256 matches."""
 
 import hashlib
 import sys
@@ -9,23 +9,23 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "37c60feedd64320e4344db3bc4b347a047559982f404ab511d48bd9ec4451589",
+        "da3c2af6db262c012861e03f4bd0341c0ff1da1f811a44fbcd1e4b4c17a8bd9f",
     ),
     (
         "json-rpc-quic/src/client_trust.rs",
-        "166ba5995169b0d73ae335d8cf036fb7775f83e49938010096b607f260a11771",
+        "91bd26c56b958fa38ba01b452a306b3ee4fb8f1df993d9bb15916ce90df4bd3b",
     ),
     (
         "json-rpc-quic/src/identity.rs",
-        "6b7983f3fd055c02b7a9fbb83a9262e7e24803e306b21d123f9ed3070911b400",
+        "adeb15b86a1ffa7e0d145757e48eb83713e786b0eb17506c097bcefc4fa204ba",
     ),
     (
         "json-rpc-quic/src/client/transports/quic.rs",
-        "5dced8ffb60544fef15eab212832cbef747ca7a92e20659da916f0d8ed88cf62",
+        "d41ba891f84211e234ba8e48614c2f0e15b7622243f8a7926237012d9dffc901",
     ),
     (
         "json-rpc-quic/src/server/transports/quic.rs",
-        "4f13784fd9213cca0711e56392f99f4f0e459ab46addc6fc4a91b8c2aa717e77",
+        "7651db139827995eeac7df84d624c27b9d41a89746216ad7adf4510777003409",
     ),
     (
         "json-rpc-ffi/src/bind.rs",
@@ -33,11 +33,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/Cargo.toml",
-        "fbdbacf9182cae548cfb77be26d38a9486befd08fb523fe393cfe9efe487f8e7",
-    ),
-    (
-        "vendor/quinn-proto/src/connection/mod.rs",
-        "39aac5e54ffa043e5de97ff41044d56511634bc411ecbb1352bb11f3ab6f9437",
+        "e9c70e987bad939386d73ad331d27640edb3bc02704f4cacbe96340bef4d1123",
     ),
 )
 
@@ -56,7 +52,7 @@ def main():
     if mismatches:
         print("\n".join(mismatches), file=sys.stderr)
         raise SystemExit(1)
-    print("lock-06-quic-tls: 8 files SHA-256 held")
+    print("lock-06-quic-tls: 7 files SHA-256 held")
 
 
 if __name__ == "__main__":

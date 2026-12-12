@@ -18,7 +18,9 @@ use json_rpc_transport::{
     InboundFuture, InboundMessage, LineFraming, MessageFlow, RpcClientTransport, SessionObserver,
     StreamFraming, TransportError,
 };
-use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use crate::engine::{
+    Connection, Endpoint, RecvStream, SendStream, VarInt, WriteError, ZeroRttAccepted,
+};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::profile::{self, QuicConnectionReport, QuicDatagramError, QuicProfile};
@@ -39,7 +41,7 @@ pub struct QuicClientTransport {
 
 enum Early {
     Idle,
-    Pending(quinn::ZeroRttAccepted),
+    Pending(ZeroRttAccepted),
     Rejected,
     Accepted,
 }
@@ -55,7 +57,7 @@ impl EarlyGate {
         }
     }
 
-    fn pending(accepted: quinn::ZeroRttAccepted) -> Self {
+    fn pending(accepted: ZeroRttAccepted) -> Self {
         Self {
             state: Mutex::new(Early::Pending(accepted)),
         }
@@ -108,7 +110,7 @@ impl QuicClientTransport {
 
     /// Connect with `profile` and start reading unidirectional pushes.
     ///
-    /// The typical profile calls [`quinn::Connecting::into_0rtt`]. When session
+    /// The typical profile calls `into_0rtt`. When session
     /// resumption has early-data keys, one allowed document may be written
     /// before the handshake finishes. A rejection writes that same document
     /// once more after the handshake. A disallowed buffer waits until the
@@ -185,7 +187,7 @@ impl QuicClientTransport {
 
     /// Snapshot of this open connection.
     ///
-    /// `datagrams` is true when [`Connection::max_datagram_size`](quinn::Connection::max_datagram_size)
+    /// `datagrams` is true when [`Connection::max_datagram_size`]
     /// returns `Some`. A typical handshake reports version `0x6b3343cf`.
     pub fn connection_report(&self) -> QuicConnectionReport {
         QuicConnectionReport::from_connection(&self.connection, &self.profile)
@@ -476,7 +478,7 @@ async fn write_bi(
     let write = async {
         if let Err(error) = send.write_all(message).await {
             return Err(match error {
-                quinn::WriteError::ZeroRttRejected => WriteFail::Rejected,
+                WriteError::ZeroRttRejected => WriteFail::Rejected,
                 other => WriteFail::Other(failed(other)),
             });
         }

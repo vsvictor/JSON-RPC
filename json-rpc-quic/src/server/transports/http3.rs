@@ -24,7 +24,7 @@ use json_rpc_transport::{
     AssociationPermit, CancellationToken, Egress, JsonRpcProtocol, SHUTDOWN_DEADLINE, STREAM_BUFFER,
     SessionProtocol, SessionSet, TransportContext, shutdown_listener, spawn_session,
 };
-use quinn::{Endpoint, VarInt};
+use crate::engine::{Endpoint, VarInt};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::http_json::{framed_document, request_is_stream};
@@ -80,7 +80,7 @@ impl Drop for RunningHttp3 {
 /// Accept HTTP/3 POST until [`RunningHttp3::shutdown`].
 ///
 /// `endpoint` was built with [`crate::apply_quic_profile`] and
-/// [`quinn::Endpoint::new`]. ALPN is [`crate::H3_ALPN`]. Extended CONNECT is
+/// the in-tree engine. ALPN is [`crate::H3_ALPN`]. Extended CONNECT is
 /// not enabled. One QUIC connection is one JSON-RPC session. The next POST
 /// uses that connection. `GET /.well-known/json-rpc/ping` returns `pong` and
 /// does not call the dispatcher. `GET /.well-known/json-rpc/notify` keeps one
@@ -133,7 +133,9 @@ async fn accept_http3<P>(
         let protocol = Arc::clone(&protocol);
         let stop = stop.clone();
         tasks.push(spawn_session(&sessions, async move {
-            if let Ok(connection) = incoming.await {
+            if let Ok(connecting) = incoming.accept()
+                && let Ok(connection) = connecting.await
+            {
                 serve_connection(connection, protocol, stop).await;
             }
         }));
@@ -157,7 +159,7 @@ impl<P: JsonRpcProtocol> Drop for SessionClose<P> {
 }
 
 async fn serve_connection<P>(
-    connection: quinn::Connection,
+    connection: crate::engine::Connection,
     protocol: Arc<P>,
     stop: CancellationToken,
 ) where
@@ -180,7 +182,7 @@ async fn serve_connection<P>(
     let notify_gate = NotifyGate::new();
     let notify_stop = CancellationToken::new();
     let mut h3 = match h3::server::builder()
-        .build::<_, Bytes>(h3_quinn::Connection::new(connection.clone()))
+        .build::<_, Bytes>(crate::h3_engine::Connection::new(connection.clone()))
         .await
     {
         Ok(session) => session,
@@ -220,7 +222,7 @@ async fn serve_connection<P>(
 }
 
 async fn handle_request<P>(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    resolver: h3::server::RequestResolver<crate::h3_engine::Connection, Bytes>,
     protocol: Arc<P>,
     context: TransportContext,
     notify_gate: Arc<NotifyGate>,
@@ -293,7 +295,7 @@ async fn handle_request<P>(
 /// closes the sender `bind_notify` stored, so the next `try_notify` is unbound
 /// until a later GET claims this connection again.
 async fn serve_notify<P>(
-    mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: h3::server::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
     protocol: &P,
     context: &TransportContext,
     gate: &Arc<NotifyGate>,
@@ -390,7 +392,7 @@ impl Drop for NotifyLease {
 }
 
 async fn write_frames<P>(
-    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut h3::server::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
     protocol: &P,
     context: &TransportContext,
     body: &[u8],
@@ -457,7 +459,7 @@ where
 
 /// `Err(true)` is a body past [`MAX_MESSAGE_BYTES`]. The dispatcher is not called.
 async fn read_limited(
-    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut h3::server::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
 ) -> Result<Vec<u8>, bool> {
     let mut out = Vec::new();
     loop {
@@ -476,7 +478,7 @@ async fn read_limited(
 }
 
 async fn send_bytes(
-    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut h3::server::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
     status: StatusCode,
     body: Option<Bytes>,
     json: bool,

@@ -1,7 +1,6 @@
 //! Idempotency cache, session cleanup, and debug redaction.
 
 use std::{
-    net::UdpSocket,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -14,8 +13,7 @@ use json_rpc::{
     Egress, JsonRpcProtocol, RpcClientTransport, RpcError, RpcServer, SessionProtocol,
     TransportContext,
 };
-use json_rpc_quic::{QUIC_ALPN, QuicClientTransport, QuicProfile, apply_quic_profile, serve};
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use json_rpc_quic::{QUIC_ALPN, QuicClientTransport, QuicProfile, serve};
 use serde_json::{Value, json};
 use tracing::{
     Event, Subscriber,
@@ -612,9 +610,9 @@ async fn round_trip(transport: &QuicClientTransport, body: &str) -> Value {
 }
 
 fn endpoints() -> (
-    quinn::Endpoint,
-    quinn::Endpoint,
-    quinn::Endpoint,
+    json_rpc_quic::Endpoint,
+    json_rpc_quic::Endpoint,
+    json_rpc_quic::Endpoint,
     std::net::SocketAddr,
 ) {
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -630,7 +628,7 @@ fn endpoints() -> (
 fn bind_server(
     cert: rustls::pki_types::CertificateDer<'static>,
     key_der: &[u8],
-) -> quinn::Endpoint {
+) -> json_rpc_quic::Endpoint {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.to_vec().into());
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -641,18 +639,15 @@ fn bind_server(
     .with_single_cert(vec![cert], key)
     .unwrap();
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-    let profile = QuicProfile::default();
-    let mut server_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut server_endpoint, &mut transport, &profile).expect("profile");
-    let mut server_config =
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-    server_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("runtime");
-    quinn::Endpoint::new(server_endpoint, Some(server_config), udp_socket(), runtime).unwrap()
+    json_rpc_quic::quic_server_from_tls(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        tls,
+        &QuicProfile::default(),
+    )
+    .expect("server")
 }
 
-fn bind_client(cert: rustls::pki_types::CertificateDer<'static>) -> quinn::Endpoint {
+fn bind_client(cert: rustls::pki_types::CertificateDer<'static>) -> json_rpc_quic::Endpoint {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -663,23 +658,9 @@ fn bind_client(cert: rustls::pki_types::CertificateDer<'static>) -> quinn::Endpo
     .with_root_certificates(roots)
     .with_no_client_auth();
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-    let profile = QuicProfile::default();
-    let mut client_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut client_endpoint, &mut transport, &profile).expect("profile");
-    let mut client_config =
-        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    client_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("runtime");
-    let mut client = quinn::Endpoint::new(client_endpoint, None, udp_socket(), runtime).unwrap();
-    client.set_default_client_config(client_config);
-    client
-}
-
-fn udp_socket() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_nonblocking(true).unwrap();
-    socket
+    json_rpc_quic::quic_client_from_tls(tls, &QuicProfile::default())
+        .expect("client")
+        .0
 }
 
 struct Capture {

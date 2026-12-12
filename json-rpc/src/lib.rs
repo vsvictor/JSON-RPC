@@ -20,8 +20,8 @@ pub use json_rpc_iot::{AmqpClientTransport, WebSocketAmqpClientTransport};
 #[cfg(feature = "mqtt")]
 pub use json_rpc_iot::{MqttClientTransport, WebSocketMqttClientTransport};
 pub use json_rpc_quic::{
-    H3_ALPN, Http3ClientTransport, QUIC_ALPN, QuicClientTransport, QuicClientTrust, QuicProfile,
-    WS_QUIC_ALPN, apply_quic_profile,
+    Endpoint, H3_ALPN, Http3ClientTransport, QUIC_ALPN, QuicClientTransport, QuicClientTrust,
+    QuicProfile, WS_QUIC_ALPN, apply_quic_profile,
 };
 pub use json_rpc_runtime::{
     ListenError, ListenHandle, ListenPlan, PreparedCrypto, TransportKind, listen, prepare_pem,

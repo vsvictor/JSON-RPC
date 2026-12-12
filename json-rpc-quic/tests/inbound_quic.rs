@@ -1,11 +1,13 @@
 //! Server-initiated request on an open QUIC connection.
 
-use std::{net::UdpSocket, sync::Arc, time::Duration};
+use std::time::Duration;
 
 use json_rpc_client::{InboundDispatcher, RpcClient, RpcClientConfig};
 use json_rpc_core::MAX_MESSAGE_BYTES;
-use json_rpc_quic::{QUIC_ALPN, QuicClientTransport, QuicProfile, apply_quic_profile};
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use json_rpc_quic::{
+    Endpoint, QUIC_ALPN, QuicClientTransport, QuicClientTrust, QuicProfile, VarInt,
+    quic_identity_from_pem,
+};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -19,7 +21,7 @@ async fn exchange() {
     let (server, client_endpoint, address) = endpoints();
     let accepted = tokio::spawn(async move {
         let incoming = server.accept().await.expect("connection");
-        incoming.await.expect("handshake")
+        incoming.accept().expect("accept").await.expect("handshake")
     });
     let transport = QuicClientTransport::connect(client_endpoint, address, "localhost")
         .await
@@ -66,70 +68,24 @@ async fn exchange() {
     let finished = tokio::time::timeout(Duration::from_millis(200), call).await;
     assert!(finished.is_err());
     drop(client);
-    connection.close(quinn::VarInt::from_u32(0), b"done");
+    connection.close(VarInt::from_u32(0), b"done");
 }
 
-fn endpoints() -> (quinn::Endpoint, quinn::Endpoint, std::net::SocketAddr) {
-    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert: rustls::pki_types::CertificateDer<'static> = identity.cert.into();
-    let key_der = identity.key_pair.serialize_der();
-    let server = bind_server(cert.clone(), &key_der);
-    let address = server.local_addr().unwrap();
-    let client = bind_client(cert);
-    (server, client, address)
-}
-
-fn bind_server(
-    cert: rustls::pki_types::CertificateDer<'static>,
-    key_der: &[u8],
-) -> quinn::Endpoint {
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.to_vec().into());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
+fn endpoints() -> (Endpoint, Endpoint, std::net::SocketAddr) {
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let identity = quic_identity_from_pem(
+        issued.cert.pem().as_bytes(),
+        issued.key_pair.serialize_pem().as_bytes(),
+    )
     .unwrap();
-    tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-    let profile = QuicProfile::default();
-    let mut server_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut server_endpoint, &mut transport, &profile).expect("profile");
-    let mut server_config =
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-    server_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("runtime");
-    quinn::Endpoint::new(server_endpoint, Some(server_config), udp_socket(), runtime).unwrap()
-}
-
-fn bind_client(cert: rustls::pki_types::CertificateDer<'static>) -> quinn::Endpoint {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert).unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-    let profile = QuicProfile::default();
-    let mut client_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut client_endpoint, &mut transport, &profile).expect("profile");
-    let mut client_config =
-        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    client_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("runtime");
-    let mut client = quinn::Endpoint::new(client_endpoint, None, udp_socket(), runtime).unwrap();
-    client.set_default_client_config(client_config);
-    client
-}
-
-fn udp_socket() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_nonblocking(true).unwrap();
-    socket
+    let server = json_rpc_quic::quic_endpoint("127.0.0.1:0".parse().unwrap(), identity).unwrap();
+    let address = server.local_addr().unwrap();
+    let mut trust = QuicClientTrust::new();
+    trust
+        .replace_roots(issued.cert.pem().as_bytes())
+        .unwrap();
+    let (client, _) = trust
+        .endpoint(QUIC_ALPN, &QuicProfile::default())
+        .unwrap();
+    (server, client, address)
 }

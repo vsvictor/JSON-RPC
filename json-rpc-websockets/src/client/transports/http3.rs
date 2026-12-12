@@ -31,7 +31,7 @@ use crate::rfc6455::{self, attach_tungstenite};
 const DUPLEX_BUFFER: usize = 64 * 1024;
 const COPY_BUFFER: usize = 16 * 1024;
 
-type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3Sender = h3::client::SendRequest<json_rpc_quic::H3OpenStreams, Bytes>;
 type H3Driver = JoinHandle<h3::error::ConnectionError>;
 
 /// One `ws-http3` session.
@@ -41,8 +41,8 @@ pub struct WsHttp3ClientTransport {
     sender: Option<H3Sender>,
     driver: Option<H3Driver>,
     bridges: Vec<JoinHandle<()>>,
-    _endpoint: quinn::Endpoint,
-    _connection: quinn::Connection,
+    _endpoint: json_rpc_quic::Endpoint,
+    _connection: json_rpc_quic::Connection,
 }
 
 impl WsHttp3ClientTransport {
@@ -56,7 +56,7 @@ impl WsHttp3ClientTransport {
     /// [`TransportError`] when the QUIC handshake, the HTTP/3 session, or the
     /// WebSocket accept check fails.
     pub async fn connect(
-        endpoint: &quinn::Endpoint,
+        endpoint: &json_rpc_quic::Endpoint,
         address: SocketAddr,
         server_name: &str,
     ) -> Result<Self, TransportError> {
@@ -68,7 +68,7 @@ impl WsHttp3ClientTransport {
             .map_err(failed)?;
         let (mut driver, mut sender) = h3::client::builder()
             .enable_extended_connect(true)
-            .build(h3_quinn::Connection::new(connection.clone()))
+            .build(json_rpc_quic::H3Connection::new(connection.clone()))
             .await
             .map_err(failed)?;
         let driver = tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });

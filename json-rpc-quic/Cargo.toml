@@ -8,18 +8,17 @@ description = "QUIC transport family."
 
 [features]
 # qlog capture. The crate builds with this feature off.
-qlog = ["quinn/qlog"]
+qlog = []
 # Operating-system trust anchors. Off unless this feature is enabled.
 native-roots = ["dep:rustls-native-certs"]
 
 [dependencies]
 bytes = "1"
 h3 = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
-h3-quinn = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
 http = "1"
 json-rpc-core = { path = "../json-rpc-core" }
 json-rpc-transport = { path = "../json-rpc-transport" }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+s2n-quic = { path = "../vendor/s2n-quic/quic/s2n-quic", default-features = false, features = ["provider-address-token-default", "provider-tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = { version = "0.8.5", optional = true }
 serde_json = "1"

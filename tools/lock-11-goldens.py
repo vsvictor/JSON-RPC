@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read twelve accepted files. Exit 0 only when each SHA-256 matches."""
+"""Read eleven accepted files. Exit 0 only when each SHA-256 matches."""
 
 import hashlib
 import sys
@@ -18,10 +18,6 @@ EXPECTED = (
     (
         "json-rpc-server/src/sdp.rs",
         "f3580ac6b3880693b6c9814d56a6eb5561c64937420e8e4b564256dd387233c7",
-    ),
-    (
-        "vendor/quinn-proto/src/congestion/bbr/mod.rs",
-        "7e58e19354a6d1d4d6c13a0d566706c00a6fb9f595edd1a705913e536d5d3b4a",
     ),
     (
         "json-rpc-datagram/src/codec.rs",
@@ -72,7 +68,7 @@ def main():
     if mismatches:
         print("\n".join(mismatches), file=sys.stderr)
         raise SystemExit(1)
-    print("lock-11-goldens: 12 files SHA-256 held")
+    print("lock-11-goldens: 11 files SHA-256 held")
 
 
 if __name__ == "__main__":

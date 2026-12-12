@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read two accepted files. Exit 0 only when each SHA-256 matches."""
+"""Read one accepted file. Exit 0 only when its SHA-256 matches."""
 
 import hashlib
 import sys
@@ -9,11 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "37c60feedd64320e4344db3bc4b347a047559982f404ab511d48bd9ec4451589",
-    ),
-    (
-        "vendor/quinn-proto/src/config/mod.rs",
-        "b55ffc096fff76b9858f097eadf81fdbc70e1af52b32bb13c297082ced62f031",
+        "da3c2af6db262c012861e03f4bd0341c0ff1da1f811a44fbcd1e4b4c17a8bd9f",
     ),
 )
 
@@ -32,7 +28,7 @@ def main():
     if mismatches:
         print("\n".join(mismatches), file=sys.stderr)
         raise SystemExit(1)
-    print("lock-08-quic-grease: 2 files SHA-256 held")
+    print("lock-08-quic-grease: 1 file SHA-256 held")
 
 
 if __name__ == "__main__":

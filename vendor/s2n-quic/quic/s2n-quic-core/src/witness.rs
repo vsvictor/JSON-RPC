@@ -1,0 +1,484 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Test-facing observations for the in-tree path scheduler.
+//!
+//! Production transmit checks one atomic and returns. The mutex is taken only
+//! while a test has armed observation, and never across an `.await`.
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+static OFFSET_US: AtomicU64 = AtomicU64::new(0);
+static HOLD_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Test-only. Zero means the estimator's own latest sample stands.
+static PIN_PATH0_RTT_US: AtomicU64 = AtomicU64::new(0);
+/// Production sends from the path address. A test on one bound socket turns this off.
+static SEND_PATH_SOURCE: AtomicBool = AtomicBool::new(true);
+static HOLD_ARMED: AtomicBool = AtomicBool::new(false);
+static RECORD: AtomicBool = AtomicBool::new(false);
+static OBSERVE: AtomicBool = AtomicBool::new(false);
+static DEFER_SAMPLE: AtomicBool = AtomicBool::new(false);
+static SCAN_EMPTY: AtomicBool = AtomicBool::new(false);
+static WITHHOLD: AtomicBool = AtomicBool::new(false);
+static ABANDON: AtomicBool = AtomicBool::new(false);
+static SERVER_OPENED: AtomicBool = AtomicBool::new(false);
+
+struct HoldGate {
+    armed: bool,
+    held: u64,
+}
+
+static HOLD: Mutex<HoldGate> = Mutex::new(HoldGate {
+    armed: false,
+    held: 0,
+});
+static HOLD_CV: Condvar = Condvar::new();
+
+static CALLER: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub opened: bool,
+    pub validated: bool,
+    pub abandoned: bool,
+    pub scanned: bool,
+    pub refused_equal: bool,
+    pub local_known: bool,
+    pub server_opened: bool,
+    pub path0_cid: Vec<u8>,
+    pub path1_cid: Vec<u8>,
+    pub path0_local: Option<SocketAddr>,
+    pub path1_local: Option<SocketAddr>,
+    pub path0_remote: Option<SocketAddr>,
+    pub path0_rtt_us: u64,
+    pub path1_rtt_us: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub path_id: u8,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub dcid: Vec<u8>,
+    pub len: usize,
+    pub has_stream: bool,
+}
+
+struct State {
+    status: Status,
+    sent: Vec<Sent>,
+    abandon: Vec<u8>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            status: Status::default(),
+            sent: Vec::new(),
+            abandon: Vec::new(),
+        }
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    status: Status {
+        opened: false,
+        validated: false,
+        abandoned: false,
+        scanned: false,
+        refused_equal: false,
+        local_known: false,
+        server_opened: false,
+        path0_cid: Vec::new(),
+        path1_cid: Vec::new(),
+        path0_local: None,
+        path1_local: None,
+        path0_remote: None,
+        path0_rtt_us: 0,
+        path1_rtt_us: 0,
+    },
+    sent: Vec::new(),
+    abandon: Vec::new(),
+});
+
+std::thread_local! {
+    static STREAM_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn reset() {
+    OFFSET_US.store(0, Ordering::Release);
+    HOLD_ENTRIES.store(0, Ordering::Release);
+    PIN_PATH0_RTT_US.store(0, Ordering::Release);
+    SEND_PATH_SOURCE.store(true, Ordering::Release);
+    HOLD_ARMED.store(false, Ordering::Release);
+    RECORD.store(false, Ordering::Release);
+    OBSERVE.store(false, Ordering::Release);
+    DEFER_SAMPLE.store(false, Ordering::Release);
+    SCAN_EMPTY.store(false, Ordering::Release);
+    WITHHOLD.store(false, Ordering::Release);
+    ABANDON.store(false, Ordering::Release);
+    SERVER_OPENED.store(false, Ordering::Release);
+    *CALLER.lock().expect("caller") = None;
+    *STATE.lock().expect("state") = State::default();
+    let mut hold = HOLD.lock().expect("hold");
+    hold.armed = false;
+    hold.held = 0;
+    HOLD_CV.notify_all();
+    STREAM_FRAME.with(|cell| cell.set(false));
+}
+
+pub fn clock_offset() -> Duration {
+    Duration::from_micros(OFFSET_US.load(Ordering::Acquire))
+}
+
+pub fn add_clock_us(micros: u64) {
+    OFFSET_US.fetch_add(micros, Ordering::Release);
+}
+
+pub fn set_pin_path0_rtt_us(micros: Option<u64>) {
+    PIN_PATH0_RTT_US.store(micros.unwrap_or(0), Ordering::Release);
+}
+
+pub fn pin_path0_rtt_us() -> Option<u64> {
+    match PIN_PATH0_RTT_US.load(Ordering::Acquire) {
+        0 => None,
+        micros => Some(micros),
+    }
+}
+
+pub fn set_send_path_source(on: bool) {
+    SEND_PATH_SOURCE.store(on, Ordering::Release);
+}
+
+pub fn send_path_source() -> bool {
+    SEND_PATH_SOURCE.load(Ordering::Acquire)
+}
+
+pub fn observe(on: bool) {
+    OBSERVE.store(on, Ordering::Release);
+}
+
+pub fn record(on: bool) {
+    RECORD.store(on, Ordering::Release);
+}
+
+pub fn set_defer_extra_sample(on: bool) {
+    DEFER_SAMPLE.store(on, Ordering::Release);
+}
+
+pub fn defer_extra_sample() -> bool {
+    DEFER_SAMPLE.load(Ordering::Acquire)
+}
+
+pub fn set_withhold_local(on: bool) {
+    WITHHOLD.store(on, Ordering::Release);
+}
+
+pub fn withhold_local() -> bool {
+    WITHHOLD.load(Ordering::Acquire)
+}
+
+pub fn set_scan_empty(on: bool) {
+    SCAN_EMPTY.store(on, Ordering::Release);
+}
+
+pub fn scan_empty() -> bool {
+    SCAN_EMPTY.load(Ordering::Acquire)
+}
+
+pub fn set_caller(addr: Option<SocketAddr>) {
+    *CALLER.lock().expect("caller") = addr;
+}
+
+pub fn caller() -> Option<SocketAddr> {
+    *CALLER.lock().expect("caller")
+}
+
+pub fn request_abandon() {
+    ABANDON.store(true, Ordering::Release);
+}
+
+pub fn abandon_requested() -> bool {
+    ABANDON.load(Ordering::Acquire)
+}
+
+pub fn note_server_opened() {
+    SERVER_OPENED.store(true, Ordering::Release);
+}
+
+pub fn arm_hold() {
+    let mut hold = HOLD.lock().expect("hold");
+    hold.armed = true;
+    hold.held = 0;
+    HOLD_ARMED.store(true, Ordering::Release);
+}
+
+pub fn hold_entries() -> u64 {
+    HOLD_ENTRIES.load(Ordering::Acquire)
+}
+
+pub fn hold_receive() {
+    if !HOLD_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    HOLD_ENTRIES.fetch_add(1, Ordering::Release);
+    let mut hold = HOLD.lock().expect("hold");
+    if !hold.armed {
+        return;
+    }
+    hold.held = hold.held.saturating_add(1);
+    HOLD_CV.notify_all();
+    while hold.armed {
+        hold = HOLD_CV.wait(hold).expect("hold wait");
+    }
+}
+
+pub fn wait_held() {
+    let mut hold = HOLD.lock().expect("hold");
+    while hold.armed && hold.held == 0 {
+        hold = HOLD_CV.wait(hold).expect("wait held");
+    }
+}
+
+pub fn release_hold() {
+    HOLD_ARMED.store(false, Ordering::Release);
+    let mut hold = HOLD.lock().expect("hold");
+    hold.armed = false;
+    HOLD_CV.notify_all();
+}
+
+pub fn note_stream_frame() {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    STREAM_FRAME.with(|cell| cell.set(true));
+}
+
+fn take_stream_frame() -> bool {
+    STREAM_FRAME.with(|cell| cell.replace(false))
+}
+
+pub fn record_sent(path_id: u8, local: SocketAddr, remote: SocketAddr, dcid: &[u8], len: usize) {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    let has_stream = take_stream_frame();
+    let mut state = STATE.lock().expect("state");
+    if state.sent.len() == 64 {
+        state.sent.remove(0);
+    }
+    state.sent.push(Sent {
+        path_id,
+        local,
+        remote,
+        dcid: dcid.to_vec(),
+        len,
+        has_stream,
+    });
+}
+
+pub fn note_abandon_wire(path_id: u64, error_code: u64) {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut bytes = vec![0x7e, 0x75];
+    push_varint(&mut bytes, path_id);
+    push_varint(&mut bytes, error_code);
+    STATE.lock().expect("state").abandon.extend(bytes);
+}
+
+fn push_varint(out: &mut Vec<u8>, value: u64) {
+    if value < 64 {
+        out.push(value as u8);
+        return;
+    }
+    out.push(0x40 | ((value >> 8) as u8));
+    out.push((value & 0xff) as u8);
+}
+
+pub fn sent() -> Vec<Sent> {
+    STATE.lock().expect("state").sent.clone()
+}
+
+pub fn clear_sent() {
+    let mut state = STATE.lock().expect("state");
+    state.sent.clear();
+    state.abandon.clear();
+    STREAM_FRAME.with(|cell| cell.set(false));
+}
+
+pub fn abandon_wire() -> Vec<u8> {
+    STATE.lock().expect("state").abandon.clone()
+}
+
+pub fn status() -> Status {
+    let mut status = STATE.lock().expect("state").status.clone();
+    status.server_opened = SERVER_OPENED.load(Ordering::Acquire);
+    status
+}
+
+pub struct PublishedPath {
+    pub cid: Vec<u8>,
+    pub local: Option<SocketAddr>,
+    pub remote: Option<SocketAddr>,
+    pub rtt_us: u64,
+}
+
+pub struct Published {
+    pub opened: bool,
+    pub validated: bool,
+    pub abandoned: bool,
+    pub scanned: bool,
+    pub refused_equal: bool,
+    pub local_known: bool,
+    pub path0: PublishedPath,
+    pub path1: Option<PublishedPath>,
+}
+
+pub fn publish(published: Published) {
+    if !OBSERVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut state = STATE.lock().expect("state");
+    state.status.opened = published.opened;
+    state.status.validated = published.validated;
+    state.status.abandoned = published.abandoned;
+    state.status.scanned = published.scanned;
+    state.status.refused_equal = published.refused_equal;
+    state.status.local_known = published.local_known;
+    state.status.path0_cid = published.path0.cid;
+    state.status.path0_local = published.path0.local;
+    state.status.path0_remote = published.path0.remote;
+    state.status.path0_rtt_us = published.path0.rtt_us;
+    if let Some(path1) = published.path1 {
+        state.status.path1_cid = path1.cid;
+        state.status.path1_local = path1.local;
+        state.status.path1_rtt_us = path1.rtt_us;
+    }
+}
+
+struct HostAddr {
+    ip: IpAddr,
+    up: bool,
+    loopback: bool,
+    link_local: bool,
+    usable: bool,
+}
+
+fn usable(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if let IpAddr::V4(v4) = ip {
+        if v4.is_broadcast() {
+            return false;
+        }
+    }
+    true
+}
+
+fn link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+pub fn second_from(path0: IpAddr) -> Option<IpAddr> {
+    let addrs = list_host();
+    if let Some(addr) = addrs.iter().find(|addr| {
+        addr.up && addr.usable && !addr.loopback && !addr.link_local && addr.ip != path0
+    }) {
+        return Some(addr.ip);
+    }
+    addrs
+        .into_iter()
+        .find(|addr| addr.up && addr.usable && (addr.loopback || addr.link_local) && addr.ip != path0)
+        .map(|addr| addr.ip)
+}
+
+pub fn second_host_v4(path0: IpAddr) -> Option<Ipv4Addr> {
+    let addrs = list_host();
+    let v4 = addrs
+        .into_iter()
+        .filter(|addr| addr.up && addr.usable && addr.ip != path0)
+        .filter_map(|addr| match addr.ip {
+            IpAddr::V4(v4) => Some((v4, addr.loopback)),
+            IpAddr::V6(_) => None,
+        });
+    let v4: Vec<_> = v4.collect();
+    if let Some((ip, _)) = v4.iter().find(|(_, loopback)| !*loopback) {
+        return Some(*ip);
+    }
+    v4.into_iter().find(|(_, loopback)| *loopback).map(|(ip, _)| ip)
+}
+
+#[cfg(unix)]
+fn list_host() -> Vec<HostAddr> {
+    #[repr(C)]
+    struct IfAddrs {
+        next: *mut IfAddrs,
+        _name: *mut libc_char,
+        flags: u32,
+        _pad: u32,
+        addr: *const u8,
+    }
+    enum libc_char {}
+
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+    let mut head = core::ptr::null_mut();
+    let rc = unsafe { getifaddrs(&mut head) };
+    if rc != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = head;
+    while !cursor.is_null() {
+        let node = unsafe { &*cursor };
+        if let Some(ip) = read_addr(node.addr) {
+            let up = node.flags & IFF_UP != 0;
+            let loopback = node.flags & IFF_LOOPBACK != 0 || ip.is_loopback();
+            out.push(HostAddr {
+                ip,
+                up,
+                loopback,
+                link_local: link_local(ip),
+                usable: usable(ip),
+            });
+        }
+        cursor = node.next;
+    }
+    unsafe { freeifaddrs(head) };
+    out
+}
+
+#[cfg(unix)]
+fn read_addr(addr: *const u8) -> Option<IpAddr> {
+    if addr.is_null() {
+        return None;
+    }
+    let family = unsafe { *addr.add(1) };
+    if family == 2 {
+        let octets = unsafe { core::ptr::read_unaligned(addr.add(4) as *const [u8; 4]) };
+        return Some(IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3])));
+    }
+    if family == 10 || family == 30 {
+        let octets = unsafe { core::ptr::read_unaligned(addr.add(8) as *const [u8; 16]) };
+        return Some(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn list_host() -> Vec<HostAddr> {
+    Vec::new()
+}

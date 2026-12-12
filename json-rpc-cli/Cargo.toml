@@ -16,7 +16,6 @@ full = ["mqtt", "amqp", "srt"]
 [dependencies]
 json-rpc = { path = "../json-rpc" }
 json-rpc-config = { path = "../json-rpc-config" }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = "1"

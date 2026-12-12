@@ -1,7 +1,7 @@
 //! Client roots and the profiled client endpoint.
 //!
 //! [`QuicClientTrust`] holds the accepted CA certificates and builds a
-//! [`quinn::Endpoint`] from that set. Server [`crate::quic_endpoint`] stays a
+//! client endpoint from that set. Server [`crate::quic_endpoint`] stays a
 //! separate constructor: it takes a certificate and a key, not a CA set.
 //! A client certificate is optional and does not replace the CA set.
 
@@ -148,26 +148,26 @@ impl QuicClientTrust {
 
     /// Bind a client endpoint that trusts the accepted roots and advertises `alpn`.
     ///
-    /// [`apply_quic_profile`] runs once, with `profile`, before
-    /// [`quinn::Endpoint::new`]. The returned report is that call. TLS is 1.3
-    /// only, with the `ring` provider. `enable_early_data` is set only when
-    /// `profile.zero_rtt` is set. Without an identity the client config calls
-    /// `with_no_client_auth`. With an identity it calls `with_client_auth_cert`.
-    /// An identity does not stand in for roots: an empty CA set is still
-    /// `empty PEM` before the socket is opened. The server name stays with
+    /// [`apply_quic_profile`] runs once, with `profile`, before the engine
+    /// starts. The returned report is that call. TLS is 1.3 only, with the
+    /// `ring` provider. `enable_early_data` is set only when `profile.zero_rtt`
+    /// is set. Without an identity the client config calls `with_no_client_auth`.
+    /// With an identity it calls `with_client_auth_cert`. An identity does not
+    /// stand in for roots: an empty CA set is still `empty PEM` before the
+    /// socket is opened. The server name stays with
     /// [`crate::QuicClientTransport::connect`].
     ///
     /// # Errors
     ///
     /// `empty PEM` when no certificate has been accepted, `empty ALPN` when
-    /// `alpn` is empty, or the profile, the TLS stack, the runtime, or the UDP
-    /// socket refused the endpoint. Those checks run before [`std::net::UdpSocket::bind`].
+    /// `alpn` is empty, or the profile, the TLS stack, or the UDP socket
+    /// refused the endpoint. Those checks run before the engine binds.
     /// A refusal does not clear the roots.
     pub fn endpoint(
         &self,
         alpn: &[u8],
         profile: &QuicProfile,
-    ) -> Result<(quinn::Endpoint, QuicEndpointReport), QuicPemError> {
+    ) -> Result<(crate::engine::Endpoint, QuicEndpointReport), QuicPemError> {
         if self.roots.is_empty() {
             return Err(QuicPemError::new("empty PEM"));
         }
@@ -189,26 +189,34 @@ impl QuicClientTrust {
         if profile.zero_rtt {
             tls.enable_early_data = true;
         }
-        let mut endpoint_config = quinn::EndpointConfig::default();
-        let mut transport = quinn::TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint_config, &mut transport, profile)
-            .map_err(|error| QuicPemError::new(error.to_string()))?;
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-            .map_err(|error| QuicPemError::new(error.to_string()))?;
-        let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
-        client_config.transport_config(Arc::new(transport));
-        let runtime =
-            quinn::default_runtime().ok_or_else(|| QuicPemError::new("quic runtime is missing"))?;
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .map_err(|error| QuicPemError::new(error.to_string()))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|error| QuicPemError::new(error.to_string()))?;
-        let mut endpoint = quinn::Endpoint::new(endpoint_config, None, socket, runtime)
-            .map_err(|error| QuicPemError::new(error.to_string()))?;
-        endpoint.set_default_client_config(client_config);
-        Ok((endpoint, report))
+        quic_client_from_tls(tls, profile)
     }
+}
+
+/// Bind `0.0.0.0:0` with a caller-built TLS config and `profile`.
+///
+/// The TLS config keeps `enable_early_data` as the caller set it.
+///
+/// # Errors
+///
+/// The profile, the TLS stack, or the UDP socket refused the endpoint.
+pub fn quic_client_from_tls(
+    tls: rustls::ClientConfig,
+    profile: &QuicProfile,
+) -> Result<(crate::engine::Endpoint, QuicEndpointReport), QuicPemError> {
+    let report =
+        apply_quic_profile(profile).map_err(|error| QuicPemError::new(error.to_string()))?;
+    let client = s2n_quic::Client::builder()
+        .with_tls(s2n_quic::provider::tls::rustls::Client::from(tls))
+        .map_err(|error| QuicPemError::new(error.to_string()))?
+        .with_io((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|error| QuicPemError::new(error.to_string()))?
+        .start()
+        .map_err(|error| QuicPemError::new(error.to_string()))?;
+    Ok((
+        crate::engine::Endpoint::client(client, profile.clone()),
+        report,
+    ))
 }
 
 fn client_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, QuicPemError> {
@@ -562,7 +570,7 @@ mod tests {
         }
     }
 
-    fn server_requiring_client(material: &Issued) -> quinn::Endpoint {
+    fn server_requiring_client(material: &Issued) -> crate::engine::Endpoint {
         let identity = quic_identity_from_pem(
             material.server_cert_pem.as_bytes(),
             material.server_key_pem.as_bytes(),
@@ -588,6 +596,8 @@ mod tests {
                 Err(_) => return Err("server timed out".to_owned()),
             };
             incoming
+                .accept()
+                .map_err(|error| error.to_string())?
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
@@ -703,7 +713,9 @@ mod tests {
             let Some(incoming) = server.accept().await else {
                 return;
             };
-            let _ = incoming.await;
+            if let Ok(connecting) = incoming.accept() {
+                let _ = connecting.await;
+            }
         });
         let result = tokio::time::timeout(
             Duration::from_secs(2),

@@ -59,39 +59,54 @@ pub fn quic_identity_from_pem(
     })
 }
 
-/// Bind `addr` and build a server [`quinn::Endpoint`] for [`crate::serve`].
+/// Bind `addr` and build a server endpoint for [`crate::serve`].
 ///
 /// This calls [`quic_endpoint_with_alpn`] with [`QUIC_ALPN`].
 ///
 /// # Errors
 ///
-/// The profile, the TLS stack, the runtime, or the UDP socket refused the endpoint.
+/// The profile, the TLS stack, or the UDP socket refused the endpoint.
 pub fn quic_endpoint(
     addr: SocketAddr,
     identity: QuicIdentity,
-) -> Result<quinn::Endpoint, QuicPemError> {
+) -> Result<crate::engine::Endpoint, QuicPemError> {
     quic_endpoint_with_alpn(addr, identity, QUIC_ALPN)
 }
 
-/// Bind `addr` and build a server [`quinn::Endpoint`] that advertises `alpn`.
+/// Bind `addr` and build a server endpoint that advertises `alpn`.
 ///
-/// [`apply_quic_profile`] runs with [`QuicProfile::default`] before
-/// [`quinn::Endpoint::new`]. That profile turns early data on, so the TLS
-/// config sets `max_early_data_size` to [`u32::MAX`]. The limit is 0 when
-/// `zero_rtt` is clear. TLS 1.3 is the only
-/// protocol version. The socket is a nonblocking [`std::net::UdpSocket`]
-/// passed to [`quinn::Endpoint::new`].
+/// [`apply_quic_profile`] runs with [`QuicProfile::default`] before the
+/// engine starts. That profile turns early data on, so the TLS config sets
+/// `max_early_data_size` to [`u32::MAX`]. The limit is 0 when `zero_rtt` is
+/// clear. TLS 1.3 is the only protocol version.
 ///
 /// # Errors
 ///
 /// `alpn` is empty, the certificate chain is empty, or the profile, the TLS
-/// stack, the runtime, or the UDP socket refused the endpoint. An empty `alpn`
-/// returns before a socket is opened.
+/// stack, or the UDP socket refused the endpoint. An empty `alpn` returns
+/// before a socket is opened.
 pub fn quic_endpoint_with_alpn(
     addr: SocketAddr,
     identity: QuicIdentity,
     alpn: &[u8],
-) -> Result<quinn::Endpoint, QuicPemError> {
+) -> Result<crate::engine::Endpoint, QuicPemError> {
+    quic_endpoint_with_profile(addr, identity, alpn, &QuicProfile::default())
+}
+
+/// Bind `addr` with `profile` and advertise `alpn`.
+///
+/// [`quic_endpoint_with_alpn`] is this function with [`QuicProfile::default`].
+///
+/// # Errors
+///
+/// `alpn` is empty, the certificate chain is empty, or the profile, the TLS
+/// stack, or the UDP socket refused the endpoint.
+pub fn quic_endpoint_with_profile(
+    addr: SocketAddr,
+    identity: QuicIdentity,
+    alpn: &[u8],
+    profile: &QuicProfile,
+) -> Result<crate::engine::Endpoint, QuicPemError> {
     if alpn.is_empty() {
         return Err(QuicPemError::new("empty ALPN"));
     }
@@ -107,7 +122,7 @@ pub fn quic_endpoint_with_alpn(
     .with_single_cert(identity.certs, identity.key)
     .map_err(|error| QuicPemError::new(error.to_string()))?;
     tls.alpn_protocols = vec![alpn.to_vec()];
-    open_profiled_server(addr, tls)
+    open_profiled_server(addr, tls, profile.clone())
 }
 
 /// Bind `addr` and require a client certificate that chains to `roots_pem`.
@@ -117,7 +132,7 @@ pub fn quic_endpoint_with_alpn(
 /// `WebPkiClientVerifier` on the `ring` provider and TLS 1.3 only.
 /// `allow_unauthenticated` is not called, so a client without a certificate
 /// does not finish the handshake. [`apply_quic_profile`] runs once with
-/// [`QuicProfile::default`] before [`quinn::Endpoint::new`]. Early data is on:
+/// [`QuicProfile::default`] before the engine starts. Early data is on:
 /// `max_early_data_size` is [`u32::MAX`]. The PEM bytes are not copied into the error.
 ///
 /// # Errors
@@ -130,7 +145,7 @@ pub fn quic_endpoint_with_client_roots(
     identity: QuicIdentity,
     alpn: &[u8],
     roots_pem: &[u8],
-) -> Result<quinn::Endpoint, QuicPemError> {
+) -> Result<crate::engine::Endpoint, QuicPemError> {
     if alpn.is_empty() {
         return Err(QuicPemError::new("empty ALPN"));
     }
@@ -152,33 +167,47 @@ pub fn quic_endpoint_with_client_roots(
         .with_single_cert(identity.certs, identity.key)
         .map_err(|error| QuicPemError::new(error.to_string()))?;
     tls.alpn_protocols = vec![alpn.to_vec()];
-    open_profiled_server(addr, tls)
+    open_profiled_server(addr, tls, QuicProfile::default())
+}
+
+/// Bind `addr` with a caller-built TLS config and `profile`.
+///
+/// The TLS config keeps the early-data limit the caller set.
+///
+/// # Errors
+///
+/// The profile, the TLS stack, or the UDP socket refused the endpoint.
+pub fn quic_server_from_tls(
+    addr: SocketAddr,
+    tls: rustls::ServerConfig,
+    profile: &QuicProfile,
+) -> Result<crate::engine::Endpoint, QuicPemError> {
+    start_server(addr, tls, profile.clone())
 }
 
 fn open_profiled_server(
     addr: SocketAddr,
     mut tls: rustls::ServerConfig,
-) -> Result<quinn::Endpoint, QuicPemError> {
-    let profile = QuicProfile::default();
+    profile: QuicProfile,
+) -> Result<crate::engine::Endpoint, QuicPemError> {
     tls.max_early_data_size = early_data_limit(profile.zero_rtt);
-    let mut endpoint_config = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut endpoint_config, &mut transport, &profile)
-        .map_err(|error| QuicPemError::new(error.to_string()))?;
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .map_err(|error| QuicPemError::new(error.to_string()))?;
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_config.transport_config(Arc::new(transport));
+    start_server(addr, tls, profile)
+}
 
-    let runtime = quinn::default_runtime()
-        .ok_or_else(|| QuicPemError::new("tokio runtime is not running"))?;
-    let socket =
-        std::net::UdpSocket::bind(addr).map_err(|error| QuicPemError::new(error.to_string()))?;
-    socket
-        .set_nonblocking(true)
+fn start_server(
+    addr: SocketAddr,
+    tls: rustls::ServerConfig,
+    profile: QuicProfile,
+) -> Result<crate::engine::Endpoint, QuicPemError> {
+    apply_quic_profile(&profile).map_err(|error| QuicPemError::new(error.to_string()))?;
+    let server = s2n_quic::Server::builder()
+        .with_tls(s2n_quic::provider::tls::rustls::Server::from(tls))
+        .map_err(|error| QuicPemError::new(error.to_string()))?
+        .with_io(addr)
+        .map_err(|error| QuicPemError::new(error.to_string()))?
+        .start()
         .map_err(|error| QuicPemError::new(error.to_string()))?;
-    quinn::Endpoint::new(endpoint_config, Some(server_config), socket, runtime)
-        .map_err(|error| QuicPemError::new(error.to_string()))
+    Ok(crate::engine::Endpoint::server(server, profile))
 }
 
 /// Trust anchors for client certificates. A bad document is `empty PEM` and

@@ -20,7 +20,7 @@ use json_rpc_transport::{
     AdmittedSession, Egress, JsonRpcProtocol, RuntimeMetrics, SHUTDOWN_DEADLINE, STREAM_BUFFER,
     SessionProtocol, SessionSet, TransportContext, shutdown_listener, spawn_session,
 };
-use quinn::{Connection, Endpoint, SendStream, VarInt};
+use crate::engine::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use serde_json::Value;
 use tokio::{
     sync::{Notify, broadcast, mpsc},
@@ -175,10 +175,10 @@ where
 /// data. An allowed document is handed to the dispatcher once, including
 /// before confirmation. A disallowed document waits until the handshake is
 /// confirmed, then is handed over once. The server ignores
-/// [`quinn::ZeroRttAccepted`]'s bool: quinn-proto sets `accepted_0rtt` only on
+/// [`ZeroRttAccepted`]'s bool: quinn-proto sets `accepted_0rtt` only on
 /// the client, so the server future finishes `false` on a successful
 /// handshake. Confirmation is that future finishing while
-/// [`quinn::Connection::close_reason`] is empty. Rejected early data never
+/// [`Connection::close_reason`] is empty. Rejected early data never
 /// reaches `accept_bi`.
 ///
 /// # Errors
@@ -433,7 +433,7 @@ async fn write_push(connection: &Connection, bytes: &[u8]) {
 
 async fn drive_exchange<P>(
     mut send: SendStream,
-    mut recv: quinn::RecvStream,
+    mut recv: RecvStream,
     protocol: Arc<P>,
     context: TransportContext,
     metrics: Arc<RuntimeMetrics>,
@@ -638,6 +638,7 @@ impl HandshakeGate {
 
 #[cfg(test)]
 mod tests {
+    use crate::engine::{Connection, Endpoint};
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -767,7 +768,7 @@ mod tests {
         println!("witness unkeyed: is_0rtt false");
     }
 
-    async fn reply_after_handshake(endpoint: &quinn::Endpoint) -> quinn::Connection {
+    async fn reply_after_handshake(endpoint: &Endpoint) -> Connection {
         let incoming = endpoint.accept().await.expect("prime incoming");
         let connection = incoming
             .accept()
@@ -786,7 +787,7 @@ mod tests {
         connection
     }
 
-    async fn read_keyed_while_the_gate_is_pending(endpoint: &quinn::Endpoint) -> quinn::Connection {
+    async fn read_keyed_while_the_gate_is_pending(endpoint: &Endpoint) -> Connection {
         let incoming = endpoint.accept().await.expect("keyed incoming");
         let (connection, accepted) = incoming
             .accept()
@@ -822,7 +823,7 @@ mod tests {
         connection
     }
 
-    async fn read_unkeyed_after_the_handshake(endpoint: &quinn::Endpoint) -> quinn::Connection {
+    async fn read_unkeyed_after_the_handshake(endpoint: &Endpoint) -> Connection {
         let incoming = endpoint.accept().await.expect("unkeyed incoming");
         let (connection, accepted) = incoming
             .accept()

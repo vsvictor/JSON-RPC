@@ -14,7 +14,7 @@ use json_rpc_transport::{
     CancellationToken, JsonRpcProtocol, SessionProtocol, SessionSet, TransportContext,
     spawn_session,
 };
-use quinn::{Endpoint, VarInt};
+use json_rpc_quic::{Endpoint, VarInt};
 use tokio::task::JoinHandle;
 
 use crate::envelope::EnvelopeCodec;
@@ -92,7 +92,9 @@ async fn accept_quic<P>(
         let ids = Arc::clone(&ids);
         let task_sessions = sessions.clone();
         tasks.push(spawn_session(&sessions, async move {
-            if let Ok(connection) = incoming.await {
+            if let Ok(connecting) = incoming.accept()
+                && let Ok(connection) = connecting.await
+            {
                 serve_connection(connection, protocol, stop, ids, task_sessions).await;
             }
         }));
@@ -105,7 +107,7 @@ async fn accept_quic<P>(
 }
 
 async fn serve_connection<P>(
-    connection: quinn::Connection,
+    connection: json_rpc_quic::Connection,
     protocol: Arc<P>,
     stop: CancellationToken,
     ids: Arc<AtomicU64>,

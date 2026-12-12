@@ -1065,7 +1065,7 @@ fn tls_config(alpn: &[u8], ca_pem: &[u8]) -> Result<rustls::ClientConfig, String
     Ok(config)
 }
 
-fn open_quic(alpn: &[u8], ca_pem: &[u8]) -> Result<quinn::Endpoint, String> {
+fn open_quic(alpn: &[u8], ca_pem: &[u8]) -> Result<json_rpc::Endpoint, String> {
     let mut trust = json_rpc::QuicClientTrust::new();
     trust.replace_roots(ca_pem).map_err(show)?;
     let (endpoint, _report) = trust

@@ -3,9 +3,15 @@
 //! A unary `"2.0"` document ends at FIN. A response with more than one frame
 //! is a sequence of JSON lines on that same stream. RFC 9221 datagrams are a
 //! side channel on that connection and do not carry a JSON-RPC document.
-//! [`apply_quic_profile`] runs before [`quinn::Endpoint::new`].
+//! [`apply_quic_profile`] records the profile before the endpoint starts.
 
 pub mod client;
+mod engine;
+mod h3_engine;
+#[cfg(test)]
+mod engine_witness;
+#[cfg(test)]
+mod path_one;
 mod client_trust;
 mod http_json;
 mod identity;
@@ -36,9 +42,18 @@ pub const CONTROL_PONG: &[u8] = b"#json-rpc-control-pong";
 pub use client::transports::http3::Http3ClientTransport;
 pub use client::transports::quic::QuicClientTransport;
 pub use client_trust::QuicClientTrust;
+pub use engine::{
+    Connection, Endpoint, RecvStream, SendStream, VarInt, WriteError, ZeroRttAccepted,
+};
+pub use h3_engine::{
+    BidiStream as H3BidiStream, Connection as H3Connection, OpenStreams as H3OpenStreams,
+    RecvStream as H3RecvStream, SendStream as H3SendStream,
+};
+pub use client_trust::quic_client_from_tls;
 pub use identity::{
     QuicIdentity, QuicPemError, quic_endpoint, quic_endpoint_with_alpn,
-    quic_endpoint_with_client_roots, quic_identity_from_pem,
+    quic_endpoint_with_client_roots, quic_endpoint_with_profile, quic_identity_from_pem,
+    quic_server_from_tls,
 };
 pub use profile::{
     QuicCongestion, QuicConnectionReport, QuicDatagramError, QuicEndpointReport, QuicExtension,

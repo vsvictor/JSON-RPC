@@ -17,7 +17,7 @@ use json_rpc_transport::{
     CancellationToken, JsonRpcProtocol, SessionProtocol, SessionSet, TransportContext,
     spawn_session,
 };
-use quinn::{Endpoint, VarInt};
+use json_rpc_quic::{Endpoint, VarInt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     task::JoinHandle,
@@ -34,8 +34,8 @@ const DUPLEX_BUFFER: usize = 64 * 1024;
 const COPY_BUFFER: usize = 16 * 1024;
 const H3_NO_ERROR: u32 = 0x100;
 
-type H3Send = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type H3Recv = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
+type H3Send = h3::server::RequestStream<json_rpc_quic::H3SendStream<Bytes>, Bytes>;
+type H3Recv = h3::server::RequestStream<json_rpc_quic::H3RecvStream, Bytes>;
 
 /// A running `ws-http3` listener.
 pub struct RunningWsHttp3 {
@@ -112,7 +112,9 @@ async fn accept_http3<P>(
         let ids = Arc::clone(&ids);
         let task_sessions = sessions.clone();
         tasks.push(spawn_session(&sessions, async move {
-            if let Ok(connection) = incoming.await {
+            if let Ok(connecting) = incoming.accept()
+                && let Ok(connection) = connecting.await
+            {
                 serve_connection(connection, protocol, stop, ids, task_sessions).await;
             }
         }));
@@ -125,7 +127,7 @@ async fn accept_http3<P>(
 }
 
 async fn serve_connection<P>(
-    connection: quinn::Connection,
+    connection: json_rpc_quic::Connection,
     protocol: Arc<P>,
     stop: CancellationToken,
     ids: Arc<AtomicU64>,
@@ -136,7 +138,7 @@ async fn serve_connection<P>(
     let mut builder = h3::server::builder();
     builder.enable_extended_connect(true);
     let mut h3 = match builder
-        .build::<_, Bytes>(h3_quinn::Connection::new(connection.clone()))
+        .build::<_, Bytes>(json_rpc_quic::H3Connection::new(connection.clone()))
         .await
     {
         Ok(session) => session,
@@ -171,7 +173,7 @@ async fn serve_connection<P>(
 }
 
 async fn handle_request<P>(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    resolver: h3::server::RequestResolver<json_rpc_quic::H3Connection, Bytes>,
     protocol: Arc<P>,
     stop: CancellationToken,
     id: u64,

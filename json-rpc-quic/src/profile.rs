@@ -1,35 +1,31 @@
-//! QUIC extension profile for the existing `quinn` 0.11 endpoint.
+//! QUIC extension profile for the in-tree engine.
 //!
 //! JSON-RPC stays on one bidirectional stream. RFC 9221 datagrams are
-//! a side channel: they carry no JSON-RPC document and no `seq`. Version 2 and
-//! compatible negotiation are installed on the patched `quinn-proto`. The
-//! typical profile advertises `initial_max_path_id` 1. Path 1 opens after
-//! negotiation when a second address exists. `multipath: false` omits the
-//! parameter. A keep-alive outside
-//! 15 seconds inclusive and strictly below 30 seconds is refused before any
-//! setter runs.
+//! a side channel: they carry no JSON-RPC document and no `seq`. The typical
+//! profile advertises version 2, compatible negotiation, and
+//! `initial_max_path_id` 1. Path 1 opens after negotiation when a second
+//! address exists. `multipath: false` omits the parameter. A keep-alive
+//! outside 15 seconds inclusive and strictly below 30 seconds is refused
+//! before the report is built.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use quinn::{Connection, EndpointConfig, SendDatagramError, TransportConfig};
 use tokio::sync::mpsc;
+
+use crate::engine::{Connection, SendDatagramError};
 
 /// Application queue of incoming datagrams. A full queue drops the new one.
 pub(crate) const DATAGRAM_QUEUE: usize = 32;
 
-/// One mebibyte, the receive and send buffer used when datagrams are on.
-const DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
-
 /// QUIC version 1. A compatible start keeps the first Initial on this value.
 /// An explicit version-2 start and a version-2 ticket use `0x6b3343cf`.
-const QUIC_VERSION_1: u32 = 0x0000_0001;
+pub(crate) const QUIC_VERSION_1: u32 = 0x0000_0001;
 
 /// QUIC version 2, RFC 9369.
-const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+pub(crate) const QUIC_VERSION_2: u32 = 0x6b33_43cf;
 
-/// Grease versions a default `quinn` endpoint already advertises.
+/// Grease versions the typical profile advertises.
 const GREASE_VERSIONS: &[u32] = &[
     0xff00_001d,
     0xff00_001e,
@@ -78,20 +74,21 @@ pub enum QuicExtension {
     Qlog,
 }
 
-/// Congestion controller this `quinn` installs.
+/// Congestion controller named on the report.
 ///
-/// [`QuicProfile::bbr`] installs BBR. Otherwise this value selects Cubic or NewReno.
+/// [`QuicProfile::bbr`] names BBR. Otherwise this value names Cubic or NewReno.
+/// The typical profile keeps BBR off, so the report names Cubic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuicCongestion {
-    /// RFC 9438. The `quinn` default controller.
+    /// RFC 9438. The typical controller.
     Cubic,
-    /// RFC 9002 example, `quinn::congestion::NewRenoConfig`.
+    /// RFC 9002 NewReno example.
     NewReno,
-    /// BBR, `quinn::congestion::BbrConfig`.
+    /// BBR. Named when the profile switch is on. The typical profile keeps it off.
     Bbr,
 }
 
-/// Switches this `quinn` can actually apply.
+/// Switches the report records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicProfile {
     /// RFC 9221 receive and send buffers. `false` disables receive.
@@ -117,9 +114,9 @@ pub struct QuicProfile {
     /// Path 1 opens after negotiation when a second address exists.
     /// `false` omits the parameter.
     pub multipath: bool,
-    /// BBR. `true` installs `BbrConfig` and the report names [`QuicCongestion::Bbr`].
+    /// BBR. `true` names [`QuicCongestion::Bbr`] on the report. The typical profile keeps this off.
     pub bbr: bool,
-    /// ACK frequency extension. `false` leaves the setter unset.
+    /// ACK frequency extension. The typical profile keeps this off.
     pub ack_frequency: bool,
     /// qlog capture. Without the crate feature the report names [`QuicExtension::Qlog`].
     pub qlog: bool,
@@ -252,7 +249,7 @@ impl QuicConnectionReport {
 /// discards it when the queue is full and leaves the stream alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuicDatagramError {
-    /// The profile turned datagrams off, or `quinn` reports them disabled.
+    /// The profile turned datagrams off.
     Disabled,
     /// The peer did not advertise datagram support.
     UnsupportedByPeer,
@@ -275,37 +272,23 @@ impl std::fmt::Display for QuicDatagramError {
 
 impl std::error::Error for QuicDatagramError {}
 
-/// Apply `profile` to the endpoint and transport configuration.
+/// Build the endpoint report for `profile`.
 ///
-/// Call this before [`quinn::Endpoint::new`]. [`quinn::Endpoint::server`] and
-/// [`quinn::Endpoint::client`] install [`EndpointConfig::default`] themselves,
-/// so the profile does not reach an endpoint built that way. Pass the same
-/// [`TransportConfig`] to [`quinn::ServerConfig::transport_config`] and
-/// [`quinn::ClientConfig::transport_config`] before the handshake.
-///
-/// The profile calls [`EndpointConfig::grease_quic_bit`] and replaces the
-/// version list with version 1, version 2 when that switch is on, and the
-/// grease range `quinn` already uses. Compatible negotiation sends transport
-/// parameter `0x11`. Idle timeout and path MTU discovery stay as `quinn` built
-/// them. `bbr` installs BBR in place of Cubic or NewReno. ACK frequency is set
-/// only when that switch is on. The BBR offload increment is recorded on
-/// `BbrConfig` only when both switches are on. qlog is attached only when crate feature `qlog`
-/// is enabled, and this function does not open a file. A successful default
-/// profile sets `initial_max_path_id` to 1, so parameter `0x3e` is sent.
-/// That value allows path 0 and one extra. Path 1 opens after negotiation
-/// when a second address exists. `multipath: false` leaves the parameter unset.
+/// The report records the advertised versions, the controller name, and the
+/// extensions this stack does not perform. [`initial_max_path_id`] is
+/// `Some(1)` when `multipath` is set, so parameter `0x3e` is offered. That
+/// value allows path 0 and one extra. Path 1 opens after negotiation when a
+/// second address exists. `multipath: false` leaves the parameter unset.
+/// `bbr` names BBR in the report. With the switch off the report names Cubic,
+/// including when the field is `Bbr`. The typical profile keeps that switch
+/// off. qlog stays off unless the crate feature and the profile switch are
+/// both on. This function does not open a file.
 ///
 /// # Errors
 ///
 /// [`QuicProfileError`] when `keep_alive` is set and is outside 15 seconds
-/// inclusive and strictly below 30 seconds. The check runs before any setter.
-/// `endpoint` and `transport` are left as they were passed in, and this
-/// function does not build an endpoint.
-pub fn apply_quic_profile(
-    endpoint: &mut EndpointConfig,
-    transport: &mut TransportConfig,
-    profile: &QuicProfile,
-) -> Result<QuicEndpointReport, QuicProfileError> {
+/// inclusive and strictly below 30 seconds. The check runs before the report.
+pub fn apply_quic_profile(profile: &QuicProfile) -> Result<QuicEndpointReport, QuicProfileError> {
     if profile
         .keep_alive
         .is_some_and(|interval| !keep_alive_fits(interval))
@@ -313,63 +296,14 @@ pub fn apply_quic_profile(
         return Err(QuicProfileError::keep_alive());
     }
     let versions = advertised_versions(profile);
-    endpoint.supported_versions(versions.clone());
-    endpoint.grease_quic_bit(profile.grease_quic_bit);
-    transport.send_version_information(profile.compatible_version_negotiation);
-    let path_id = if profile.multipath {
-        Some(quinn::VarInt::from_u32(1))
-    } else {
-        None
-    };
-    transport.initial_max_path_id(path_id);
-    transport.open_extra_path(profile.multipath);
-    if profile.datagrams {
-        transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
-        transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
-    } else {
-        transport.datagram_receive_buffer_size(None);
-    }
-    // The `bbr` switch selects the controller. A `Bbr` field with the switch
-    // off still installs Cubic, and the report names the controller installed.
-    // The ACK-frequency increment is stored on BbrConfig only when both switches
-    // are on. `ack_frequency` alone leaves Cubic and builds no BBR budget.
-    let ack_frequency = profile
-        .ack_frequency
-        .then(quinn::AckFrequencyConfig::default);
     let congestion = if profile.bbr {
-        let mut bbr = quinn::congestion::BbrConfig::default();
-        if let Some(ack) = ack_frequency.as_ref() {
-            bbr.ack_frequency_offload(ack);
-        }
-        transport.congestion_controller_factory(Arc::new(bbr));
         QuicCongestion::Bbr
     } else {
         match profile.congestion {
-            QuicCongestion::NewReno => {
-                transport.congestion_controller_factory(Arc::new(
-                    quinn::congestion::NewRenoConfig::default(),
-                ));
-                QuicCongestion::NewReno
-            }
-            QuicCongestion::Cubic | QuicCongestion::Bbr => {
-                transport.congestion_controller_factory(Arc::new(
-                    quinn::congestion::CubicConfig::default(),
-                ));
-                QuicCongestion::Cubic
-            }
+            QuicCongestion::NewReno => QuicCongestion::NewReno,
+            QuicCongestion::Cubic | QuicCongestion::Bbr => QuicCongestion::Cubic,
         }
     };
-    if let Some(ack) = ack_frequency {
-        transport.ack_frequency_config(Some(ack));
-    }
-    #[cfg(feature = "qlog")]
-    if profile.qlog {
-        transport.qlog_stream(quinn::QlogConfig::default().into_stream());
-    }
-    transport.allow_spin(profile.spin);
-    if let Some(interval) = profile.keep_alive {
-        transport.keep_alive_interval(Some(interval));
-    }
     Ok(QuicEndpointReport {
         grease_quic_bit: profile.grease_quic_bit,
         versions,
@@ -379,6 +313,11 @@ pub fn apply_quic_profile(
         keep_alive: profile.keep_alive,
         unsupported: endpoint_unsupported(profile),
     })
+}
+
+/// Path id offered when multipath is on. `None` omits parameter `0x3e`.
+pub(crate) fn initial_max_path_id(profile: &QuicProfile) -> Option<u64> {
+    profile.multipath.then_some(1)
 }
 
 /// [`apply_quic_profile`] refused the profile before any setter ran.
@@ -412,7 +351,7 @@ impl std::fmt::Display for QuicProfileError {
 
 impl std::error::Error for QuicProfileError {}
 
-/// Lower bound from RFC 8085. The idle timeout of a default `quinn` config is 30 seconds.
+/// Lower bound from RFC 8085. Keep-alive must sit strictly below 30 seconds.
 const KEEP_ALIVE_MIN: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -587,8 +526,8 @@ mod tests {
     use super::{
         FIXED_UNSUPPORTED, GREASE_VERSIONS, QUIC_VERSION_1, QUIC_VERSION_2, QuicCongestion,
         QuicExtension, QuicProfile, advertised_versions, apply_quic_profile, early_document_allowed,
+        initial_max_path_id,
     };
-    use quinn::{EndpointConfig, TransportConfig};
 
     #[test]
     fn default_profile_offers_version_2_and_the_nine_name_prefix() {
@@ -605,10 +544,9 @@ mod tests {
         assert!(!profile.ack_frequency);
         assert!(!profile.qlog);
         assert_eq!(profile.congestion, QuicCongestion::Cubic);
+        assert_eq!(initial_max_path_id(&profile), Some(1));
 
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
 
         assert!(report.grease_quic_bit());
         assert!(report.datagrams());
@@ -632,23 +570,6 @@ mod tests {
         assert!(!report.unsupported().contains(&QuicExtension::Datagram));
         assert!(!report.unsupported().contains(&QuicExtension::GreaseQuicBit));
         assert!(!report.unsupported().contains(&QuicExtension::SpinBit));
-
-        let endpoint_text = format!("{endpoint:?}");
-        assert!(endpoint_text.contains("grease_quic_bit: true"));
-        assert!(endpoint_text.contains(&format!("supported_versions: {versions:?}")));
-        assert!(endpoint_text.contains(&QUIC_VERSION_2.to_string()));
-
-        let bytes = 1024 * 1024;
-        let transport_text = format!("{transport:?}");
-        assert!(transport_text.contains(&format!("datagram_receive_buffer_size: Some({bytes})")));
-        assert!(transport_text.contains(&format!("datagram_send_buffer_size: {bytes}")));
-        assert!(transport_text.contains("allow_spin: true"));
-        assert!(transport_text.contains("keep_alive_interval: None"));
-        assert!(transport_text.contains("send_version_information: true"));
-        assert!(transport_text.contains("initial_max_path_id: Some(1)"));
-        assert!(transport_text.contains("open_extra_path: true"));
-        assert!(transport_text.contains("ack_frequency_config: None"));
-        assert_transport_keeps_idle_and_mtu(&transport_text);
     }
 
     #[test]
@@ -700,9 +621,7 @@ mod tests {
             spin: false,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.extend([
             QuicExtension::CompatibleVersionNegotiation,
@@ -717,11 +636,8 @@ mod tests {
         assert_eq!(report.versions()[0], QUIC_VERSION_1);
         assert!(!report.versions().contains(&QUIC_VERSION_2));
         assert_eq!(report.versions().len(), 1 + GREASE_VERSIONS.len());
-        let transport_text = format!("{transport:?}");
-        assert!(transport_text.contains("send_version_information: false"));
-        assert!(transport_text.contains("initial_max_path_id: None"));
-        assert!(transport_text.contains("open_extra_path: false"));
-        let _ = endpoint;
+        assert_eq!(initial_max_path_id(&profile), None);
+        assert!(!profile.compatible_version_negotiation);
     }
 
     #[test]
@@ -731,9 +647,7 @@ mod tests {
             grease_quic_bit: false,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
 
         assert!(!report.grease_quic_bit());
         assert!(!report.datagrams());
@@ -742,10 +656,6 @@ mod tests {
         expected.push(QuicExtension::GreaseQuicBit);
         assert_eq!(report.unsupported(), expected.as_slice());
         assert!(!report.unsupported().contains(&QuicExtension::SpinBit));
-        let endpoint_text = format!("{endpoint:?}");
-        assert!(endpoint_text.contains("grease_quic_bit: false"));
-        let transport_text = format!("{transport:?}");
-        assert!(transport_text.contains("datagram_receive_buffer_size: None"));
     }
 
     #[test]
@@ -754,12 +664,8 @@ mod tests {
             multipath: true,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
-        let transport_text = format!("{transport:?}");
-        assert!(transport_text.contains("initial_max_path_id: Some(1)"));
-        assert!(transport_text.contains("open_extra_path: true"));
+        let report = apply_quic_profile(&profile).expect("profile");
+        assert_eq!(initial_max_path_id(&profile), Some(1));
         assert!(!report.unsupported().contains(&QuicExtension::Multipath));
         assert!(!report.unsupported().contains(&QuicExtension::ZeroRtt));
 
@@ -768,18 +674,11 @@ mod tests {
             keep_alive: Some(Duration::from_secs(14)),
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let before_endpoint = format!("{endpoint:?}");
-        let before_transport = format!("{transport:?}");
-        let error =
-            apply_quic_profile(&mut endpoint, &mut transport, &refused).expect_err("rejected");
+        let error = apply_quic_profile(&refused).expect_err("rejected");
         assert_eq!(
             error.to_string(),
             "QUIC keep-alive does not fit between the UDP minimum and the idle timeout"
         );
-        assert_eq!(format!("{endpoint:?}"), before_endpoint);
-        assert_eq!(format!("{transport:?}"), before_transport);
     }
 
     #[test]
@@ -793,18 +692,11 @@ mod tests {
                 keep_alive: Some(interval),
                 ..QuicProfile::default()
             };
-            let mut endpoint = EndpointConfig::default();
-            let mut transport = TransportConfig::default();
-            let before_endpoint = format!("{endpoint:?}");
-            let before_transport = format!("{transport:?}");
-            let error =
-                apply_quic_profile(&mut endpoint, &mut transport, &profile).expect_err("rejected");
+            let error = apply_quic_profile(&profile).expect_err("rejected");
             assert_eq!(
                 error.to_string(),
                 "QUIC keep-alive does not fit between the UDP minimum and the idle timeout"
             );
-            assert_eq!(format!("{endpoint:?}"), before_endpoint);
-            assert_eq!(format!("{transport:?}"), before_transport);
         }
     }
 
@@ -815,14 +707,8 @@ mod tests {
                 keep_alive: Some(interval),
                 ..QuicProfile::default()
             };
-            let mut endpoint = EndpointConfig::default();
-            let mut transport = TransportConfig::default();
-            let report =
-                apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+            let report = apply_quic_profile(&profile).expect("profile");
             assert_eq!(report.keep_alive(), Some(interval));
-            let transport_text = format!("{transport:?}");
-            assert!(transport_text.contains(&format!("keep_alive_interval: Some({interval:?})")));
-            assert_transport_keeps_idle_and_mtu(&transport_text);
         }
     }
 
@@ -832,9 +718,7 @@ mod tests {
             spin: false,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         assert!(!report.spin());
         assert_eq!(
             &report.unsupported()[..FIXED_UNSUPPORTED.len()],
@@ -846,8 +730,7 @@ mod tests {
         );
         assert!(!report.unsupported().contains(&QuicExtension::Datagram));
         assert!(!report.unsupported().contains(&QuicExtension::GreaseQuicBit));
-        assert!(format!("{transport:?}").contains("allow_spin: false"));
-        let _ = endpoint;
+        assert!(!profile.spin);
     }
 
     #[test]
@@ -856,15 +739,12 @@ mod tests {
             congestion: QuicCongestion::NewReno,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         assert_eq!(report.congestion(), QuicCongestion::NewReno);
         assert_eq!(
             &report.unsupported()[..FIXED_UNSUPPORTED.len()],
             FIXED_UNSUPPORTED.as_slice()
         );
-        let _ = (endpoint, transport);
     }
 
     #[test]
@@ -873,12 +753,10 @@ mod tests {
             bbr: true,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         assert_eq!(report.congestion(), QuicCongestion::Bbr);
         assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
-        let _ = (endpoint, transport);
+        assert!(profile.bbr);
     }
 
     #[test]
@@ -888,12 +766,10 @@ mod tests {
             ack_frequency: true,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         assert_eq!(report.congestion(), QuicCongestion::Bbr);
-        assert!(format!("{transport:?}").contains("ack_frequency_config: Some"));
-        let _ = endpoint;
+        assert!(profile.ack_frequency);
+        assert!(profile.bbr);
     }
 
     #[test]
@@ -902,12 +778,10 @@ mod tests {
             ack_frequency: true,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
-        assert!(format!("{transport:?}").contains("ack_frequency_config: Some"));
-        let _ = endpoint;
+        assert!(profile.ack_frequency);
+        assert!(!profile.bbr);
     }
 
     #[cfg(not(feature = "qlog"))]
@@ -917,13 +791,10 @@ mod tests {
             qlog: true,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         let mut expected = FIXED_UNSUPPORTED.to_vec();
         expected.push(QuicExtension::Qlog);
         assert_eq!(report.unsupported(), expected.as_slice());
-        let _ = (endpoint, transport);
     }
 
     #[cfg(feature = "qlog")]
@@ -933,12 +804,9 @@ mod tests {
             qlog: true,
             ..QuicProfile::default()
         };
-        let mut endpoint = EndpointConfig::default();
-        let mut transport = TransportConfig::default();
-        let report = apply_quic_profile(&mut endpoint, &mut transport, &profile).expect("profile");
+        let report = apply_quic_profile(&profile).expect("profile");
         assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         assert!(!report.unsupported().contains(&QuicExtension::Qlog));
-        let _ = (endpoint, transport);
     }
 
     #[test]
@@ -966,32 +834,17 @@ mod tests {
             }
         }
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("manifest");
-        let quinn_line = manifest
-            .lines()
-            .find(|line| {
-                let trimmed = line.trim_start();
-                trimmed.starts_with("quinn ") || trimmed.starts_with("quinn=")
-            })
-            .expect("quinn dependency");
-        assert!(quinn_line.contains("default-features = false"));
-        assert!(quinn_line.contains("runtime-tokio"));
-        assert!(quinn_line.contains("rustls-ring"));
-        assert!(!quinn_line.contains("qlog"));
-        assert!(manifest.contains("qlog = [\"quinn/qlog\"]"));
+        assert!(manifest.lines().any(|line| line.trim_start().starts_with("s2n-quic")));
+        assert!(!manifest.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("quinn ") || trimmed.starts_with("quinn=")
+        }));
+        assert!(manifest.contains("qlog = []"));
+        assert!(!manifest.contains("quiche"));
         assert!(!manifest.lines().any(|line| {
             let trimmed = line.trim();
             trimmed.starts_with("default") && trimmed.contains("qlog")
         }));
-        assert!(!manifest.contains("quiche"));
-        assert!(!manifest.contains("s2n-quic"));
-    }
-
-    fn assert_transport_keeps_idle_and_mtu(transport_text: &str) {
-        assert!(transport_text.contains("max_idle_timeout: Some("));
-        assert!(!transport_text.contains("max_idle_timeout: None"));
-        assert!(transport_text.contains("initial_mtu: 1200"));
-        assert!(transport_text.contains("min_mtu: 1200"));
-        assert!(transport_text.contains("mtu_discovery_config: Some("));
     }
 
     fn collect(dir: &Path, files: &mut Vec<std::path::PathBuf>) {

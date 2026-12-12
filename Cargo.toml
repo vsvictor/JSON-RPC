@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/quinn-proto", "vendor/tstrans-srt-sys", "vendor/webrtc-util"]
+exclude = ["vendor/s2n-quic", "vendor/tstrans-srt-sys", "vendor/webrtc-util"]
 members = [
     "json-rpc-plugin",
     "json-rpc",
@@ -31,6 +31,5 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [patch.crates-io]
-quinn-proto = { path = "vendor/quinn-proto" }
 tstrans-srt-sys = { path = "vendor/tstrans-srt-sys" }
 webrtc-util = { path = "vendor/webrtc-util" }

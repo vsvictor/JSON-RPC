@@ -1,7 +1,7 @@
 //! Phase 5 transport contract: raw QUIC streams and the HTTP/1 stream split.
 
 use std::{
-    net::{SocketAddr, UdpSocket},
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -21,7 +21,6 @@ use json_rpc_quic::{
     apply_quic_profile, serve,
 };
 use json_rpc_tcp::serve_http1;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -38,7 +37,7 @@ fn offer_stream() -> DialectPreference {
     DialectPreference::Offer { dialects, features }
 }
 
-fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
+fn endpoints() -> (json_rpc_quic::Endpoint, json_rpc_quic::Endpoint) {
     let (server, client, _report) = endpoints_with(&QuicProfile::default());
     (server, client)
 }
@@ -46,8 +45,8 @@ fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
 fn endpoints_with(
     profile: &QuicProfile,
 ) -> (
-    quinn::Endpoint,
-    quinn::Endpoint,
+    json_rpc_quic::Endpoint,
+    json_rpc_quic::Endpoint,
     json_rpc_quic::QuicEndpointReport,
 ) {
     endpoints_pair(profile, profile, false)
@@ -58,8 +57,8 @@ fn endpoints_pair(
     client_profile: &QuicProfile,
     early_data: bool,
 ) -> (
-    quinn::Endpoint,
-    quinn::Endpoint,
+    json_rpc_quic::Endpoint,
+    json_rpc_quic::Endpoint,
     json_rpc_quic::QuicEndpointReport,
 ) {
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -75,7 +74,7 @@ fn bind_server(
     key_der: &[u8],
     profile: &QuicProfile,
     early_data: bool,
-) -> (quinn::Endpoint, json_rpc_quic::QuicEndpointReport) {
+) -> (json_rpc_quic::Endpoint, json_rpc_quic::QuicEndpointReport) {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.to_vec().into());
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -89,17 +88,13 @@ fn bind_server(
     if early_data {
         tls.max_early_data_size = u32::MAX;
     }
-    let mut server_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    let report =
-        apply_quic_profile(&mut server_endpoint, &mut transport, profile).expect("quic profile");
-    let transport = Arc::new(transport);
-    let mut server_config =
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-    server_config.transport_config(Arc::clone(&transport));
-    let runtime = quinn::default_runtime().expect("tokio runtime");
-    let server =
-        quinn::Endpoint::new(server_endpoint, Some(server_config), udp_socket(), runtime).unwrap();
+    let report = apply_quic_profile(profile).expect("quic profile");
+    let server = json_rpc_quic::quic_server_from_tls(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        tls,
+        profile,
+    )
+    .expect("server");
     (server, report)
 }
 
@@ -107,7 +102,7 @@ fn bind_client(
     cert: rustls::pki_types::CertificateDer<'static>,
     profile: &QuicProfile,
     early_data: bool,
-) -> quinn::Endpoint {
+) -> json_rpc_quic::Endpoint {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -121,16 +116,9 @@ fn bind_client(
     if early_data {
         tls.enable_early_data = true;
     }
-    let mut client_endpoint = quinn::EndpointConfig::default();
-    let mut transport = quinn::TransportConfig::default();
-    apply_quic_profile(&mut client_endpoint, &mut transport, profile).expect("quic profile");
-    let mut client_config =
-        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    client_config.transport_config(Arc::new(transport));
-    let runtime = quinn::default_runtime().expect("tokio runtime");
-    let mut client = quinn::Endpoint::new(client_endpoint, None, udp_socket(), runtime).unwrap();
-    client.set_default_client_config(client_config);
-    client
+    json_rpc_quic::quic_client_from_tls(tls, profile)
+        .expect("client")
+        .0
 }
 
 fn nine_names() -> [QuicExtension; 9] {
@@ -145,12 +133,6 @@ fn nine_names() -> [QuicExtension; 9] {
         QuicExtension::ProxyIp,
         QuicExtension::MultiplexScheme,
     ]
-}
-
-fn udp_socket() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_nonblocking(true).unwrap();
-    socket
 }
 
 fn stream_server() -> RpcServer {
@@ -171,7 +153,7 @@ fn echo_only_server() -> RpcServer {
 }
 
 async fn connect_client(
-    endpoint: quinn::Endpoint,
+    endpoint: json_rpc_quic::Endpoint,
     address: SocketAddr,
     config: RpcClientConfig,
 ) -> RpcClient<QuicClientTransport> {

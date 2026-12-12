@@ -20,26 +20,26 @@ use crate::http_json::{request_is_stream, take_lines};
 
 const PING_PATH: &str = "/.well-known/json-rpc/ping";
 
-type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3Sender = h3::client::SendRequest<crate::h3_engine::OpenStreams, Bytes>;
 
 /// One HTTP/3 connection built on a caller-supplied Quinn endpoint.
 pub struct Http3ClientTransport {
     sender: Mutex<H3Sender>,
     driver: tokio::task::JoinHandle<h3::error::ConnectionError>,
     server_name: String,
-    _endpoint: quinn::Endpoint,
-    _connection: quinn::Connection,
+    _endpoint: crate::engine::Endpoint,
+    _connection: crate::engine::Connection,
 }
 
 impl Http3ClientTransport {
     /// Open one HTTP/3 connection. `endpoint` uses ALPN [`crate::H3_ALPN`] and
-    /// was built with [`crate::apply_quic_profile`] and [`quinn::Endpoint::new`].
+    /// was built with [`crate::apply_quic_profile`] and [`crate::engine::Endpoint::new`].
     ///
     /// # Errors
     ///
     /// Returns the QUIC handshake error or the HTTP/3 session error.
     pub async fn connect(
-        endpoint: &quinn::Endpoint,
+        endpoint: &crate::engine::Endpoint,
         address: SocketAddr,
         server_name: &str,
     ) -> Result<Self, TransportError> {
@@ -50,7 +50,7 @@ impl Http3ClientTransport {
             .await
             .map_err(failed)?;
         let (mut driver, sender) = h3::client::builder()
-            .build::<_, _, Bytes>(h3_quinn::Connection::new(connection.clone()))
+            .build::<_, _, Bytes>(crate::h3_engine::Connection::new(connection.clone()))
             .await
             .map_err(failed)?;
         let driver = tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
@@ -182,7 +182,7 @@ impl Http3ClientTransport {
         method: Method,
         path: &str,
         message: Bytes,
-    ) -> Result<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>, TransportError> {
+    ) -> Result<h3::client::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>, TransportError> {
         let request = Request::builder()
             .method(method)
             .uri(request_uri(&self.server_name, path))
@@ -202,7 +202,7 @@ impl Http3ClientTransport {
 }
 
 async fn push_lines(
-    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut h3::client::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
     tx: tokio::sync::mpsc::Sender<Result<Bytes, TransportError>>,
 ) -> Result<(), TransportError> {
     let response = stream.recv_response().await.map_err(failed)?;
@@ -260,7 +260,7 @@ async fn forward_lines(
 }
 
 async fn drain_stream(
-    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut h3::client::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
 ) -> Result<(), TransportError> {
     loop {
         match stream.recv_data().await {
@@ -278,7 +278,7 @@ impl Drop for Http3ClientTransport {
 }
 
 async fn read_limited(
-    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut h3::client::RequestStream<crate::h3_engine::BidiStream<Bytes>, Bytes>,
 ) -> Result<Bytes, TransportError> {
     let mut out = Vec::new();
     loop {
