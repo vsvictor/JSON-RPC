@@ -61,7 +61,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/tests/brokers.rs",
-        "c661709f2e77cdb6ff1b7edb5e1c33945e94c40aa2713646ae1c95c048f66183",
+        "3e7e6578c340084a96105698a07b869b6266d372aafe4a8911a050e5d1dc11d0",
     ),
     (
         "json-rpc/tests/broker_image_pins.rs",
