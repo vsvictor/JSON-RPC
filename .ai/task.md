@@ -10,21 +10,11 @@
 
 ## Крок 4. Один рушій замість Quinn
 
-Відкрито. Кодер бере цей пункт знову.
+Відкрито. Кодер бере цей пункт.
 
-Повтор. Попередній прогін зупинився на продукті `f52e36b363aa7ee7eea273015ff2bad2401ab000`. Нового номера немає. Кодер починає з падінь нижче.
+Повернення. Продукт `322d9db6e77cf32f565caa53d2b1e089c128ce02`, батько `0b27f4ea7cbe40731dea289311ee054f6a9e035f`. Рев’ю [NEEDS REFACTORING], 9/10. Блокерів і major немає. Попередні падіння закриті: джерело датаграми path 1, ключ Retry `0x6b3343cf`, список сервера при `version_2: false`, замок fuzz без `quinn`. Три свідки зелені. `path_one_smaller_rtt_carries_the_next_document`: 1 passed, 30 filtered out, 0.15s. `explicit_v2_start_and_v2_ticket_use_version_2_and_709a50c4_gets_negotiation`: 1 passed, 30 filtered out, 0.01s. `default_profile_offers_version_2_and_the_nine_name_prefix`: 1 passed, 30 filtered out, 0.00s. Парні `0 passed` не рахуються. `python3 tools/check-architecture.py` завершився кодом 0. Журнали лишились `8b47fa5893c01ace815d74573984620c6974ba064223aa27ddb1d6de10bbf9a9` і `b07e42fef070288124b0c7a58177f3edcfb4eeed3559078065913ce8f7ad2af0`.
 
-Повернення. Продукт `f52e36b363aa7ee7eea273015ff2bad2401ab000`, батько `7c508f0962ad5393725cbb3fd7c9f367842f8596`. Рев’ю [REJECTED], 4/10. Каталог `vendor/quinn-proto` відсутній. Кореневий `Cargo.lock` пакета `json-rpc-quic` залежить від `s2n-quic`. Три свідки зелені й пункт не закривають. `path_one_smaller_rtt_carries_the_next_document`: 1 passed, 30 filtered out, 0.14s. `explicit_v2_start_and_v2_ticket_use_version_2_and_709a50c4_gets_negotiation`: 1 passed, 30 filtered out, 0.01s. `default_profile_offers_version_2_and_the_nine_name_prefix`: 1 passed, 30 filtered out, 0.00s. Парні `0 passed` не рахуються. `python3 tools/check-architecture.py` завершився кодом 0. Журнали лишились `8b47fa5893c01ace815d74573984620c6974ba064223aa27ddb1d6de10bbf9a9` і `b07e42fef070288124b0c7a58177f3edcfb4eeed3559078065913ce8f7ad2af0`.
-
-Падіння, яке лишилось. Перший свідок біндить два сокети, звіряє їхні IP і закриває їх до `connect`. Клієнт стоїть на `0.0.0.0:0`. `set_send_path_source(false)` змушує `encode_local_address` повернути 0, тож ядро лишає джерело сокета бінду. `record_sent` пише `path().local_address()`. Зелений лог є адресою handle, а не джерелом датаграми path 1. Свідок читає адресу відправника датаграми path 1 на сокеті сервера. Ця адреса є IP другого локального сокета. Відмова бінду другої адреси не замінюється біндом на адресу path 0.
-
-Ключ і nonce Retry для пакета `0x6b3343cf` — RFC 9369 §3.3.3: `8fb4b01b56ac48e260fbcbcead7ccc92` і `d86969bc2d7c6d9990efb04a`. Захищений пакет A.4 збігається з додатком RFC 9369. Версія 1 лишає ключ `be0c690b9f66575a1d766b54e368c84e` і nonce `461599d35d632bf2239825bb` (RFC 9001 §5.8). Вибір іде за версією пакета. Зараз обидва файли Retry тримають лише октети RFC 9001.
-
-Сервер із `version_2: false` прибирає `0x6b3343cf` зі свого списку, і Initial із цим кодом не приймається. Константа `SUPPORTED_VERSIONS` зараз тримає `0x00000001` і `0x6b3343cf` разом. `with_offers_v2` міняє лише перший політ клієнта. Коментар поля `version_2` уже каже, що `false` прибирає код зі списку.
-
-`json-rpc-server/fuzz/Cargo.lock` переписується в тому самому коміті. Пакет `json-rpc-quic` там не залежить від `quinn` і `h3-quinn`. Пакета `quinn-proto` без `source` немає.
-
-Звіт називає те, що рушій поставив. Типовий контролер лишається Cubic, `bbr: false` і `ack_frequency: false`. Прапорець `bbr: true` не називає BBR, доки рушій лишає Cubic. Версія у звіті з’єднання є версією дроту. Сумісний старт із v1 не отримує звіт `0x6b3343cf` лише через прапорець профілю.
+Лишилось. У `json-rpc-quic/src/profile.rs` тести `bbr_true_names_bbr_in_the_report` і `new_reno_is_read_from_the_report` тримають `report.congestion() == QuicCongestion::Cubic`. Імена кажуть BBR і NewReno. Імена називають Cubic. Твердження Cubic лишається. Дайджест `profile.rs` оновлюється в lock-06, lock-07, lock-08, lock-09 і lock-10.
 
 Єдиний QUIC-рушій після коміту живе в цьому дереві і шле байти кроків 2 і 3. Лінія рушія — `s2n-quic`: Rust, без C і без FFI. Публічний крейт 1.92.0 без цих байтів рядком залежності пункт не закриває. Окрема реалізація QUIC з нуля поруч із цією лінією не з’являється. `quiche` не додається. Quinn у цьому рушії не лишається і за фічею не ховається. Другого рушія поруч немає. Байти, яких немає в публічному `s2n-quic` 1.92.0, лежать у `json-rpc-quic`, або в одному новому крейті робочого простору, від якого залежить лише `json-rpc-quic`, або у вендорі цього дерева, який замінює `vendor/quinn-proto` і копією Quinn не є. Якщо з’являється один новий крейт, `tools/check-architecture.py` оновлює дозволені ребра в тому самому коміті. Кількість крейтів умовою проходження не є. `json-rpc`, `json-rpc-runtime`, `json-rpc-websockets`, `json-rpc-cli` і `json-rpc-ffi` прямої залежності на `s2n-quic`, `quiche` і `quinn` не беруть.
 
@@ -54,7 +44,7 @@ Quinn зникає в тому самому коміті, у якому три �
 
 У `.ai/result.md` кодер пише список файлів і вивід свідка і на цьому зупиняється. Коміт продукту робить, коли файли змінились. `.ai/result.md` у коміт не входить. Рев’ювер дописує вердикт після списку і список не стирає.
 
-Виконаний, коли в дереві один QUIC-рушій, Quinn відсутній, три названі команди зелені на байтах кроків 2 і 3, `tools/check-architecture.py` завершується кодом 0, а клітинки чисті від заборонених слів.
+Виконаний, коли в дереві один QUIC-рушій, Quinn відсутній, три названі команди зелені на байтах кроків 2 і 3, імена тестів звіту називають Cubic, `tools/check-architecture.py` завершується кодом 0, а клітинки чисті від заборонених слів.
 
 ## Крок 3. Перший Initial версії 2 і provisional codepoint
 
