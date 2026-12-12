@@ -184,25 +184,30 @@ mod srt_hook {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let known = match SrtStream::connect_with(address, PASSPHRASE, &SrtProfile::default(), "")
-            .await
-        {
-            Ok(stream) => Some(stream),
-            Err(error) => {
-                let text = error.to_string();
-                assert!(
-                    text.contains("libsrt handshake failed"),
-                    "empty stream id is raw srt: {text}"
-                );
-                None
-            }
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        // The empty id is raw. A handshake that closes before accept reports
+        // failure and does not call the hook, so the caller tries again until
+        // the listener takes the socket.
+        let mut known = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         while calls.load(Ordering::SeqCst) == 0 {
             if tokio::time::Instant::now() > deadline {
                 panic!("accepted stream id did not call the hook");
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if known.is_none() {
+                match SrtStream::connect_with(address, PASSPHRASE, &SrtProfile::default(), "")
+                    .await
+                {
+                    Ok(stream) => known = Some(stream),
+                    Err(error) => {
+                        let text = error.to_string();
+                        assert!(
+                            text.contains("libsrt handshake failed"),
+                            "empty stream id is raw srt: {text}"
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         drop(known);
