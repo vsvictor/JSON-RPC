@@ -10,7 +10,9 @@
 
 ## Крок 4. Один рушій замість Quinn
 
-Відкрито. Кодер бере цей пункт.
+Відкрито. Кодер бере цей пункт знову.
+
+Повтор. Попередній прогін зупинився на продукті `f52e36b363aa7ee7eea273015ff2bad2401ab000`. Нового номера немає. Кодер починає з падінь нижче.
 
 Повернення. Продукт `f52e36b363aa7ee7eea273015ff2bad2401ab000`, батько `7c508f0962ad5393725cbb3fd7c9f367842f8596`. Рев’ю [REJECTED], 4/10. Каталог `vendor/quinn-proto` відсутній. Кореневий `Cargo.lock` пакета `json-rpc-quic` залежить від `s2n-quic`. Три свідки зелені й пункт не закривають. `path_one_smaller_rtt_carries_the_next_document`: 1 passed, 30 filtered out, 0.14s. `explicit_v2_start_and_v2_ticket_use_version_2_and_709a50c4_gets_negotiation`: 1 passed, 30 filtered out, 0.01s. `default_profile_offers_version_2_and_the_nine_name_prefix`: 1 passed, 30 filtered out, 0.00s. Парні `0 passed` не рахуються. `python3 tools/check-architecture.py` завершився кодом 0. Журнали лишились `8b47fa5893c01ace815d74573984620c6974ba064223aa27ddb1d6de10bbf9a9` і `b07e42fef070288124b0c7a58177f3edcfb4eeed3559078065913ce8f7ad2af0`.
 
