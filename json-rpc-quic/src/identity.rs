@@ -11,7 +11,9 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::QUIC_ALPN;
-use crate::profile::{QuicProfile, apply_quic_profile};
+use crate::profile::{
+    QuicCongestion, QuicProfile, apply_quic_profile, bbr_endpoint, cubic_endpoint,
+};
 
 /// Owned QUIC certificate chain and private key.
 pub struct QuicIdentity {
@@ -199,23 +201,46 @@ fn start_server(
     tls: rustls::ServerConfig,
     profile: QuicProfile,
 ) -> Result<crate::engine::Endpoint, QuicPemError> {
-    apply_quic_profile(&profile).map_err(|error| QuicPemError::new(error.to_string()))?;
+    let report = apply_quic_profile(&profile).map_err(|error| QuicPemError::new(error.to_string()))?;
     s2n_quic::path_witness::set_server_offers_v2(profile.version_2);
     let builder = s2n_quic::Server::builder()
         .with_tls(s2n_quic::provider::tls::rustls::Server::from(tls))
         .map_err(|error| QuicPemError::new(error.to_string()))?
         .with_io(addr)
         .map_err(|error| QuicPemError::new(error.to_string()))?;
-    let server = if profile.datagrams {
-        builder
-            .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
-            .map_err(|error| QuicPemError::new(error.to_string()))?
-            .start()
-            .map_err(|error| QuicPemError::new(error.to_string()))?
-    } else {
-        builder
-            .start()
-            .map_err(|error| QuicPemError::new(error.to_string()))?
+    let server = match report.congestion() {
+        QuicCongestion::Bbr => {
+            let builder = builder
+                .with_congestion_controller(bbr_endpoint())
+                .map_err(|error| QuicPemError::new(error.to_string()))?;
+            if profile.datagrams {
+                builder
+                    .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            } else {
+                builder
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            }
+        }
+        QuicCongestion::Cubic | QuicCongestion::NewReno => {
+            let builder = builder
+                .with_congestion_controller(cubic_endpoint())
+                .map_err(|error| QuicPemError::new(error.to_string()))?;
+            if profile.datagrams {
+                builder
+                    .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            } else {
+                builder
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            }
+        }
     };
     Ok(crate::engine::Endpoint::server(server, profile))
 }

@@ -13,7 +13,10 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::identity::QuicPemError;
-use crate::profile::{QuicEndpointReport, QuicProfile, apply_quic_profile};
+use crate::profile::{
+    QuicCongestion, QuicEndpointReport, QuicProfile, apply_quic_profile, bbr_endpoint,
+    cubic_endpoint,
+};
 
 /// Accepted CA certificates for one QUIC client.
 ///
@@ -211,16 +214,39 @@ pub fn quic_client_from_tls(
         .map_err(|error| QuicPemError::new(error.to_string()))?
         .with_io((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(|error| QuicPemError::new(error.to_string()))?;
-    let client = if profile.datagrams {
-        builder
-            .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
-            .map_err(|error| QuicPemError::new(error.to_string()))?
-            .start()
-            .map_err(|error| QuicPemError::new(error.to_string()))?
-    } else {
-        builder
-            .start()
-            .map_err(|error| QuicPemError::new(error.to_string()))?
+    let client = match report.congestion() {
+        QuicCongestion::Bbr => {
+            let builder = builder
+                .with_congestion_controller(bbr_endpoint())
+                .map_err(|error| QuicPemError::new(error.to_string()))?;
+            if profile.datagrams {
+                builder
+                    .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            } else {
+                builder
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            }
+        }
+        QuicCongestion::Cubic | QuicCongestion::NewReno => {
+            let builder = builder
+                .with_congestion_controller(cubic_endpoint())
+                .map_err(|error| QuicPemError::new(error.to_string()))?;
+            if profile.datagrams {
+                builder
+                    .with_datagram(s2n_quic::provider::datagram::default::Endpoint::default())
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            } else {
+                builder
+                    .start()
+                    .map_err(|error| QuicPemError::new(error.to_string()))?
+            }
+        }
     };
     Ok((
         crate::engine::Endpoint::client(client, profile.clone()),

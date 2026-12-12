@@ -9,15 +9,15 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "ee0de387688b6332ad1b3c0cdaf2454b4f9edc8f41738ccd2e8b08c22fb36288",
+        "108fe90b4c23d045ebf83b0e0815043d11b118edd73c38e0dfa9dba3bfc9b434",
     ),
     (
         "json-rpc-quic/src/client_trust.rs",
-        "a7d6287528ec788ac98639a99471a8f6b19adc90a315a8e2c4d3356f06fba351",
+        "47a6924730e5269bba8401e763e0f6cac054a5799850c6b9e39257772754afdc",
     ),
     (
         "json-rpc-quic/src/identity.rs",
-        "c6c206dfa47178c557b5af8fbc10d8d6dbaafe1e69ee937847d9944479038b74",
+        "108b10d28d0439698c82a90b231889c81477a589c51989a19b66cdf15ef952d6",
     ),
     (
         "json-rpc-quic/src/client/transports/quic.rs",

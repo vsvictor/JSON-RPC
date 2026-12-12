@@ -76,15 +76,17 @@ pub enum QuicExtension {
 
 /// Congestion controller named on the report.
 ///
-/// The engine installs Cubic, so the report names Cubic.
-/// The profile field still stores Cubic, NewReno, or Bbr.
+/// `bbr: true` installs BBR and the report names [`Self::Bbr`].
+/// The typical profile and `bbr: false` install Cubic and the report names
+/// [`Self::Cubic`]. The profile field still stores Cubic, NewReno, or Bbr.
+/// NewReno is not installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuicCongestion {
     /// RFC 9438. The typical controller.
     Cubic,
-    /// RFC 9002 NewReno example.
+    /// RFC 9002 NewReno example. The engine does not install this controller.
     NewReno,
-    /// Stored on the profile. The report names Cubic while the engine installs Cubic.
+    /// Draft BBR controller installed when [`QuicProfile::bbr`] is set.
     Bbr,
 }
 
@@ -95,7 +97,7 @@ pub struct QuicProfile {
     pub datagrams: bool,
     /// RFC 9287 grease of the reserved bit.
     pub grease_quic_bit: bool,
-    /// Stored on the profile. The report names Cubic. The engine installs Cubic.
+    /// Stored on the profile. The engine installs Cubic unless `bbr` is set.
     pub congestion: QuicCongestion,
     /// RFC 9312 spin bit.
     pub spin: bool,
@@ -114,8 +116,7 @@ pub struct QuicProfile {
     /// Path 1 opens after negotiation when a second address exists.
     /// `false` omits the parameter.
     pub multipath: bool,
-    /// BBR. The engine installs Cubic, so the report names Cubic while this is set.
-    /// The typical profile keeps this off.
+    /// `true` installs BBR and the report names BBR. The typical profile keeps this off.
     pub bbr: bool,
     /// ACK frequency extension. The typical profile keeps this off.
     pub ack_frequency: bool,
@@ -280,9 +281,10 @@ impl std::error::Error for QuicDatagramError {}
 /// `Some(1)` when `multipath` is set, so parameter `0x3e` is offered. That
 /// value allows path 0 and one extra. Path 1 opens after negotiation when a
 /// second address exists. `multipath: false` leaves the parameter unset.
-/// The report names Cubic. The engine installs Cubic, so `bbr: true` does not
-/// name BBR. qlog stays off unless the crate feature and the profile switch are
-/// both on. This function does not open a file.
+/// `bbr: true` names BBR. The typical profile and `bbr: false` name Cubic.
+/// NewReno on the profile field still names Cubic. qlog stays off unless the
+/// crate feature and the profile switch are both on. This function does not
+/// open a file.
 ///
 /// # Errors
 ///
@@ -296,7 +298,7 @@ pub fn apply_quic_profile(profile: &QuicProfile) -> Result<QuicEndpointReport, Q
         return Err(QuicProfileError::keep_alive());
     }
     let versions = advertised_versions(profile);
-    let congestion = QuicCongestion::Cubic;
+    let congestion = installed_congestion(profile);
     Ok(QuicEndpointReport {
         grease_quic_bit: profile.grease_quic_bit,
         versions,
@@ -306,6 +308,28 @@ pub fn apply_quic_profile(profile: &QuicProfile) -> Result<QuicEndpointReport, Q
         keep_alive: profile.keep_alive,
         unsupported: endpoint_unsupported(profile),
     })
+}
+
+/// Controller the report names for `profile`.
+///
+/// `bbr: true` names BBR. Every other profile names Cubic, including NewReno
+/// stored on [`QuicProfile::congestion`].
+pub(crate) fn installed_congestion(profile: &QuicProfile) -> QuicCongestion {
+    if profile.bbr {
+        QuicCongestion::Bbr
+    } else {
+        QuicCongestion::Cubic
+    }
+}
+
+/// BBR endpoint passed to the engine when [`installed_congestion`] is BBR.
+pub(crate) fn bbr_endpoint() -> s2n_quic::provider::congestion_controller::Bbr {
+    s2n_quic::provider::congestion_controller::Bbr::default()
+}
+
+/// Cubic endpoint passed to the engine when [`installed_congestion`] is Cubic.
+pub(crate) fn cubic_endpoint() -> s2n_quic::provider::congestion_controller::Cubic {
+    s2n_quic::provider::congestion_controller::Cubic::default()
 }
 
 /// Path id offered when multipath is on. `None` omits parameter `0x3e`.
@@ -742,15 +766,64 @@ mod tests {
     }
 
     #[test]
-    fn bbr_true_names_cubic_in_the_report() {
+    fn bbr_true_names_bbr_in_the_report() {
         let profile = QuicProfile {
             bbr: true,
             ..QuicProfile::default()
         };
         let report = apply_quic_profile(&profile).expect("profile");
-        assert_eq!(report.congestion(), QuicCongestion::Cubic);
+        assert_eq!(report.congestion(), QuicCongestion::Bbr);
         assert_eq!(report.unsupported(), FIXED_UNSUPPORTED.as_slice());
         assert!(profile.bbr);
+    }
+
+    #[test]
+    fn bbr_true_installs_bbr_and_false_keeps_cubic() {
+        let on = QuicProfile {
+            bbr: true,
+            ..QuicProfile::default()
+        };
+        let off = QuicProfile {
+            bbr: false,
+            ..QuicProfile::default()
+        };
+        let typical = QuicProfile::default();
+        assert!(!typical.bbr);
+        assert_eq!(
+            apply_quic_profile(&on).expect("profile").congestion(),
+            QuicCongestion::Bbr
+        );
+        assert_eq!(
+            apply_quic_profile(&off).expect("profile").congestion(),
+            QuicCongestion::Cubic
+        );
+        assert_eq!(
+            apply_quic_profile(&typical).expect("profile").congestion(),
+            QuicCongestion::Cubic
+        );
+        let bbr_name = std::any::type_name_of_val(&super::bbr_endpoint());
+        let cubic_name = std::any::type_name_of_val(&super::cubic_endpoint());
+        assert!(
+            bbr_name.contains("recovery::bbr::Endpoint"),
+            "{bbr_name}"
+        );
+        assert!(
+            cubic_name.contains("recovery::cubic::Endpoint"),
+            "{cubic_name}"
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for relative in ["src/client_trust.rs", "src/identity.rs"] {
+            let source = std::fs::read_to_string(root.join(relative)).expect(relative);
+            assert!(
+                source.contains("with_congestion_controller(bbr_endpoint())"),
+                "{relative}"
+            );
+            assert!(
+                source.contains("with_congestion_controller(cubic_endpoint())"),
+                "{relative}"
+            );
+        }
+        println!("witness bbr true installs Bbr; false and typical keep Cubic");
     }
 
     #[test]
@@ -761,7 +834,7 @@ mod tests {
             ..QuicProfile::default()
         };
         let report = apply_quic_profile(&profile).expect("profile");
-        assert_eq!(report.congestion(), QuicCongestion::Cubic);
+        assert_eq!(report.congestion(), QuicCongestion::Bbr);
         assert!(profile.ack_frequency);
         assert!(profile.bbr);
     }

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED = "ce817f98eee1fdb501d594ac5d5941aca2b0f6a5cf544d31309fb56acd3c4b4e"
+EXPECTED = "23a0079e8e10002cb19d982252e971236e2f215b6cd363e77da849a237097242"
 
 
 def main():
