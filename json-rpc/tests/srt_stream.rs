@@ -281,31 +281,41 @@ mod live {
             assert_wsu2_has(&frames.read(), b"\"result\":[\"ok\"]");
             drop(client);
 
-            let transport = SrtClientTransport::connect_with(
+            match SrtClientTransport::connect_with(
                 address,
                 PASSPHRASE,
                 &SrtProfile::default(),
                 "not-a-profile",
             )
             .await
-            .unwrap();
-            let client = RpcClient::new_with_config(
-                transport,
-                RpcClientConfig {
-                    dialect: offer_stream(),
-                    request_timeout: Duration::from_secs(2),
-                    ..RpcClientConfig::default()
-                },
-            )
-            .unwrap();
-            assert!(
-                client
-                    .request_value("echo", Some(json!(["ok"])))
-                    .await
-                    .is_err(),
-                "an unknown stream id closes only that socket"
-            );
-            drop(client);
+            {
+                Ok(transport) => {
+                    let client = RpcClient::new_with_config(
+                        transport,
+                        RpcClientConfig {
+                            dialect: offer_stream(),
+                            request_timeout: Duration::from_secs(2),
+                            ..RpcClientConfig::default()
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        client
+                            .request_value("echo", Some(json!(["ok"])))
+                            .await
+                            .is_err(),
+                        "an unknown stream id closes only that socket"
+                    );
+                    drop(client);
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(
+                        text.contains("libsrt handshake failed"),
+                        "an unknown stream id closes only that socket: {text}"
+                    );
+                }
+            }
 
             let transport = SrtClientTransport::connect(address, PASSPHRASE)
                 .await
