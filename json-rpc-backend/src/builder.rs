@@ -1444,6 +1444,11 @@ export GREETING_TEXT=\"hello\"
 
     #[tokio::test]
     async fn srt_without_the_feature_fails_before_install() {
+        // Runtime `default` links libsrt. The refusal applies only when that
+        // link is absent: install must not run.
+        let Some(reason) = json_rpc_runtime::srt_unavailable() else {
+            return;
+        };
         let files = TempPem::generate();
         let flag = Arc::new(AtomicBool::new(false));
         let error = BackendBuilder::new()
@@ -1459,6 +1464,7 @@ export GREETING_TEXT=\"hello\"
             .unwrap_err();
         let text = error.to_string();
         assert!(text.contains("libsrt"), "{text}");
+        assert!(text.contains(&reason), "{text}");
         assert!(!flag.load(Ordering::Relaxed));
     }
 
