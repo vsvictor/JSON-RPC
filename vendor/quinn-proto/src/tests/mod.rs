@@ -6621,11 +6621,9 @@ fn leave_with(
 fn path_one_smaller_rtt_carries_the_next_document() {
     let _guard = subscribe();
     let sock_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("path 0 socket");
-    // 127.0.0.2 is a second loopback on some hosts. This host keeps one
-    // loopback address, so the second socket is another port on it.
-    let sock_b = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
-        .or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-        .expect("path 1 socket");
+    let path0_ip = sock_a.local_addr().unwrap().ip();
+    // A failed bind of 127.0.0.2 is not replaced by another socket on path 0.
+    let sock_b = bind_path_one(path0_ip);
     sock_a
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
@@ -6634,6 +6632,7 @@ fn path_one_smaller_rtt_carries_the_next_document() {
         .unwrap();
     let path0_addr = sock_a.local_addr().unwrap();
     let path1_addr = sock_b.local_addr().unwrap();
+    assert_ne!(path0_addr.ip(), path1_addr.ip());
     sock_a.send_to(&[0x7e], path1_addr).unwrap();
     let mut poke = [0u8; 1];
     let (_, from) = sock_b.recv_from(&mut poke).unwrap();
@@ -6655,6 +6654,18 @@ fn path_one_smaller_rtt_carries_the_next_document() {
         .server_conn_mut(server_ch)
         .open_path(1, opened)
         .is_err());
+    assert!(pair.client_conn_mut(client_ch).local_ip().is_none());
+    // The caller address is already stored. Path 1 stays shut until a path-0
+    // datagram teaches the socket address there is something to exclude.
+    pair.client_conn_mut(client_ch).set_open_extra_path(true);
+    for _ in 0..4 {
+        let mut buf = Vec::new();
+        let _ = pair.client_conn_mut(client_ch).poll_transmit(opened, 1, &mut buf);
+    }
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+    assert!(pair.client_conn_mut(client_ch).path_remote(1).is_none());
+    assert!(!pair.client_conn_mut(client_ch).scanned_host());
+    pair.client_conn_mut(client_ch).set_open_extra_path(false);
 
     let t0 = pair.time;
     pair.client_conn_mut(client_ch).ping();
@@ -6699,9 +6710,31 @@ fn path_one_smaller_rtt_carries_the_next_document() {
     assert!(!server_pkts.is_empty(), "server sent no acknowledgement");
     let t1 = t0 + Duration::from_millis(40);
     for pkt in &server_pkts {
-        pair.client_conn_mut(client_ch)
-            .handle_test_datagram(t1, path0_remote, pkt);
+        pair.client_conn_mut(client_ch).handle_test_datagram_on(
+            t1,
+            path0_remote,
+            Some(path0_addr.ip()),
+            pkt,
+        );
     }
+    assert_eq!(
+        pair.client_conn_mut(client_ch).local_ip(),
+        Some(path0_addr.ip())
+    );
+    // The caller address equal to path 0 is refused, and the interface list
+    // is not read.
+    pair.client_conn_mut(client_ch)
+        .set_path_one_local(SocketAddr::new(path0_addr.ip(), 0));
+    pair.client_conn_mut(client_ch).set_open_extra_path(true);
+    for _ in 0..4 {
+        let mut buf = Vec::new();
+        let _ = pair.client_conn_mut(client_ch).poll_transmit(t1, 1, &mut buf);
+    }
+    assert!(!pair.client_conn_mut(client_ch).path_validated(1));
+    assert!(pair.client_conn_mut(client_ch).path_remote(1).is_none());
+    assert!(!pair.client_conn_mut(client_ch).scanned_host());
+    pair.client_conn_mut(client_ch).set_path_one_local(path1_addr);
+    pair.client_conn_mut(client_ch).set_open_extra_path(false);
     let path0_rtt = pair
         .client_conn_mut(client_ch)
         .path_last_rtt(0)
@@ -6819,7 +6852,29 @@ fn path_one_smaller_rtt_carries_the_next_document() {
     assert_ne!(src, Some(path1_addr.ip()));
     assert_eq!(pair.client_conn_mut(client_ch).primary_path_remote(), path0_remote);
 
-    let (mut quiet, quiet_client, _) = multipath_pair();
+    let (mut scan, scan_client, scan_server) = multipath_pair();
+    teach_path0_local(&mut scan, scan_client, scan_server, path0_addr.ip());
+    scan.client_conn_mut(scan_client).clear_path_one_local();
+    scan.client_conn_mut(scan_client).set_open_extra_path(true);
+    let scan_now = scan.time;
+    for _ in 0..4 {
+        let mut buf = Vec::new();
+        let _ = scan
+            .client_conn_mut(scan_client)
+            .poll_transmit(scan_now, 1, &mut buf);
+    }
+    assert!(scan.client_conn_mut(scan_client).scanned_host());
+    if scan.client_conn_mut(scan_client).path_remote(1).is_some() {
+        assert_ne!(
+            scan.client_conn_mut(scan_client).path_local_ip(1),
+            Some(path0_addr.ip())
+        );
+    } else {
+        assert!(!scan.client_conn_mut(scan_client).path_validated(1));
+    }
+
+    let (mut quiet, quiet_client, quiet_server) = multipath_pair();
+    teach_path0_local(&mut quiet, quiet_client, quiet_server, path0_addr.ip());
     quiet.client_conn_mut(quiet_client).set_path_one_scan_empty();
     let now = quiet.time;
     for _ in 0..4 {
@@ -6831,4 +6886,65 @@ fn path_one_smaller_rtt_carries_the_next_document() {
     assert!(quiet.client_conn_mut(quiet_client).scanned_host());
     assert!(!quiet.client_conn_mut(quiet_client).path_validated(1));
     assert!(quiet.client_conn_mut(quiet_client).path_remote(1).is_none());
+}
+
+/// Bind a second local IP. A refused address is not replaced by `path0`.
+fn bind_path_one(path0: IpAddr) -> UdpSocket {
+    if let Ok(sock) = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)) {
+        if sock.local_addr().expect("path 1 address").ip() != path0 {
+            return sock;
+        }
+    }
+    let ip = crate::connection::Connection::second_host_v4(path0).expect("second local IP");
+    assert_ne!(IpAddr::V4(ip), path0);
+    UdpSocket::bind((ip, 0)).expect("path 1 socket")
+}
+
+/// Feed one path-0 datagram that carries `ip`, and require the client to store it.
+fn teach_path0_local(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandle, ip: IpAddr) {
+    let now = pair.time;
+    pair.client_conn_mut(client_ch).ping();
+    let mut client_pkt = None;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        if let Some(sent) = pair.client_conn_mut(client_ch).poll_transmit(now, 1, &mut buf) {
+            client_pkt = Some(buf[..sent.size].to_vec());
+            break;
+        }
+    }
+    let client_pkt = client_pkt.expect("path 0 ping");
+    pair.server_conn_mut(server_ch).handle_test_datagram(
+        now,
+        SocketAddr::new(ip, 9),
+        &client_pkt,
+    );
+    let mut server_pkt = None;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        if let Some(sent) = pair.server_conn_mut(server_ch).poll_transmit(now, 1, &mut buf) {
+            server_pkt = Some(buf[..sent.size].to_vec());
+            break;
+        }
+    }
+    if server_pkt.is_none() {
+        if let Some(when) = pair.server_conn_mut(server_ch).poll_timeout() {
+            let when = when.min(now + Duration::from_millis(25));
+            pair.server_conn_mut(server_ch).handle_timeout(when);
+            for _ in 0..8 {
+                let mut buf = Vec::new();
+                if let Some(sent) = pair
+                    .server_conn_mut(server_ch)
+                    .poll_transmit(when, 1, &mut buf)
+                {
+                    server_pkt = Some(buf[..sent.size].to_vec());
+                    break;
+                }
+            }
+        }
+    }
+    let server_pkt = server_pkt.expect("path 0 acknowledgement");
+    let remote = pair.client_conn_mut(client_ch).primary_path_remote();
+    pair.client_conn_mut(client_ch)
+        .handle_test_datagram_on(now, remote, Some(ip), &server_pkt);
+    assert_eq!(pair.client_conn_mut(client_ch).local_ip(), Some(ip));
 }

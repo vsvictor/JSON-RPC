@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "vendor/quinn-proto/src/endpoint.rs",
-        "586725a46edefac66bae90771ddd584829a550efe42c2d7750cb9d2d448e88ba",
+        "ac5708c7d82a1a5b18251b30b30a33f53200035bcd8450c80fae663493b6a0ae",
     ),
     (
         "vendor/quinn-proto/src/lib.rs",

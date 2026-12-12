@@ -1298,6 +1298,12 @@ impl Connection {
         if !self.open_extra_path {
             return;
         }
+        // `Endpoint::connect` leaves this empty. Until a path-0 datagram carries
+        // the socket address, both the scan and a caller address would have
+        // nothing to exclude, so path 1 stays shut.
+        let Some(path0) = self.local_ip else {
+            return;
+        };
         if !self.multipath.allows_extra_path() || !self.multipath.both_cids(1) {
             return;
         }
@@ -1311,7 +1317,7 @@ impl Connection {
             };
             addr
         };
-        if self.local_ip == Some(local.ip()) {
+        if local.ip() == path0 {
             self.path_one_decided = true;
             return;
         }
@@ -1638,6 +1644,7 @@ impl Connection {
             Datagram(DatagramConnectionEvent {
                 now,
                 remote,
+                local_ip,
                 ecn,
                 first_decode,
                 remaining,
@@ -1652,6 +1659,7 @@ impl Connection {
                         return;
                     }
                 }
+                self.note_path0_local(*first_decode.dst_cid(), local_ip);
 
                 let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
 
@@ -1927,17 +1935,35 @@ impl Connection {
         self.path.remote
     }
 
-    /// The local IP address which was used when the peer established
-    /// the connection
+    /// The local IP address of path 0.
     ///
     /// This can be different from the address the endpoint is bound to, in case
     /// the endpoint is bound to a wildcard address like `0.0.0.0` or `::`.
     ///
-    /// This will return `None` for clients, or when no `local_ip` was passed to
-    /// [`Endpoint::handle()`](crate::Endpoint::handle) for the datagrams establishing this
-    /// connection.
+    /// [`Endpoint::connect`](crate::Endpoint::connect) starts a client at `None`.
+    /// A later datagram stores the address of the socket that received it.
+    /// A server learns the address from [`Endpoint::handle`](crate::Endpoint::handle)
+    /// when the connection is accepted. `None` remains when no datagram carried one.
     pub fn local_ip(&self) -> Option<IpAddr> {
         self.local_ip
+    }
+
+    /// Keep the first path-0 arrival address. A path id above 0 must not replace it.
+    fn note_path0_local(&mut self, dst_cid: ConnectionId, arrived: Option<IpAddr>) {
+        if self.local_ip.is_some() {
+            return;
+        }
+        let Some(ip) = arrived else {
+            return;
+        };
+        if self
+            .multipath
+            .path_of_local_cid(dst_cid)
+            .is_some_and(|id| id > 0)
+        {
+            return;
+        }
+        self.local_ip = Some(ip);
     }
 
     /// Current best estimate of this connection's latency (round-trip-time)
@@ -5054,6 +5080,18 @@ impl Connection {
     /// Deliver one datagram straight to this connection, bypassing the endpoint index.
     #[cfg(test)]
     pub(crate) fn handle_test_datagram(&mut self, now: Instant, remote: SocketAddr, data: &[u8]) {
+        self.handle_test_datagram_on(now, remote, None, data);
+    }
+
+    /// Same delivery, with the local address of the socket that received it.
+    #[cfg(test)]
+    pub(crate) fn handle_test_datagram_on(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        data: &[u8],
+    ) {
         let parser = FixedLengthConnectionIdParser::new(self.local_cid_state.cid_len());
         let (first_decode, remaining) = PartialDecode::new(
             BytesMut::from(data),
@@ -5066,6 +5104,7 @@ impl Connection {
             DatagramConnectionEvent {
                 now,
                 remote,
+                local_ip,
                 ecn: None,
                 first_decode,
                 remaining,
@@ -5134,6 +5173,29 @@ impl Connection {
         if enabled {
             self.path_one_decided = false;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_path_one_local(&mut self, addr: SocketAddr) {
+        self.path_one_local = Some(addr);
+        self.path_one_decided = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_path_one_local(&mut self) {
+        self.path_one_local = None;
+        self.path_one_decided = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_local_ip(&self, path_id: u32) -> Option<IpAddr> {
+        self.multipath.local_ip(path_id)
+    }
+
+    /// Another up IPv4 address of this host. Never `path0`.
+    #[cfg(test)]
+    pub(crate) fn second_host_v4(path0: IpAddr) -> Option<std::net::Ipv4Addr> {
+        host_addr::second_up_v4(path0)
     }
 
     #[cfg(test)]

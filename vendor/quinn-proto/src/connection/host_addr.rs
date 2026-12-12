@@ -19,6 +19,25 @@ pub(super) fn second_global(path0: Option<IpAddr>) -> Option<SocketAddr> {
     second_from(path0, &list_host())
 }
 
+/// Another up IPv4 address of this host. Never `path0`.
+#[cfg(test)]
+pub(super) fn second_up_v4(path0: IpAddr) -> Option<std::net::Ipv4Addr> {
+    let addrs = list_host();
+    let pick = |loopback: bool| {
+        addrs.iter().find_map(|addr| {
+            let IpAddr::V4(ip) = addr.ip else {
+                return None;
+            };
+            if !addr.up || !usable(addr.ip) || IpAddr::V4(ip) == path0 || addr.loopback != loopback
+            {
+                return None;
+            }
+            Some(ip)
+        })
+    };
+    pick(false).or_else(|| pick(true))
+}
+
 pub(super) fn second_from(path0: Option<IpAddr>, addrs: &[HostAddr]) -> Option<SocketAddr> {
     let mut fallback = None;
     for addr in addrs {
@@ -174,5 +193,23 @@ mod tests {
         );
         let down = [addr(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), false, false)];
         assert_eq!(second_from(None, &down), None);
+    }
+
+    #[test]
+    fn the_path_0_address_is_not_reused_when_it_is_the_only_global() {
+        let path0 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+        let addrs = [
+            addr(IpAddr::V4(Ipv4Addr::LOCALHOST), true, true),
+            addr(path0, true, false),
+        ];
+        assert_eq!(
+            second_from(None, &addrs),
+            Some(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 8), 0)))
+        );
+        assert_eq!(
+            second_from(Some(path0), &addrs),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        );
+        assert_eq!(second_from(Some(path0), &[addr(path0, true, false)]), None);
     }
 }
