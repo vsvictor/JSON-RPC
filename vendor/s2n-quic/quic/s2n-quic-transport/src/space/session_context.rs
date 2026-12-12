@@ -68,8 +68,13 @@ pub struct SessionContext<'a, Config: endpoint::Config, Pub: event::ConnectionPu
     pub handshake: &'a mut Option<Box<HandshakeSpace<Config>>>,
     pub application: &'a mut Option<Box<ApplicationSpace<Config>>>,
     pub zero_rtt_crypto: &'a mut Option<
-        Box<<<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey>,
+        super::ZeroRttCrypto<
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey,
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttHeaderKey,
+        >,
     >,
+    /// Early STREAM state. The header key is stored beside the packet key.
+    pub early: &'a mut super::EarlyData,
     pub handshake_status: &'a mut HandshakeStatus,
     pub local_id_registry: &'a mut connection::LocalIdRegistry,
     pub limits: &'a mut Limits,
@@ -375,7 +380,7 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher>
     fn on_zero_rtt_keys(
         &mut self,
         key: <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey,
-        _header_key: <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttHeaderKey,
+        header_key: <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttHeaderKey,
         _application_parameters: tls::ApplicationParameters,
     ) -> Result<(), transport::Error> {
         if self.zero_rtt_crypto.is_some() {
@@ -385,8 +390,11 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher>
 
         let cipher_suite = key.cipher_suite().into_event();
 
-        // TODO: also store the header_key
-        *self.zero_rtt_crypto = Some(Box::new(key));
+        // The header key travels with the packet key. A 0-RTT packet cannot
+        // be sealed or opened from the packet key alone.
+        *self.zero_rtt_crypto = Some(super::ZeroRttCrypto { key, header_key });
+        self.early
+            .mark_keys_ready(Config::ENDPOINT_TYPE.is_client());
 
         self.publisher.on_key_update(event::builder::KeyUpdate {
             key_type: event::builder::KeyType::ZeroRtt,
@@ -412,6 +420,7 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher>
             //# 1-RTT keys as they have no use after that moment.
 
             *self.zero_rtt_crypto = None;
+            self.early.mark_keys_discarded();
         }
 
         // Parse transport parameters
@@ -660,6 +669,11 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher>
 
         self.handshake_status
             .on_handshake_complete(Config::ENDPOINT_TYPE, self.publisher);
+        // The server treats handshake completion as confirmation. The client
+        // waits for HANDSHAKE_DONE before `confirm`.
+        if self.handshake_status.is_confirmed() {
+            self.early.confirm();
+        }
 
         if let Some(application) = self.application.as_mut() {
             if Config::ENDPOINT_TYPE.is_server() {

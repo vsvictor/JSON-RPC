@@ -363,6 +363,14 @@ impl<C: connection::Trait, L: connection::Lock<C>> ConnectionApiProvider for Con
             Ok(())
         })
     }
+
+    #[inline]
+    fn early_data_mut(&self, query: &mut dyn QueryMut) -> Result<(), connection::Error> {
+        self.api_write_call(|conn| {
+            conn.early_data_mut(query);
+            Ok(())
+        })
+    }
 }
 
 /// Contains all secondary lists of Connections.
@@ -847,6 +855,10 @@ impl<C: connection::Trait, L: connection::Lock<C>> ConnectionContainer<C, L> {
         let connection = L::new(connection);
         let connection = Arc::new(ConnectionNode::new(connection, internal_connection_id));
 
+        // A resumed client already has 0-RTT keys, so the first interest
+        // update accepts it and decrements this counter. Count the handshake
+        // first, or that decrement underflows.
+        self.interest_lists.handshake_connections += 1;
         if self
             .interest_lists
             .update_interests(
@@ -858,10 +870,10 @@ impl<C: connection::Trait, L: connection::Lock<C>> ConnectionContainer<C, L> {
             .is_ok()
         {
             self.connection_map.insert(connection);
-            // Increment the inflight handshakes and total connection counter because we have accepted a new connection
-            self.interest_lists.handshake_connections += 1;
             self.interest_lists.connection_count += 1;
             self.ensure_counter_consistency();
+        } else {
+            self.interest_lists.handshake_connections = self.count_handshaking_connections();
         }
     }
 

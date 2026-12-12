@@ -152,6 +152,11 @@ impl<FlowController: OutgoingDataFlowController, Writer: FrameWriter>
         self.on_packet_loss(&self.transmissions.get_inflight_range());
     }
 
+    /// The payload was sealed outside this buffer. Nothing further is transmitted.
+    pub fn note_early_sent(&mut self) {
+        self.state = State::Finished;
+    }
+
     /// Creates a new `DataSender` instance in its final
     /// [`DataSenderState::FinishAcknowledged`] state.
     pub fn new_finished(flow_controller: FlowController, max_buffer_capacity: u32) -> Self {

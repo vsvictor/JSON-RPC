@@ -12,6 +12,7 @@ mod handle;
 pub use acceptor::*;
 pub use handle::*;
 pub use s2n_quic_core::connection::Error;
+pub use s2n_quic_transport::connection::EarlyData;
 
 pub mod error {
     pub use s2n_quic_core::transport::error::Code;

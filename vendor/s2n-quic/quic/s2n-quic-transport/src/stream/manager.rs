@@ -420,6 +420,8 @@ pub struct AbstractStreamManager<S> {
     pub(super) inner: StreamManagerState<S>,
     last_blocked_sync_period: Duration,
     last_min_rtt: Duration,
+    /// Local bidi stream opened for a 0-RTT payload, handed to the next `open`.
+    early_local: Option<StreamId>,
 }
 
 // Sending the `AbstractStreamManager` between threads is safe, since we never expose the `Rc`s
@@ -604,6 +606,7 @@ impl<S: 'static + StreamTrait> stream::Manager for AbstractStreamManager<S> {
             },
             last_blocked_sync_period: Duration::ZERO,
             last_min_rtt: min_rtt,
+            early_local: None,
         }
     }
 
@@ -682,6 +685,12 @@ impl<S: 'static + StreamTrait> stream::Manager for AbstractStreamManager<S> {
         // If StreamManager was closed, return the error
         if let Some(error) = self.inner.close_reason {
             return Err(error).into();
+        }
+
+        if stream_type.is_bidirectional() {
+            if let Some(id) = self.early_local.take() {
+                return Ok(id).into();
+            }
         }
 
         let transmission_snapshot = self.transmission_snapshot();
@@ -988,6 +997,46 @@ impl<S: 'static + StreamTrait> stream::Manager for AbstractStreamManager<S> {
             api_call_context,
             |stream| stream.poll_request(request, context),
         )
+    }
+
+    fn open_early_local_bidi(&mut self, final_len: VarInt) {
+        if self.early_local.is_some() || self.inner.local_endpoint_type.is_server() {
+            return;
+        }
+        let id = StreamId::from_varint(VarInt::from_u8(0));
+        if self.inner.streams.contains(id) {
+            // The application already opened stream 0 through the normal path.
+            let _ = self.inner.streams.with_stream(
+                id,
+                &mut self.inner.stream_controller,
+                |stream| {
+                    stream.note_early_sent(final_len);
+                },
+            );
+            return;
+        }
+        // The 0-RTT packet opened the stream before `poll_open_local_stream`.
+        // Count that open, or the later close underflows `opened_streams`.
+        self.inner.stream_controller.note_early_local_bidi_opened();
+        self.inner.insert_stream(id);
+        if let Some(slot) = self
+            .inner
+            .next_stream_ids
+            .get_mut(endpoint::Type::Client, StreamType::Bidirectional)
+        {
+            if *slot == id {
+                if let Some(next) = id.next_of_type() {
+                    *slot = next;
+                }
+            }
+        }
+        let _ = self
+            .inner
+            .streams
+            .with_stream(id, &mut self.inner.stream_controller, |stream| {
+                stream.note_early_sent(final_len);
+            });
+        self.early_local = Some(id);
     }
 
     fn has_pending_streams(&self) -> bool {

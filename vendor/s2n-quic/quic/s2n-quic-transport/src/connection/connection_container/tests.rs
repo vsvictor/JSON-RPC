@@ -370,6 +370,8 @@ impl connection::Trait for TestConnection {
         todo!()
     }
 
+    fn early_data_mut(&mut self, _query: &mut dyn query::QueryMut) {}
+
     fn with_event_publisher<F>(
         &mut self,
         _timestamp: Timestamp,

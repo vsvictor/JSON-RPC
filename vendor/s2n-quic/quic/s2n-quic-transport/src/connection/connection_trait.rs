@@ -539,6 +539,8 @@ pub trait ConnectionTrait: 'static + Send + Sized {
 
     fn datagram_mut(&mut self, query: &mut dyn query::QueryMut);
 
+    fn early_data_mut(&mut self, query: &mut dyn query::QueryMut);
+
     fn with_event_publisher<F>(
         &mut self,
         timestamp: Timestamp,

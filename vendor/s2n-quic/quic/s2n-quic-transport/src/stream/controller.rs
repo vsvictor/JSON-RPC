@@ -186,6 +186,12 @@ impl Controller {
         }
     }
 
+    /// Counts one locally initiated bidirectional stream opened by a 0-RTT
+    /// packet. The peer already received that STREAM frame.
+    pub fn note_early_local_bidi_opened(&mut self) {
+        self.local_bidi_controller.note_opened_without_notify();
+    }
+
     /// This method is called whenever a stream is closed.
     pub fn on_close_stream(&mut self, stream_id: StreamId) {
         match self.direction(stream_id) {

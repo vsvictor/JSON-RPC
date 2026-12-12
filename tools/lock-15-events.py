@@ -13,7 +13,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/src/server/transports/quic.rs",
-        "7651db139827995eeac7df84d624c27b9d41a89746216ad7adf4510777003409",
+        "352680a23f168242cc8bf92009eaf1707a58442c02b85c3a11c21e862174c256",
     ),
     (
         "json-rpc-server/src/lib.rs",

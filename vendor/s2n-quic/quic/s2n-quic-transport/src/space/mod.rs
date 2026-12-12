@@ -44,6 +44,7 @@ use s2n_quic_core::{
 mod application;
 mod crypto_stream;
 pub(crate) mod datagram;
+mod early;
 mod handshake;
 mod handshake_status;
 mod initial;
@@ -53,6 +54,8 @@ mod tx_packet_numbers;
 
 pub(crate) use application::ApplicationSpace;
 pub(crate) use crypto_stream::CryptoStream;
+pub use early::EarlyData;
+pub(crate) use early::{parse_early_stream, ZeroRttCrypto};
 pub(crate) use handshake::HandshakeSpace;
 pub(crate) use handshake_status::HandshakeStatus;
 pub(crate) use initial::InitialSpace;
@@ -71,8 +74,13 @@ pub struct PacketSpaceManager<Config: endpoint::Config> {
     handshake: Option<Box<HandshakeSpace<Config>>>,
     pub tls_context: Option<Box<dyn Any + Send>>,
     application: Option<Box<ApplicationSpace<Config>>>,
-    zero_rtt_crypto:
-        Option<Box<<<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey>>,
+    zero_rtt_crypto: Option<
+        ZeroRttCrypto<
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey,
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttHeaderKey,
+        >,
+    >,
+    pub(crate) early: EarlyData,
     handshake_status: HandshakeStatus,
     /// Server Name Indication
     pub server_name: Option<ServerName>,
@@ -143,6 +151,7 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
             handshake: None,
             application: None,
             zero_rtt_crypto: None,
+            early: EarlyData::default(),
             handshake_status: HandshakeStatus::default(),
             server_name: None,
             application_protocol: Bytes::new(),
@@ -155,11 +164,30 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
 
     packet_space_api!(ApplicationSpace<Config>, application, application_mut);
 
-    #[allow(dead_code)] // 0RTT hasn't been started yet
     pub fn zero_rtt_crypto(
         &self,
-    ) -> Option<&<<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey> {
-        self.zero_rtt_crypto.as_ref().map(Box::as_ref)
+    ) -> Option<
+        &ZeroRttCrypto<
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey,
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttHeaderKey,
+        >,
+    > {
+        self.zero_rtt_crypto.as_ref()
+    }
+
+    pub fn zero_rtt_crypto_mut(
+        &mut self,
+    ) -> Option<
+        &mut ZeroRttCrypto<
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttKey,
+            <<Config::TLSEndpoint as tls::Endpoint>::Session as CryptoSuite>::ZeroRttHeaderKey,
+        >,
+    > {
+        self.zero_rtt_crypto.as_mut()
+    }
+
+    pub(crate) fn early_pending(&self) -> bool {
+        self.early.needs_transmit() && self.zero_rtt_crypto.is_some() && self.application.is_none()
     }
 
     /// Discard the initial packet space
@@ -275,6 +303,7 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
                 handshake: &mut self.handshake,
                 application: &mut self.application,
                 zero_rtt_crypto: &mut self.zero_rtt_crypto,
+                early: &mut self.early,
                 tls_context: &mut self.tls_context,
                 path_manager,
                 handshake_status: &mut self.handshake_status,
@@ -328,6 +357,7 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
                 tls_context: &mut self.tls_context,
                 application: &mut self.application,
                 zero_rtt_crypto: &mut self.zero_rtt_crypto,
+                early: &mut self.early,
                 path_manager,
                 handshake_status: &mut self.handshake_status,
                 local_id_registry,
@@ -663,6 +693,10 @@ impl<Config: endpoint::Config> transmission::interest::Provider for PacketSpaceM
     ) -> transmission::interest::Result {
         if let Some(space) = self.application.as_ref() {
             space.transmission_interest(query)?;
+        }
+
+        if self.early_pending() {
+            query.on_new_data()?;
         }
 
         self.handshake_status.transmission_interest(query)?;

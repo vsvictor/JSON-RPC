@@ -126,8 +126,9 @@ impl QuicClientTransport {
         server_name: &str,
         profile: &QuicProfile,
     ) -> Result<Self, TransportError> {
-        let connecting = endpoint.connect(address, server_name).map_err(failed)?;
+        let mut connecting = endpoint.connect(address, server_name).map_err(failed)?;
         let (connection, early, attempted_early_data) = if profile.zero_rtt {
+            connecting.await_until_early_known().await;
             match connecting.into_0rtt() {
                 Ok((connection, accepted)) => (connection, EarlyGate::pending(accepted), true),
                 Err(connecting) => {

@@ -460,6 +460,12 @@ pub struct SendStream {
 }
 
 impl SendStream {
+    pub(crate) fn note_early_sent(&mut self, _final_len: VarInt) {
+        // The peer already has the final size from the 0-RTT packet. Marking
+        // the sender finished keeps a later drop from sealing an empty FIN.
+        self.data_sender.note_early_sent();
+    }
+
     pub fn new(
         connection_flow_controller: OutgoingConnectionFlowController,
         is_closed: bool,

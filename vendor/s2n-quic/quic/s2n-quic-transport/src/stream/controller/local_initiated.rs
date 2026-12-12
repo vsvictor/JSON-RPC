@@ -138,6 +138,14 @@ impl<L: LocalLimits, OpenNotify: OpenNotifyBehavior> LocalInitiated<L, OpenNotif
         self.check_integrity();
     }
 
+    /// A 0-RTT packet already opened this stream. Count it without the empty
+    /// STREAM frame that would otherwise announce the open.
+    #[inline]
+    pub fn note_opened_without_notify(&mut self) {
+        self.opened_streams += 1;
+        self.check_integrity();
+    }
+
     pub fn on_close_stream(&mut self) {
         self.closed_streams += 1;
 

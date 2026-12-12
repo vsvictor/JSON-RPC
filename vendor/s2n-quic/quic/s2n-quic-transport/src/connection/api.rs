@@ -227,4 +227,9 @@ impl Connection {
     pub fn datagram_mut(&self, query: &mut dyn QueryMut) -> Result<(), connection::Error> {
         self.api.datagram_mut(query)
     }
+
+    #[inline]
+    pub fn early_data_mut(&self, query: &mut dyn QueryMut) -> Result<(), connection::Error> {
+        self.api.early_data_mut(query)
+    }
 }

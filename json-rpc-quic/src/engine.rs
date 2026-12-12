@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -189,8 +189,13 @@ pub struct Incoming {
 
 impl Incoming {
     pub fn accept(self) -> Result<Connecting, ConnectionError> {
+        let state = if self.connection.early {
+            ConnectState::EarlyReady(self.connection)
+        } else {
+            ConnectState::Ready(self.connection)
+        };
         Ok(Connecting {
-            state: ConnectState::Ready(self.connection),
+            state,
             profile: QuicProfile::default(),
         })
     }
@@ -198,7 +203,10 @@ impl Incoming {
 
 enum ConnectState {
     Pending(s2n_quic::client::ConnectionAttempt),
+    /// The endpoint handed the connection over because 0-RTT keys exist.
+    EarlyReady(Connection),
     Ready(Connection),
+    Failed(String),
     Taken,
 }
 
@@ -214,10 +222,59 @@ impl std::fmt::Debug for Connecting {
 }
 
 impl Connecting {
-    /// This engine finishes the handshake inside `accept` and `connect`.
-    /// Early data is not handed out ahead of that handshake.
-    pub fn into_0rtt(self) -> Result<(Connection, ZeroRttAccepted), Self> {
-        Err(self)
+    /// Wait until the endpoint knows whether this session has early-data keys.
+    ///
+    /// A call on a still-pending attempt does not run inside `into_0rtt`: that
+    /// function stays immediate, so a connection without a ticket returns `Err`
+    /// before this wait.
+    pub async fn await_until_early_known(&mut self) {
+        if !matches!(self.state, ConnectState::Pending(_)) {
+            return;
+        }
+        let ConnectState::Pending(attempt) =
+            std::mem::replace(&mut self.state, ConnectState::Taken)
+        else {
+            return;
+        };
+        match attempt.await {
+            Ok(connection) => {
+                let built = Connection::from_s2n(connection, &self.profile);
+                self.state = if built.early {
+                    ConnectState::EarlyReady(built)
+                } else {
+                    ConnectState::Ready(built)
+                };
+            }
+            Err(error) => self.state = ConnectState::Failed(error.to_string()),
+        }
+    }
+
+    /// `Ok` only when this session already has early-data keys.
+    ///
+    /// A pending attempt, a finished handshake without those keys, and
+    /// `zero_rtt: false` stay `Err`. The `Err` value is this future.
+    pub fn into_0rtt(mut self) -> Result<(Connection, ZeroRttAccepted), Self> {
+        let early = match &self.state {
+            ConnectState::EarlyReady(connection) | ConnectState::Ready(connection) => {
+                connection.early
+            }
+            _ => false,
+        };
+        if !early {
+            return Err(self);
+        }
+        match std::mem::replace(&mut self.state, ConnectState::Taken) {
+            ConnectState::EarlyReady(connection) | ConnectState::Ready(connection) => {
+                let accepted = ZeroRttAccepted {
+                    handle: connection.handle.clone(),
+                };
+                Ok((connection, accepted))
+            }
+            other => {
+                self.state = other;
+                Err(self)
+            }
+        }
     }
 }
 
@@ -227,7 +284,10 @@ impl Future for Connecting {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         match std::mem::replace(&mut this.state, ConnectState::Taken) {
-            ConnectState::Ready(connection) => Poll::Ready(Ok(connection)),
+            ConnectState::EarlyReady(connection) | ConnectState::Ready(connection) => {
+                Poll::Ready(Ok(connection))
+            }
+            ConnectState::Failed(message) => Poll::Ready(Err(ConnectionError(message))),
             ConnectState::Pending(mut attempt) => {
                 match Pin::new(&mut attempt).poll(cx) {
                     Poll::Pending => {
@@ -249,16 +309,35 @@ impl Future for Connecting {
     }
 }
 
-/// Present so the early-data match arms type-check. The engine does not
-/// resolve this ahead of the handshake.
-pub struct ZeroRttAccepted;
+/// Completes when the handshake is confirmed.
+///
+/// The first poll releases the client's hold so a disallowed buffer can
+/// proceed on 1-RTT. `true` means confirmation, not a second copy of the bytes.
+pub struct ZeroRttAccepted {
+    handle: s2n_quic::connection::Handle,
+}
 
 impl Future for ZeroRttAccepted {
     type Output = bool;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Poll::Ready(false)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this
+            .handle
+            .early_data_mut(|early: &mut s2n_quic::connection::EarlyData| {
+                early.release_hold();
+                early.poll_confirmed(cx)
+            }) {
+            Ok(Poll::Ready(())) => Poll::Ready(true),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(false),
+        }
     }
+}
+
+/// Wakes the accept loop after the early response has taken its stream.
+struct EarlyReply {
+    loop_waker: Option<std::task::Waker>,
 }
 
 /// One QUIC connection. Clones share the opener and the acceptor.
@@ -270,10 +349,19 @@ pub struct Connection {
     version: u32,
     datagrams: bool,
     peer_path: bool,
+    /// 0-RTT keys were installed before this connection was split.
+    early: bool,
+    early_open: Arc<AtomicBool>,
+    inbound_done: Arc<AtomicBool>,
+    early_reply_pending: Arc<AtomicBool>,
+    early_reply: Arc<Mutex<EarlyReply>>,
 }
 
 impl Connection {
     fn from_s2n(connection: s2n_quic::Connection, profile: &QuicProfile) -> Self {
+        let early = connection
+            .early_data_mut(|early: &mut s2n_quic::connection::EarlyData| early.keys_ready())
+            .unwrap_or(false);
         let version = connection.quic_version();
         let (handle, acceptor) = connection.split();
         Self {
@@ -283,7 +371,18 @@ impl Connection {
             version,
             datagrams: profile.datagrams,
             peer_path: profile.multipath,
+            early,
+            early_open: Arc::new(AtomicBool::new(false)),
+            inbound_done: Arc::new(AtomicBool::new(false)),
+            early_reply_pending: Arc::new(AtomicBool::new(false)),
+            early_reply: Arc::new(Mutex::new(EarlyReply { loop_waker: None })),
         }
+    }
+
+    fn can_queue(&self) -> bool {
+        self.handle
+            .early_data_mut(|early: &mut s2n_quic::connection::EarlyData| early.can_queue())
+            .unwrap_or(false)
     }
 
     pub fn stable_id(&self) -> u64 {
@@ -291,6 +390,20 @@ impl Connection {
     }
 
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
+        if self.early && self.can_queue() {
+            let claimed = self.early_open.compare_exchange(
+                false,
+                true,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if claimed.is_ok() && self.can_queue() {
+                return Ok((
+                    SendStream::buffer(self.handle.clone()),
+                    RecvStream::early_response(self.handle.clone()),
+                ));
+            }
+        }
         let mut handle = self.handle.clone();
         let stream = handle
             .open_bidirectional_stream()
@@ -321,6 +434,33 @@ impl Connection {
         &self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(SendStream, RecvStream), ConnectionError>> {
+        if self.early && !self.inbound_done.load(Ordering::Acquire) {
+            let inbound = self.handle.early_data_mut(
+                |early: &mut s2n_quic::connection::EarlyData| early.poll_inbound(cx),
+            );
+            if let Ok(Poll::Ready(Some(bytes))) = inbound {
+                self.inbound_done.store(true, Ordering::Release);
+                self.early_reply_pending.store(true, Ordering::Release);
+                return Poll::Ready(Ok((
+                    SendStream::reply(
+                        Arc::clone(&self.acceptor),
+                        Arc::clone(&self.early_reply_pending),
+                        Arc::clone(&self.early_reply),
+                    ),
+                    RecvStream::buffered(bytes),
+                )));
+            }
+        }
+        if self.early_reply_pending.load(Ordering::Acquire) {
+            // The response writer accepts this stream. A second `accept_bi`
+            // waits until that write has taken it.
+            let mut slot = self
+                .early_reply
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            slot.loop_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
         let mut acceptor = self
             .acceptor
             .lock()
@@ -431,32 +571,190 @@ fn datagram_error(error: s2n_quic::provider::datagram::default::DatagramError) -
     }
 }
 
+enum SendKind {
+    Live(s2n_quic::stream::SendStream),
+    /// Client request. `finish` seals these bytes as one 0-RTT STREAM.
+    Buffer {
+        handle: s2n_quic::connection::Handle,
+        bytes: Vec<u8>,
+        queued: bool,
+    },
+    /// Server response. The real stream is the one the early STREAM opened.
+    Reply {
+        acceptor: Arc<Mutex<s2n_quic::connection::StreamAcceptor>>,
+        pending: Arc<AtomicBool>,
+        slot: Arc<Mutex<EarlyReply>>,
+        bytes: Vec<u8>,
+        live: Option<s2n_quic::stream::SendStream>,
+        held: Option<s2n_quic::stream::ReceiveStream>,
+    },
+}
+
 pub struct SendStream {
-    inner: s2n_quic::stream::SendStream,
+    kind: SendKind,
 }
 
 impl SendStream {
     fn new(inner: s2n_quic::stream::SendStream) -> Self {
-        Self { inner }
+        Self {
+            kind: SendKind::Live(inner),
+        }
+    }
+
+    fn buffer(handle: s2n_quic::connection::Handle) -> Self {
+        Self {
+            kind: SendKind::Buffer {
+                handle,
+                bytes: Vec::new(),
+                queued: false,
+            },
+        }
+    }
+
+    fn reply(
+        acceptor: Arc<Mutex<s2n_quic::connection::StreamAcceptor>>,
+        pending: Arc<AtomicBool>,
+        slot: Arc<Mutex<EarlyReply>>,
+    ) -> Self {
+        Self {
+            kind: SendKind::Reply {
+                acceptor,
+                pending,
+                slot,
+                bytes: Vec::new(),
+                live: None,
+                held: None,
+            },
+        }
     }
 
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
-        self.inner
-            .send(Bytes::copy_from_slice(bytes))
+        match &mut self.kind {
+            SendKind::Live(inner) => inner
+                .send(Bytes::copy_from_slice(bytes))
+                .await
+                .map_err(|error| WriteError::Closed(error.to_string())),
+            SendKind::Buffer { bytes: buf, .. } => {
+                buf.extend_from_slice(bytes);
+                Ok(())
+            }
+            SendKind::Reply { bytes: buf, .. } => {
+                buf.extend_from_slice(bytes);
+                self.flush_reply().await
+            }
+        }
+    }
+
+    async fn flush_reply(&mut self) -> Result<(), WriteError> {
+        let SendKind::Reply {
+            acceptor,
+            pending,
+            slot,
+            live,
+            ..
+        } = &self.kind
+        else {
+            return Ok(());
+        };
+        if live.is_none() {
+            let acceptor = Arc::clone(acceptor);
+            let pending = Arc::clone(pending);
+            let slot = Arc::clone(slot);
+            let opened = std::future::poll_fn(|cx| {
+                let mut guard = acceptor.lock().unwrap_or_else(|poison| poison.into_inner());
+                match guard.poll_accept_bidirectional_stream(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(Some(stream))) => {
+                        pending.store(false, Ordering::Release);
+                        let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+                        if let Some(waker) = slot.loop_waker.take() {
+                            waker.wake();
+                        }
+                        let (recv, send) = stream.split();
+                        Poll::Ready(Ok((send, recv)))
+                    }
+                    Poll::Ready(Ok(None)) => Poll::Ready(Err(WriteError::Closed(
+                        "QUIC connection is closed".to_string(),
+                    ))),
+                    Poll::Ready(Err(error)) => {
+                        Poll::Ready(Err(WriteError::Closed(error.to_string())))
+                    }
+                }
+            })
+            .await?;
+            if let SendKind::Reply { live, held, .. } = &mut self.kind {
+                *live = Some(opened.0);
+                *held = Some(opened.1);
+            }
+        }
+        let SendKind::Reply { bytes, live, .. } = &mut self.kind else {
+            return Ok(());
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let payload = Bytes::from(std::mem::take(bytes));
+        let Some(inner) = live.as_mut() else {
+            return Ok(());
+        };
+        inner
+            .send(payload)
             .await
             .map_err(|error| WriteError::Closed(error.to_string()))
     }
 
     pub fn finish(&mut self) -> Result<(), WriteError> {
-        self.inner
-            .finish()
-            .map_err(|error| WriteError::Closed(error.to_string()))
+        match &mut self.kind {
+            SendKind::Live(inner) => inner
+                .finish()
+                .map_err(|error| WriteError::Closed(error.to_string())),
+            SendKind::Buffer {
+                handle,
+                bytes,
+                queued,
+            } => {
+                if *queued {
+                    return Ok(());
+                }
+                let payload = Bytes::from(std::mem::take(bytes));
+                let handle = handle.clone();
+                *queued = true;
+                let queued_ok = handle
+                    .early_data_mut(|early: &mut s2n_quic::connection::EarlyData| {
+                        early.queue_outbound(payload)
+                    })
+                    .unwrap_or(false);
+                if queued_ok {
+                    Ok(())
+                } else {
+                    Err(WriteError::ZeroRttRejected)
+                }
+            }
+            SendKind::Reply { live, .. } => match live {
+                Some(inner) => inner
+                    .finish()
+                    .map_err(|error| WriteError::Closed(error.to_string())),
+                None => Ok(()),
+            },
+        }
     }
 
     pub fn reset(&mut self, code: VarInt) -> Result<(), WriteError> {
-        self.inner
-            .reset(code.as_u32().into())
-            .map_err(|error| WriteError::Closed(error.to_string()))
+        match &mut self.kind {
+            SendKind::Live(inner) => inner
+                .reset(code.as_u32().into())
+                .map_err(|error| WriteError::Closed(error.to_string())),
+            SendKind::Buffer { queued, .. } => {
+                *queued = true;
+                Ok(())
+            }
+            SendKind::Reply { live, .. } => match live {
+                Some(inner) => inner
+                    .reset(code.as_u32().into())
+                    .map_err(|error| WriteError::Closed(error.to_string())),
+                None => Ok(()),
+            },
+        }
     }
 
     /// Peer stop codes are not observed. The future does not borrow the stream,
@@ -472,32 +770,95 @@ impl SendStream {
         chunk: &mut Bytes,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), WriteError>> {
-        self.inner
-            .poll_send(chunk, cx)
-            .map_err(|error| WriteError::Closed(error.to_string()))
+        match &mut self.kind {
+            SendKind::Live(inner) => inner
+                .poll_send(chunk, cx)
+                .map_err(|error| WriteError::Closed(error.to_string())),
+            SendKind::Buffer { bytes, .. } | SendKind::Reply { bytes, .. } => {
+                bytes.extend_from_slice(chunk);
+                *chunk = Bytes::new();
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 
     pub(crate) fn id(&self) -> u64 {
-        self.inner.id()
+        match &self.kind {
+            SendKind::Live(inner) => inner.id(),
+            SendKind::Buffer { .. } | SendKind::Reply { .. } => 0,
+        }
     }
 }
 
+struct EarlyOpen {
+    handle: s2n_quic::connection::Handle,
+    held: Option<s2n_quic::stream::SendStream>,
+}
+
 pub struct RecvStream {
-    inner: s2n_quic::stream::ReceiveStream,
+    inner: Option<s2n_quic::stream::ReceiveStream>,
     pending: Bytes,
+    /// This buffer is the 0-RTT STREAM the peer sealed before confirmation.
+    early: bool,
+    opener: Option<EarlyOpen>,
 }
 
 impl RecvStream {
     fn new(inner: s2n_quic::stream::ReceiveStream) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
             pending: Bytes::new(),
+            early: false,
+            opener: None,
         }
     }
 
+    fn buffered(bytes: Bytes) -> Self {
+        Self {
+            inner: None,
+            pending: bytes,
+            early: true,
+            opener: None,
+        }
+    }
+
+    fn early_response(handle: s2n_quic::connection::Handle) -> Self {
+        Self {
+            inner: None,
+            pending: Bytes::new(),
+            early: false,
+            opener: Some(EarlyOpen { handle, held: None }),
+        }
+    }
+
+    async fn ensure_open(&mut self) -> Result<(), ReadError> {
+        if self.inner.is_some() {
+            return Ok(());
+        }
+        let Some(opener) = self.opener.as_mut() else {
+            return Ok(());
+        };
+        if opener.held.is_some() {
+            return Ok(());
+        }
+        let mut handle = opener.handle.clone();
+        let stream = handle
+            .open_bidirectional_stream()
+            .await
+            .map_err(|error| ReadError(error.to_string()))?;
+        let (recv, send) = stream.split();
+        opener.held = Some(send);
+        self.inner = Some(recv);
+        Ok(())
+    }
+
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, ReadError> {
+        self.ensure_open().await?;
         if self.pending.is_empty() {
-            match self.inner.receive().await {
+            let Some(inner) = self.inner.as_mut() else {
+                return Ok(None);
+            };
+            match inner.receive().await {
                 Ok(Some(chunk)) => self.pending = chunk,
                 Ok(None) => return Ok(None),
                 Err(error) => return Err(ReadError(error.to_string())),
@@ -510,6 +871,7 @@ impl RecvStream {
     }
 
     pub async fn read_to_end(&mut self, max: usize) -> Result<Vec<u8>, ReadError> {
+        self.ensure_open().await?;
         let mut out = Vec::new();
         if !self.pending.is_empty() {
             if self.pending.len() > max {
@@ -520,8 +882,11 @@ impl RecvStream {
             out.extend_from_slice(&self.pending);
             self.pending = Bytes::new();
         }
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(out);
+        };
         loop {
-            match self.inner.receive().await {
+            match inner.receive().await {
                 Ok(Some(chunk)) => {
                     if out.len() + chunk.len() > max {
                         return Err(ReadError(
@@ -537,27 +902,36 @@ impl RecvStream {
     }
 
     pub fn stop(&mut self, code: VarInt) -> Result<(), ReadError> {
-        self.inner
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(());
+        };
+        inner
             .stop_sending(code.as_u32().into())
             .map_err(|error| ReadError(error.to_string()))
     }
 
-    /// Early data is not handed out, so a stream is never a 0-RTT stream.
+    /// True only for the stream opened from the decrypted 0-RTT buffer.
     pub fn is_0rtt(&self) -> bool {
-        false
+        self.early
     }
 
     pub(crate) fn poll_receive(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, ReadError>> {
-        self.inner
+        let Some(inner) = self.inner.as_mut() else {
+            if self.opener.is_some() {
+                return Poll::Pending;
+            }
+            return Poll::Ready(Ok(None));
+        };
+        inner
             .poll_receive(cx)
             .map_err(|error| ReadError(error.to_string()))
     }
 
     pub(crate) fn id(&self) -> u64 {
-        self.inner.id()
+        self.inner.as_ref().map(|inner| inner.id()).unwrap_or(0)
     }
 }
 
@@ -569,7 +943,13 @@ impl tokio::io::AsyncRead for RecvStream {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         if this.pending.is_empty() {
-            match this.inner.poll_receive(cx) {
+            let Some(inner) = this.inner.as_mut() else {
+                if this.opener.is_some() {
+                    return Poll::Pending;
+                }
+                return Poll::Ready(Ok(()));
+            };
+            match inner.poll_receive(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     return Poll::Ready(Err(std::io::Error::other(error.to_string())));
@@ -593,10 +973,10 @@ impl tokio::io::AsyncWrite for SendStream {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let mut chunk = Bytes::copy_from_slice(buf);
-        match this.inner.poll_send(&mut chunk, cx) {
+        match this.poll_send(&mut chunk, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len() - chunk.len())),
         }
     }
 
@@ -606,7 +986,6 @@ impl tokio::io::AsyncWrite for SendStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.get_mut()
-            .inner
             .finish()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         Poll::Ready(Ok(()))

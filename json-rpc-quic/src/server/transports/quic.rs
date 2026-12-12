@@ -175,9 +175,7 @@ where
 /// data. An allowed document is handed to the dispatcher once, including
 /// before confirmation. A disallowed document waits until the handshake is
 /// confirmed, then is handed over once. The server ignores
-/// [`ZeroRttAccepted`]'s bool: quinn-proto sets `accepted_0rtt` only on
-/// the client, so the server future finishes `false` on a successful
-/// handshake. Confirmation is that future finishing while
+/// [`ZeroRttAccepted`]'s bool. Confirmation is that future finishing while
 /// [`Connection::close_reason`] is empty. Rejected early data never
 /// reaches `accept_bi`.
 ///
@@ -292,8 +290,8 @@ async fn accept_loop<P>(
                         let gate = Arc::clone(&handshake);
                         let watched = connection.clone();
                         tokio::spawn(async move {
-                            // The bool is not a refusal. On the server it stays
-                            // false because `accepted_0rtt` is a client flag.
+                            // The bool is not a refusal. Confirmation is this
+                            // future finishing while close_reason is empty.
                             let _ = accepted.await;
                             if watched.close_reason().is_none() {
                                 gate.confirm();
@@ -838,6 +836,135 @@ mod tests {
             .expect("unkeyed read");
         assert!(!crate::profile::early_document_allowed(&request));
         let _ = accepted.await;
+        assert!(connection.close_reason().is_none());
+        send.write_all(br#"{"jsonrpc":"4.0","result":true,"id":2}"#)
+            .await
+            .expect("unkeyed write");
+        send.finish().expect("unkeyed finish");
+        connection
+    }
+
+    #[tokio::test]
+    async fn resumed_session_writes_one_allowed_document_before_confirmation() {
+        let profile = QuicProfile {
+            version_2: false,
+            ..QuicProfile::default()
+        };
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+        let identity = quic_identity_from_pem(
+            issued.cert.pem().as_bytes(),
+            issued.key_pair.serialize_pem().as_bytes(),
+        )
+        .expect("identity");
+        let server = crate::identity::quic_endpoint_with_profile(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            identity,
+            QUIC_ALPN,
+            &profile,
+        )
+        .expect("server");
+        let server_addr = server.clone();
+        let address = tokio::task::spawn_blocking(move || server_addr.local_addr())
+            .await
+            .expect("address join")
+            .expect("server address");
+        let mut trust = QuicClientTrust::new();
+        trust
+            .replace_roots(issued.cert.pem().as_bytes())
+            .expect("roots");
+        let (client, _report) = trust.endpoint(QUIC_ALPN, &profile).expect("client");
+
+        let primer = client.clone();
+        let prime_profile = profile.clone();
+        let primed = tokio::spawn(async move {
+            let transport =
+                QuicClientTransport::connect_with(primer, address, "localhost", &prime_profile)
+                    .await
+                    .expect("prime connect");
+            assert!(!transport.attempted_early_data());
+            transport
+                .send(Bytes::from_static(
+                    br#"{"jsonrpc":"2.0","method":"charge","id":1}"#,
+                ))
+                .await
+                .expect("prime send")
+        });
+        let prime_connection = reply_after_handshake(&server).await;
+        assert!(primed.await.expect("prime join").is_some());
+        drop(prime_connection);
+
+        let early_client = client.clone();
+        let early_profile = profile.clone();
+        let early = tokio::spawn(async move {
+            let transport = QuicClientTransport::connect_with(
+                early_client,
+                address,
+                "localhost",
+                &early_profile,
+            )
+            .await
+            .expect("keyed connect");
+            assert!(transport.attempted_early_data());
+            transport
+                .send(Bytes::from_static(KEYED))
+                .await
+                .expect("keyed send")
+        });
+        let keyed_connection = read_keyed_while_the_gate_is_pending(&server).await;
+        assert!(early.await.expect("keyed join").is_some());
+        drop(keyed_connection);
+        println!("witness allowed: one document before confirmation");
+
+        let late_client = client.clone();
+        let late_profile = profile.clone();
+        let late = tokio::spawn(async move {
+            let transport =
+                QuicClientTransport::connect_with(late_client, address, "localhost", &late_profile)
+                    .await
+                    .expect("unkeyed connect");
+            assert!(transport.attempted_early_data());
+            transport
+                .send(Bytes::from_static(UNKEYED))
+                .await
+                .expect("unkeyed send")
+        });
+        let unkeyed_connection = read_unkeyed_after_confirmation(&server).await;
+        assert!(late.await.expect("unkeyed join").is_some());
+        drop(unkeyed_connection);
+        println!("witness disallowed: buffer waited for confirmation");
+    }
+
+    async fn read_unkeyed_after_confirmation(endpoint: &Endpoint) -> Connection {
+        let incoming = endpoint.accept().await.expect("unkeyed incoming");
+        let (connection, accepted) = incoming
+            .accept()
+            .expect("unkeyed accept")
+            .into_0rtt()
+            .expect("server early data");
+        let connection_accept = connection.clone();
+        let accept = connection_accept.accept_bi();
+        tokio::pin!(accept);
+        tokio::pin!(accepted);
+        let mut confirmed = false;
+        let (mut send, mut recv) = loop {
+            tokio::select! {
+                biased;
+                result = &mut accepted, if !confirmed => {
+                    let _ = result;
+                    confirmed = true;
+                }
+                result = &mut accept => {
+                    break result.expect("unkeyed stream");
+                }
+            }
+        };
+        assert!(confirmed);
+        assert!(!recv.is_0rtt());
+        let request = recv
+            .read_to_end(json_rpc_core::MAX_MESSAGE_BYTES)
+            .await
+            .expect("unkeyed read");
+        assert!(!crate::profile::early_document_allowed(&request));
         assert!(connection.close_reason().is_none());
         send.write_all(br#"{"jsonrpc":"4.0","result":true,"id":2}"#)
             .await

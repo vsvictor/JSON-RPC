@@ -425,6 +425,27 @@ macro_rules! impl_handle_api {
 
             query.into()
         }
+
+        /// One early STREAM buffered beside the packet spaces.
+        ///
+        /// The closure names [`s2n_quic_transport::connection::EarlyData`].
+        pub fn early_data_mut<Query, ProviderType, Outcome>(
+            &self,
+            query: Query,
+        ) -> core::result::Result<Outcome, s2n_quic_core::query::Error>
+        where
+            Query: FnOnce(&mut ProviderType) -> Outcome,
+            ProviderType: 'static,
+        {
+            use s2n_quic_core::query;
+            let mut query = query::Once::new_mut(query);
+
+            self.0
+                .early_data_mut(&mut query)
+                .map_err(|_| query::Error::ConnectionLockPoisoned)?;
+
+            query.into()
+        }
     };
 }
 

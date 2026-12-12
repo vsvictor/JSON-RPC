@@ -199,6 +199,9 @@ impl<Config: endpoint::Config> tx::Message for ConnectionTransmission<'_, '_, Co
                             .path()
                             .mtu_controller
                             .can_transmit(transmission_constraint))
+                    // A pending 0-RTT STREAM is the last packet in the datagram, so the
+                    // Initial must not grow to the full 1200 bytes and crowd it out.
+                    || space_manager.early_pending()
                 {
                     Some(PacketNumberSpace::ApplicationData)
                 } else if has_transmission(space_manager.handshake(), transmission_constraint) {
@@ -394,6 +397,17 @@ impl<Config: endpoint::Config> tx::Message for ConnectionTransmission<'_, '_, Co
                         encoder
                     }
                 }
+            } else if space_manager.early_pending() {
+                self.context.min_packet_len = pn_space_to_pad
+                    .filter(|pn_space| pn_space.is_application_data())
+                    .map(|_| encoder.capacity());
+                match encode_zero_rtt(space_manager, &mut self.context, encoder) {
+                    Ok((outcome, encoder)) => {
+                        *self.context.outcome += outcome;
+                        encoder
+                    }
+                    Err(error) => error.take_buffer(),
+                }
             } else {
                 encoder
             };
@@ -472,4 +486,121 @@ fn has_transmission<P: transmission::interest::Provider>(
 ) -> bool {
     transmission_interest_provider
         .is_some_and(|provider| provider.can_transmit(transmission_constraint))
+}
+
+/// Seal one client STREAM as a 0-RTT packet. The payload carries an explicit
+/// length so the bytes that pad the datagram stay PADDING frames.
+fn encode_zero_rtt<'a, Config: endpoint::Config>(
+    space_manager: &mut PacketSpaceManager<Config>,
+    context: &mut ConnectionTransmissionContext<Config>,
+    buffer: EncoderBuffer<'a>,
+) -> Result<(transmission::Outcome, EncoderBuffer<'a>), PacketEncodingError<'a>> {
+    use s2n_codec::{encoder::scatter, Encoder, EncoderValue};
+    use s2n_quic_core::{
+        frame::ack_elicitation::AckElicitation,
+        packet::{
+            encoding::{PacketEncoder, PacketPayloadEncoder},
+            number::PacketNumberSpace,
+            zero_rtt::ZeroRtt,
+        },
+        varint::VarInt,
+    };
+
+    let Some(bytes) = space_manager.early.take_outbound() else {
+        return Err(PacketEncodingError::EmptyPayload(buffer));
+    };
+    if space_manager.zero_rtt_crypto().is_none() {
+        space_manager.early.restore_outbound(bytes);
+        return Err(PacketEncodingError::EmptyPayload(buffer));
+    }
+
+    struct StreamPayload<'b> {
+        data: &'b [u8],
+    }
+
+    fn stream_body_len(data_len: usize) -> usize {
+        let len = u64::try_from(data_len).unwrap_or(0);
+        let len_size = VarInt::try_from(len)
+            .map(|value| value.encoding_size())
+            .unwrap_or(1);
+        // tag + stream id 0 + length + data
+        1 + VarInt::from_u8(0).encoding_size() + len_size + data_len
+    }
+
+    impl PacketPayloadEncoder for StreamPayload<'_> {
+        fn encoding_size_hint<E: Encoder>(&mut self, encoder: &E, minimum_len: usize) -> usize {
+            let body = stream_body_len(self.data.len());
+            if body > encoder.remaining_capacity() {
+                return 0;
+            }
+            let want = body.max(minimum_len);
+            want.min(encoder.remaining_capacity())
+        }
+
+        fn encode(
+            &mut self,
+            buffer: &mut scatter::Buffer,
+            minimum_len: usize,
+            _header_len: usize,
+            _tag_len: usize,
+        ) {
+            // FIN | LEN, offset omitted, so padding after the frame is not data.
+            let len = u64::try_from(self.data.len()).unwrap_or(0);
+            0x0bu8.encode(buffer);
+            VarInt::from_u8(0).encode(buffer);
+            VarInt::try_from(len)
+                .unwrap_or(VarInt::from_u8(0))
+                .encode(buffer);
+            buffer.write_slice(self.data);
+            let written = stream_body_len(self.data.len());
+            if written < minimum_len {
+                buffer.write_repeated(minimum_len - written, 0);
+            }
+        }
+    }
+
+    let packet_number = PacketNumberSpace::ApplicationData.new_packet_number(VarInt::from_u8(0));
+    let destination_connection_id = context.path().peer_connection_id;
+    let source_connection_id = context.path_manager[context.path_id].local_connection_id;
+    let packet = ZeroRtt {
+        version: context.quic_version,
+        destination_connection_id,
+        source_connection_id,
+        packet_number,
+        payload: StreamPayload { data: bytes.as_ref() },
+    };
+    let before = buffer.capacity();
+    // End the crypto borrow before `early` is touched again.
+    let encoded = {
+        let crypto = space_manager
+            .zero_rtt_crypto_mut()
+            .expect("checked above");
+        packet.encode_packet(
+            &mut crypto.key,
+            &crypto.header_key,
+            packet_number,
+            context.min_packet_len,
+            buffer,
+        )
+    };
+    match encoded {
+        Ok((_protected, buffer)) => {
+            let written = before - buffer.capacity();
+            space_manager.early.mark_sent(bytes);
+            let mut outcome = transmission::Outcome::default();
+            outcome.ack_elicitation = AckElicitation::Eliciting;
+            outcome.is_congestion_controlled = true;
+            outcome.bytes_sent = written;
+            outcome.bytes_progressed = space_manager
+                .early
+                .sent_len()
+                .and_then(|len| usize::try_from(len).ok())
+                .unwrap_or(0);
+            Ok((outcome, buffer))
+        }
+        Err(error) => {
+            space_manager.early.restore_outbound(bytes);
+            Err(error)
+        }
+    }
 }

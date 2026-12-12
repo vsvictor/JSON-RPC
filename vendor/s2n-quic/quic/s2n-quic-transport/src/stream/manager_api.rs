@@ -142,4 +142,9 @@ pub trait Manager:
 
     /// Returns whether or not streams have data to send
     fn has_pending_streams(&self) -> bool;
+
+    /// Open client bidi stream 0 after early data was sealed, so a 1-RTT
+    /// response is not `STREAM_STATE_ERROR`. The send side is already finished
+    /// at `final_len` and does not emit another STREAM.
+    fn open_early_local_bidi(&mut self, _final_len: VarInt) {}
 }

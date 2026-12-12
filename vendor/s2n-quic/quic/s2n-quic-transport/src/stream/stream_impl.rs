@@ -124,6 +124,10 @@ pub trait StreamTrait: StreamInterestProvider + timer::Provider + core::fmt::Deb
 
     // These functions are called from the client API
 
+    /// The bytes were already sealed in a 0-RTT packet. A later `finish` must
+    /// not emit an empty STREAM at offset 0.
+    fn note_early_sent(&mut self, _final_len: VarInt) {}
+
     fn poll_request(
         &mut self,
         request: &mut ops::Request,
@@ -191,6 +195,10 @@ impl StreamImpl {
 }
 
 impl StreamTrait for StreamImpl {
+    fn note_early_sent(&mut self, final_len: VarInt) {
+        self.send_stream.note_early_sent(final_len);
+    }
+
     fn new(config: StreamConfig) -> StreamImpl {
         let receive_is_closed = config.stream_id.stream_type().is_unidirectional()
             && config.stream_id.initiator() == config.local_endpoint_type;

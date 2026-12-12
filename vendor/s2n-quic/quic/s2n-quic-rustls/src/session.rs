@@ -257,11 +257,17 @@ impl Session {
             if let Some(crypto_data) = crypto_data {
                 self.receive(&crypto_data)?;
             } else if has_tried_receive {
-                return self.poll_complete_handshake(context);
-                // If there's nothing to receive then we're done for now
+                let done = self.poll_complete_handshake(context)?;
+                if done.is_ready() {
+                    // The NewSessionTicket is queued as the handshake completes.
+                    // Pull those bytes before this poll returns.
+                    self.write_handshake_bytes(context)?;
+                }
+                return done.map(Ok);
             }
 
-            if let Poll::Ready(()) = self.poll_complete_handshake(context)? {
+            if self.poll_complete_handshake(context)?.is_ready() {
+                self.write_handshake_bytes(context)?;
                 return Poll::Ready(Ok(()));
             }
 
@@ -275,74 +281,91 @@ impl Session {
                     keys,
                     s2n_quic_core::crypto::tls::CipherSuite::TLS_AES_128_GCM_SHA256,
                 );
-                context.on_zero_rtt_keys(key, header_key, self.application_parameters()?)?;
+                // Transport parameters may still be absent when the early secret
+                // exists. The keys are stored either way; this call does not parse them.
+                let parameters = self.application_parameters().unwrap_or(
+                    s2n_quic_core::crypto::tls::ApplicationParameters {
+                        transport_parameters: &[],
+                    },
+                );
+                context.on_zero_rtt_keys(key, header_key, parameters)?;
             }
 
-            loop {
-                // make sure we can send data before pulling it out of rustls
-                let can_send = match self.tx_phase {
-                    HandshakePhase::Initial => context.can_send_initial(),
-                    HandshakePhase::Handshake => context.can_send_handshake(),
-                    HandshakePhase::Application => context.can_send_application(),
-                };
+            self.write_handshake_bytes(context)?;
+        }
+    }
 
-                if !can_send {
-                    break;
+    /// Pull rustls handshake bytes, including a NewSessionTicket, into the
+    /// packet space that matches `tx_phase`.
+    fn write_handshake_bytes<C: tls::Context<Self>>(
+        &mut self,
+        context: &mut C,
+    ) -> Result<(), transport::Error> {
+        loop {
+            // make sure we can send data before pulling it out of rustls
+            let can_send = match self.tx_phase {
+                HandshakePhase::Initial => context.can_send_initial(),
+                HandshakePhase::Handshake => context.can_send_handshake(),
+                HandshakePhase::Application => context.can_send_application(),
+            };
+
+            if !can_send {
+                break;
+            }
+
+            let mut transmission_buffer = vec![];
+
+            let key_change = self.connection.write_hs(&mut transmission_buffer);
+
+            // if we didn't upgrade the key or transmit anything then we're waiting for
+            // more reads
+            if key_change.is_none() && transmission_buffer.is_empty() {
+                break;
+            }
+
+            // fill the correct buffer according to the handshake phase
+            match self.tx_phase {
+                HandshakePhase::Initial => context.send_initial(transmission_buffer.into()),
+                HandshakePhase::Handshake => context.send_handshake(transmission_buffer.into()),
+                HandshakePhase::Application => {
+                    context.send_application(transmission_buffer.into())
                 }
+            }
 
-                let mut transmission_buffer = vec![];
+            if let Some(key_change) = key_change {
+                let cipher_suite = self
+                    .connection
+                    .negotiated_cipher_suite()
+                    .expect("cipher_suite should be negotiated")
+                    .suite();
+                match key_change {
+                    quic::KeyChange::Handshake { keys } => {
+                        let (key, header_key) = PacketKeys::new(keys, cipher_suite);
 
-                let key_change = self.connection.write_hs(&mut transmission_buffer);
+                        context.on_handshake_keys(key, header_key)?;
 
-                // if we didn't upgrade the key or transmit anything then we're waiting for
-                // more reads
-                if key_change.is_none() && transmission_buffer.is_empty() {
-                    break;
-                }
-
-                // fill the correct buffer according to the handshake phase
-                match self.tx_phase {
-                    HandshakePhase::Initial => context.send_initial(transmission_buffer.into()),
-                    HandshakePhase::Handshake => context.send_handshake(transmission_buffer.into()),
-                    HandshakePhase::Application => {
-                        context.send_application(transmission_buffer.into())
+                        // Transition both phases to Handshake
+                        self.tx_phase.transition();
+                        self.rx_phase.transition();
                     }
-                }
+                    quic::KeyChange::OneRtt { keys, next } => {
+                        let (key, header_key) = OneRttKey::new(keys, next, cipher_suite);
 
-                if let Some(key_change) = key_change {
-                    let cipher_suite = self
-                        .connection
-                        .negotiated_cipher_suite()
-                        .expect("cipher_suite should be negotiated")
-                        .suite();
-                    match key_change {
-                        quic::KeyChange::Handshake { keys } => {
-                            let (key, header_key) = PacketKeys::new(keys, cipher_suite);
+                        // at this point we should have both SNI and ALPN values
+                        self.emit_events(context)?;
 
-                            context.on_handshake_keys(key, header_key)?;
+                        let application_parameters = self.application_parameters()?;
 
-                            // Transition both phases to Handshake
-                            self.tx_phase.transition();
-                            self.rx_phase.transition();
-                        }
-                        quic::KeyChange::OneRtt { keys, next } => {
-                            let (key, header_key) = OneRttKey::new(keys, next, cipher_suite);
+                        context.on_one_rtt_keys(key, header_key, application_parameters)?;
 
-                            // at this point we should have both SNI and ALPN values
-                            self.emit_events(context)?;
-
-                            let application_parameters = self.application_parameters()?;
-
-                            context.on_one_rtt_keys(key, header_key, application_parameters)?;
-
-                            // Transition the tx_phase to Application
-                            // Note: the rx_phase is transitioned when the handshake is complete
-                            self.tx_phase.transition();
-                        }
+                        // Transition the tx_phase to Application
+                        // Note: the rx_phase is transitioned when the handshake is complete
+                        self.tx_phase.transition();
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn emit_events<C: tls::Context<Self>>(
@@ -398,6 +421,23 @@ impl tls::Session for Session {
         // returning with an error
         self.emit_events(context)?;
         result
+    }
+
+    fn process_post_handshake_message<C: tls::Context<Self>>(
+        &mut self,
+        context: &mut C,
+    ) -> Result<(), transport::Error> {
+        // The client's handshake is already complete when the ticket arrives.
+        match self.poll_impl(context) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Ok(()),
+        }
+    }
+
+    fn should_discard_session(&self) -> bool {
+        // Discarding the session drops the NewSessionTicket that rustls has
+        // not yet stored. The next connect would have no early-data keys.
+        false
     }
 }
 

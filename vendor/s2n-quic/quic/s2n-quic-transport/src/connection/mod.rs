@@ -38,6 +38,7 @@ pub(crate) use transmission::{ConnectionTransmission, ConnectionTransmissionCont
 
 pub use api::Connection;
 pub use connection_impl::ConnectionImpl as Implementation;
+pub use crate::space::EarlyData;
 pub use connection_trait::Lock;
 pub use open_token::Pair as OpenToken;
 /// re-export core

@@ -382,6 +382,8 @@ impl<Config: endpoint::Config> ConnectionImpl<Config> {
             random_generator,
         ) {
             Poll::Ready(Ok(())) => {
+                // Open the local 0-RTT stream before a stored 1-RTT response is parsed.
+                self.note_zero_rtt_progress()?;
                 // Process any stored application packets since the application keys should now exist
                 if self.space_manager.application().is_some()
                     && self.stored_packet_type == Some(PacketNumberSpace::ApplicationData)
@@ -419,6 +421,8 @@ impl<Config: endpoint::Config> ConnectionImpl<Config> {
             }
         }
 
+        self.note_zero_rtt_progress()?;
+
         //= https://www.rfc-editor.org/rfc/rfc9000#section-7.1
         //#
         //#   Client                                                  Server
@@ -444,9 +448,11 @@ impl<Config: endpoint::Config> ConnectionImpl<Config> {
         if matches!(self.state, ConnectionState::Handshaking)
             && self.space_manager.is_handshake_complete()
         {
-            // Move into the HandshakeCompleted state. This will signal the
-            // necessary interest to hand over the connection to the application.
-            self.accept_state = AcceptState::HandshakeCompleted;
+            // A 0-RTT handoff already moved accept_state forward. Setting it
+            // again would deliver the connection a second time.
+            if self.accept_state == AcceptState::Handshaking {
+                self.accept_state = AcceptState::HandshakeCompleted;
+            }
             // Move the connection into the active state.
             self.state = ConnectionState::Active;
 
@@ -463,6 +469,66 @@ impl<Config: endpoint::Config> ConnectionImpl<Config> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Hand the connection over while `ConnectionState` is still handshaking,
+    /// once 0-RTT keys exist, and replay a received STREAM after 1-RTT keys exist.
+    fn note_zero_rtt_progress(&mut self) -> Result<(), connection::Error> {
+        if self.space_manager.early.keys_ready()
+            && self.accept_state == AcceptState::Handshaking
+        {
+            self.accept_state = AcceptState::HandshakeCompleted;
+        }
+
+        if self.space_manager.application().is_some() {
+            let open_len = if Config::ENDPOINT_TYPE.is_client() {
+                self.space_manager.early.take_local_open()
+            } else {
+                None
+            };
+            let skip_pn = self.space_manager.early.take_pn_skip();
+            if let Some((space, _)) = self.space_manager.application_mut() {
+                if let Some(len) = open_len {
+                    let final_len = s2n_quic_core::varint::VarInt::try_from(len)
+                        .unwrap_or(s2n_quic_core::varint::VarInt::from_u8(0));
+                    space.stream_manager.open_early_local_bidi(final_len);
+                }
+                if skip_pn {
+                    let pn0 = PacketNumberSpace::ApplicationData
+                        .new_packet_number(s2n_quic_core::varint::VarInt::from_u8(0));
+                    space.tx_packet_numbers.on_transmit(pn0);
+                }
+            }
+        }
+
+        self.install_early_streams()?;
+
+        if self.space_manager.is_handshake_confirmed() {
+            self.space_manager.early.confirm();
+        }
+        Ok(())
+    }
+
+    /// Inject one received 0-RTT STREAM into the application space, once.
+    fn install_early_streams(&mut self) -> Result<(), connection::Error> {
+        if self.space_manager.application().is_none() {
+            return Ok(());
+        }
+        let Some(bytes) = self.space_manager.early.take_replay() else {
+            return Ok(());
+        };
+        let Some((space, _)) = self.space_manager.application_mut() else {
+            return Ok(());
+        };
+        let frame = s2n_quic_core::frame::Stream {
+            stream_id: s2n_quic_core::varint::VarInt::from_u8(0),
+            offset: s2n_quic_core::varint::VarInt::from_u8(0),
+            is_last_frame: true,
+            is_fin: true,
+            data: bytes.as_ref(),
+        };
+        space.stream_manager.on_data(&frame)?;
         Ok(())
     }
 
@@ -1949,6 +2015,11 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
             }
             // notify the connection a packet was processed
             self.on_processed_packet(&processed_packet, subscriber)?;
+            // HANDSHAKE_DONE confirms the client's early data. The server
+            // confirms inside `on_handshake_complete`.
+            if self.space_manager.is_handshake_confirmed() {
+                self.space_manager.early.confirm();
+            }
         } else {
             let path = &self.path_manager[path_id];
             publisher.on_packet_dropped(event::builder::PacketDropped {
@@ -2028,7 +2099,7 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
         &mut self,
         datagram: &DatagramInfo,
         _path_id: path::Id,
-        _packet: ProtectedZeroRtt,
+        packet: ProtectedZeroRtt,
         packet_len: usize,
         subscriber: &mut Config::EventSubscriber,
         _packet_interceptor: &mut Config::PacketInterceptor,
@@ -2037,18 +2108,37 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
 
         publisher.on_packet_received(event::builder::PacketReceived {
             packet_header: event::builder::PacketHeader::ZeroRtt {
-                // FIXME: replace with PacketHeader::new when we support zero-rtt.
                 number: 0,
                 version: publisher.quic_version(),
             },
             packet_len,
         });
-        //= https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
-        //= type=TODO
-        //= tracking-issue=339
-        //# If the packet is a 0-RTT packet, the server MAY buffer a limited
-        //# number of these packets in anticipation of a late-arriving Initial
-        //# packet.
+
+        // A coalesced Initial already polled TLS, so the 0-RTT keys are present
+        // for the packet that follows it in the same datagram. The decrypt
+        // borrow ends before the inbound buffer is stored.
+        let data = {
+            let Some(crypto) = self.space_manager.zero_rtt_crypto() else {
+                return Ok(());
+            };
+            let largest = PacketNumberSpace::ApplicationData
+                .new_packet_number(s2n_quic_core::varint::VarInt::from_u8(0));
+            let encrypted = match packet.unprotect(&crypto.header_key, largest) {
+                Ok(packet) => packet,
+                Err(_) => return Ok(()),
+            };
+            let clear = match encrypted.decrypt(&crypto.key) {
+                Ok(packet) => packet,
+                Err(_) => return Ok(()),
+            };
+            crate::space::parse_early_stream(clear.payload.into_less_safe_slice())
+        };
+        if let Some(data) = data {
+            self.space_manager
+                .early
+                .deliver_inbound(Bytes::from(data));
+            self.install_early_streams()?;
+        }
 
         Ok(())
     }
@@ -2428,6 +2518,12 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
         }
     }
 
+    #[inline]
+    fn early_data_mut(&mut self, query: &mut dyn query::QueryMut) {
+        query.execute_mut(&mut self.space_manager.early);
+        self.wakeup_handle.wakeup();
+    }
+
     fn with_event_publisher<F>(
         &mut self,
         timestamp: Timestamp,
@@ -2474,6 +2570,13 @@ impl<Config: endpoint::Config> transmission::interest::Provider for ConnectionIm
     ) -> transmission::interest::Result {
         if self.timers.pacing_timer.is_armed() {
             // If the pacing timer is armed, it is too early to transmit
+            return Ok(());
+        }
+
+        // The application has 0-RTT keys and has not queued the STREAM yet.
+        // Sending the Initial now would let the handshake finish before the
+        // early packet exists.
+        if self.space_manager.early.hold_handshake() {
             return Ok(());
         }
 
