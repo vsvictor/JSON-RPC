@@ -179,6 +179,11 @@ impl LocalAddress {
         }
         // only update the local address if it's specified
         ensure!(!other.is_unspecified());
+        // A later packet may fill an unspecified address. It does not replace
+        // a chosen local IP: path 1 keeps the address it was opened from.
+        if !self.is_unspecified() && self.unmap().ip() != other.unmap().ip() {
+            return;
+        }
 
         *self = *other;
     }

@@ -1126,9 +1126,9 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
                     self.space_manager.is_handshake_confirmed(),
                 );
                 let path_id = self.path_manager.active_path_id();
-                // The chosen path waits for its own pacing window. Falling back
-                // would put this document on a different path id.
-                let data_path_id = self.path_manager.data_path_id();
+                // Validated paths share one document. Each sends while it can.
+                // An unvalidated path is not in this list.
+                let data_paths = self.path_manager.data_path_ids();
 
                 // Send an MTU probe if necessary and the handshake has been confirmed
                 // MTU probes are prioritized over other data so they are not blocked by the
@@ -1160,68 +1160,65 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
                     count += 1;
                 }
 
-                // Application data uses the validated path with the smallest last RTT.
+                // One document uses the sum of what each validated path can still send.
                 // Path id 0 stays the active path. PATH_CHALLENGE stays on its own path.
-                while self.path_manager[data_path_id].can_transmit(timestamp)
-                    && queue
-                        .push(ConnectionTransmission {
-                            context: transmission_context!(
-                                self,
-                                &mut outcome,
-                                data_path_id,
-                                timestamp,
-                                transmission::Mode::Normal,
-                                random_generator,
-                                subscriber,
-                                packet_interceptor,
-                            ),
-                            space_manager: &mut self.space_manager,
-                        })
-                        .is_ok()
-                {
-                    count += 1;
+                loop {
+                    let mut progressed = false;
+                    for data_path_id in data_paths.iter().copied() {
+                        if self.path_manager[data_path_id].can_transmit(timestamp)
+                            && queue
+                                .push(ConnectionTransmission {
+                                    context: transmission_context!(
+                                        self,
+                                        &mut outcome,
+                                        data_path_id,
+                                        timestamp,
+                                        transmission::Mode::Normal,
+                                        random_generator,
+                                        subscriber,
+                                        packet_interceptor,
+                                    ),
+                                    space_manager: &mut self.space_manager,
+                                })
+                                .is_ok()
+                        {
+                            count += 1;
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
                 }
 
                 if outcome.ack_elicitation.is_ack_eliciting() {
                     self.on_ack_eliciting_packet_sent(timestamp);
                 }
 
-                if let Some(edt) = self
-                    .path_manager
-                    .active_path()
-                    .congestion_controller
-                    .earliest_departure_time()
-                {
-                    if !edt.has_elapsed(timestamp) {
-                        // We can't transmit more until a future time, so arm the pacing
-                        // timer to pause transmission until the earliest departure time.
-
-                        //= https://www.rfc-editor.org/rfc/rfc9002#section-7.7
-                        //# A sender SHOULD pace sending of all in-flight packets based on input
-                        //# from the congestion controller.
-
-                        //= https://www.rfc-editor.org/rfc/rfc9002#section-7.7
-                        //# Senders MUST either use pacing or limit such bursts.
-                        self.timers.pacing_timer.set(edt);
-                    }
-                }
-                if data_path_id != self.path_manager.active_path_id() {
+                // Wake when the next validated path can send again.
+                //
+                //= https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+                //# A sender SHOULD pace sending of all in-flight packets based on input
+                //# from the congestion controller.
+                //
+                //= https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+                //# Senders MUST either use pacing or limit such bursts.
+                let mut next_departure = None;
+                for data_path_id in data_paths.iter().copied() {
                     if let Some(edt) = self.path_manager[data_path_id]
                         .congestion_controller
                         .earliest_departure_time()
                     {
                         if !edt.has_elapsed(timestamp) {
-                            let active_waiting = self
-                                .path_manager
-                                .active_path()
-                                .congestion_controller
-                                .earliest_departure_time()
-                                .is_some_and(|active| !active.has_elapsed(timestamp));
-                            if !active_waiting {
-                                self.timers.pacing_timer.set(edt);
-                            }
+                            next_departure = Some(match next_departure {
+                                Some(earlier) if earlier < edt => earlier,
+                                _ => edt,
+                            });
                         }
                     }
+                }
+                if let Some(edt) = next_departure {
+                    self.timers.pacing_timer.set(edt);
                 }
 
                 let meta = event::builder::ConnectionMeta {

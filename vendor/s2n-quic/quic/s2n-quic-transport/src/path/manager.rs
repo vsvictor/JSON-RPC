@@ -646,29 +646,67 @@ impl<Config: endpoint::Config> Manager<Config> {
             self.consume_abandon();
             self.apply_pending_sample(timestamp);
             self.try_open(timestamp, random_generator);
+            self.pin_extra_local();
         }
         self.publish_witness();
     }
 
-    pub fn data_path_id(&self) -> Id {
-        let active = self.active;
+    /// Path 1 keeps the local address it was opened from.
+    ///
+    /// A received datagram is matched by the peer address, so it can rewrite
+    /// this path's local address to path 0. The next send uses the chosen IP.
+    fn pin_extra_local(&mut self) {
+        if self.extra_abandoned {
+            return;
+        }
         let Some(extra) = self.extra_id else {
-            return path_id(active);
+            return;
         };
-        if self.extra_abandoned || !self.extra_validated || !self.extra_sampled {
-            return path_id(active);
+        if extra == self.active {
+            return;
+        }
+        let Some(ip) = self.chosen else {
+            return;
+        };
+        let port = core::net::SocketAddr::from(self.paths[self.active as usize].local_address()).port();
+        let local = s2n_quic_core::inet::SocketAddress::from(core::net::SocketAddr::new(ip, port));
+        self.paths[extra as usize]
+            .handle
+            .set_local_address(s2n_quic_core::path::LocalAddress::from(local));
+    }
+
+    /// Paths that may carry one document.
+    ///
+    /// Path 0 is always included. Path 1 is included only after it is validated,
+    /// has an RTT sample, and has not been abandoned. Each path then sends up to
+    /// the bytes it can still send. An unvalidated path is absent.
+    pub fn data_path_ids(&self) -> SmallVec<[Id; 2]> {
+        let mut ids = SmallVec::new();
+        ids.push(path_id(self.active));
+        if let Some(extra) = self.extra_data_id() {
+            ids.push(extra);
+        }
+        ids
+    }
+
+    pub fn carries_application_data(&self, id: Id) -> bool {
+        id == path_id(self.active) || self.extra_data_id() == Some(id)
+    }
+
+    fn extra_data_id(&self) -> Option<Id> {
+        let extra = self.extra_id?;
+        if self.extra_abandoned || !self.extra_validated || !self.extra_sampled || extra == self.active
+        {
+            return None;
         }
         let extra_path = &self.paths[extra as usize];
-        let active_path = &self.paths[active as usize];
+        let active_path = &self.paths[self.active as usize];
         if extra_path.rtt_estimator.first_rtt_sample().is_none()
             || active_path.rtt_estimator.first_rtt_sample().is_none()
         {
-            return path_id(active);
+            return None;
         }
-        if extra_path.rtt_estimator.latest_rtt() < active_path.rtt_estimator.latest_rtt() {
-            return path_id(extra);
-        }
-        path_id(active)
+        Some(path_id(extra))
     }
 
     pub fn on_path_abandon(&mut self, path_id_value: u64) {

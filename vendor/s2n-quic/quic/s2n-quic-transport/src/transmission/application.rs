@@ -40,13 +40,11 @@ impl<'a, Config: endpoint::Config> Payload<'a, Config> {
         dc_manager: &'a mut dc::Manager<Config>,
     ) -> Self {
         // MTU probes stay on the active path. Application data may leave on
-        // the scheduled path while path 0 stays active.
+        // each validated path, up to the bytes that path can still send.
         if transmission_mode == Mode::MtuProbing {
             debug_assert_eq!(path_id, path_manager.active_path_id());
         } else if transmission_mode != Mode::PathValidationOnly {
-            debug_assert!(
-                path_id == path_manager.active_path_id() || path_id == path_manager.data_path_id()
-            );
+            debug_assert!(path_manager.carries_application_data(path_id));
         }
 
         match transmission_mode {
