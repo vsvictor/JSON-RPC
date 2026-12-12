@@ -579,3 +579,101 @@ fn next_connection_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+
+    use super::SendDatagramError;
+    use crate::client_trust::QuicClientTrust;
+    use crate::identity::{quic_endpoint, quic_identity_from_pem};
+    use crate::profile::QuicProfile;
+    use crate::QUIC_ALPN;
+
+    #[tokio::test]
+    async fn engine_stubs_keep_datagrams_and_early_data_off() {
+        let profile = QuicProfile::default();
+        assert!(profile.datagrams);
+        assert!(profile.zero_rtt);
+
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+        let identity = quic_identity_from_pem(
+            issued.cert.pem().as_bytes(),
+            issued.key_pair.serialize_pem().as_bytes(),
+        )
+        .expect("identity");
+        let server =
+            quic_endpoint(SocketAddr::from(([127, 0, 0, 1], 0)), identity).expect("server");
+        let server_addr = server.clone();
+        let address = tokio::task::spawn_blocking(move || server_addr.local_addr())
+            .await
+            .expect("address join")
+            .expect("server address");
+        let mut trust = QuicClientTrust::new();
+        trust
+            .replace_roots(issued.cert.pem().as_bytes())
+            .expect("roots");
+        let (client, _report) = trust.endpoint(QUIC_ALPN, &profile).expect("client");
+
+        let accepted = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(5), server.accept())
+                .await
+                .expect("accept wait")
+                .expect("incoming");
+            let connection = incoming
+                .accept()
+                .expect("server accept")
+                .await
+                .expect("server handshake");
+            let _ = connection.accept_bi().await;
+        });
+
+        let connecting = client.connect(address, "localhost").expect("connect");
+        let connecting = match connecting.into_0rtt() {
+            Ok(_) => panic!("into_0rtt returned Ok"),
+            Err(connecting) => connecting,
+        };
+        let connection = tokio::time::timeout(Duration::from_secs(5), connecting)
+            .await
+            .expect("handshake wait")
+            .expect("handshake");
+
+        assert!(matches!(
+            connection.send_datagram(Bytes::from_static(b"ping")),
+            Err(SendDatagramError::UnsupportedByPeer)
+        ));
+        assert!(matches!(
+            connection.send_datagram(Bytes::from(vec![0u8; 1200])),
+            Err(SendDatagramError::UnsupportedByPeer)
+        ));
+        assert!(matches!(
+            connection.send_datagram(Bytes::from(vec![0u8; 1201])),
+            Err(SendDatagramError::TooLarge)
+        ));
+        assert!(matches!(
+            connection.read_datagram().await,
+            Err(SendDatagramError::UnsupportedByPeer)
+        ));
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(&waker);
+        let mut closed = std::pin::pin!(connection.closed());
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+
+        let (send, _recv) = tokio::time::timeout(Duration::from_secs(5), connection.open_bi())
+            .await
+            .expect("stream wait")
+            .expect("stream");
+        let mut stopped = std::pin::pin!(send.stopped());
+        assert!(matches!(
+            stopped.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+
+        accepted.abort();
+    }
+}
