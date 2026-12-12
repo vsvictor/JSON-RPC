@@ -371,6 +371,27 @@ impl<C: connection::Trait, L: connection::Lock<C>> ConnectionApiProvider for Con
             Ok(())
         })
     }
+
+    fn poll_peer_closed(&self, context: &Context) -> Poll<()> {
+        match self.api_poll_call(|conn| match conn.poll_peer_closed(context) {
+            Poll::Ready(()) => Poll::Ready(Ok::<(), connection::Error>(())),
+            Poll::Pending => Poll::Pending,
+        }) {
+            Poll::Ready(Ok(())) => Poll::Ready(()),
+            Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn peer_stop_code(
+        &self,
+        stream_id: stream::StreamId,
+    ) -> Option<s2n_quic_core::application::Error> {
+        self.api_write_call(|conn| {
+            Ok::<_, connection::Error>(conn.peer_stop_code(stream_id))
+        })
+        .ok()
+        .flatten()
+    }
 }
 
 /// Contains all secondary lists of Connections.

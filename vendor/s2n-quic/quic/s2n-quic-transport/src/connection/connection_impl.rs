@@ -156,6 +156,16 @@ impl From<connection::Error> for ConnectionState {
     }
 }
 
+fn remote_close(error: connection::Error) -> bool {
+    match error {
+        connection::Error::Closed { initiator, .. }
+        | connection::Error::Transport { initiator, .. }
+        | connection::Error::Application { initiator, .. } => initiator.is_remote(),
+        connection::Error::StatelessReset { .. } => true,
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
 pub struct ConnectionImpl<Config: endpoint::Config> {
     /// The local ID registry which should be utilized by the connection
@@ -184,6 +194,8 @@ pub struct ConnectionImpl<Config: endpoint::Config> {
     wakeup_handle: Arc<WakeupHandle<InternalConnectionId>>,
     /// A Waker to the connection.
     waker: Waker,
+    /// Wakes `poll_peer_closed` after a peer `CONNECTION_CLOSE`.
+    peer_close_waker: Option<Waker>,
     event_context: EventContext<Config>,
     /// Stores packets that arrive before we have generated the next packet space
     packet_buffer: Vec<u8>,
@@ -850,6 +862,7 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
             space_manager: parameters.space_manager,
             wakeup_handle,
             waker,
+            peer_close_waker: None,
             event_context,
             packet_buffer: Vec::new(),
             stored_packet_type: None,
@@ -957,6 +970,11 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
         // Update the connection state based on the type of error
         self.state = error.into();
         self.error = Err(error);
+        if remote_close(error) {
+            if let Some(waker) = self.peer_close_waker.take() {
+                waker.wake();
+            }
+        }
 
         // Disable access to the connection from concurrent open attempts.
         self.open_registry = None;
@@ -2494,6 +2512,28 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
 
     fn error(&self) -> Option<connection::Error> {
         self.error.err()
+    }
+
+    fn poll_peer_closed(&mut self, context: &Context) -> Poll<()> {
+        if self.error.err().is_some_and(remote_close) {
+            return Poll::Ready(());
+        }
+        self.peer_close_waker = Some(context.waker().clone());
+        if self.error.err().is_some_and(remote_close) {
+            self.peer_close_waker = None;
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+
+    fn peer_stop_code(
+        &mut self,
+        stream_id: stream::StreamId,
+    ) -> Option<s2n_quic_core::application::Error> {
+        let Some((space, _)) = self.space_manager.application_mut() else {
+            return None;
+        };
+        space.stream_manager.peer_stop_code(stream_id)
     }
 
     #[inline]

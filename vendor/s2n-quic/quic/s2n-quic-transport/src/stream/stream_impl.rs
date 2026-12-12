@@ -133,6 +133,11 @@ pub trait StreamTrait: StreamInterestProvider + timer::Provider + core::fmt::Deb
         request: &mut ops::Request,
         context: Option<&Context>,
     ) -> Result<ops::Response, StreamError>;
+
+    /// Application error from the peer's `STOP_SENDING` on the send side.
+    fn peer_stop_code(&mut self) -> Option<s2n_quic_core::application::Error> {
+        None
+    }
 }
 
 /// The implementation of a `Stream`.
@@ -195,6 +200,10 @@ impl StreamImpl {
 }
 
 impl StreamTrait for StreamImpl {
+    fn peer_stop_code(&mut self) -> Option<s2n_quic_core::application::Error> {
+        self.send_stream.peer_stop_code()
+    }
+
     fn note_early_sent(&mut self, final_len: VarInt) {
         self.send_stream.note_early_sent(final_len);
     }

@@ -392,6 +392,13 @@ impl SendStream {
         self.0.stream_id
     }
 
+    /// Application error from the peer's `STOP_SENDING`. A local reset stays `None`.
+    pub fn peer_stop_code(&self) -> Option<application::Error> {
+        self.0
+            .connection
+            .peer_stop_code(self.0.stream_id)
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.0.connection
     }

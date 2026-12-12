@@ -227,6 +227,18 @@ macro_rules! impl_handle_api {
             self.0.close(error_code)
         }
 
+        /// Polls until the peer closes the connection.
+        ///
+        /// A close started on this handle stays pending. One poll before the
+        /// peer closes returns [`Poll::Pending`](core::task::Poll::Pending).
+        #[inline]
+        pub fn poll_peer_closed(
+            &self,
+            cx: &mut core::task::Context,
+        ) -> core::task::Poll<()> {
+            self.0.poll_peer_closed(cx)
+        }
+
         /// API for querying the connection's
         /// [`Subscriber::ConnectionContext`](crate::provider::event::Subscriber::ConnectionContext).
         ///

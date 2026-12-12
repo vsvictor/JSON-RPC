@@ -598,6 +598,15 @@ impl SendStream {
         self.0.id().into()
     }
 
+    /// Application error from the peer's `STOP_SENDING`.
+    ///
+    /// `None` means the peer has not stopped this stream. A reset this
+    /// endpoint started does not fill the code.
+    #[inline]
+    pub fn peer_stop_code(&self) -> Option<u64> {
+        self.0.peer_stop_code().map(u64::from)
+    }
+
     impl_connection_api!(|stream| crate::connection::Handle(stream.0.connection().clone()));
 
     impl_send_stream_api!(|stream, dispatch| dispatch!(stream.0));

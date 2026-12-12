@@ -167,6 +167,18 @@ impl Connection {
             .close_connection(Some(connection::Error::application(error_code)));
     }
 
+    /// Ready once the peer has closed the connection. A local close stays pending.
+    #[inline]
+    pub fn poll_peer_closed(&self, context: &Context) -> Poll<()> {
+        self.api.poll_peer_closed(context)
+    }
+
+    /// Application error from the peer's `STOP_SENDING` on this stream.
+    #[inline]
+    pub fn peer_stop_code(&self, stream_id: StreamId) -> Option<application::Error> {
+        self.api.peer_stop_code(stream_id)
+    }
+
     #[inline]
     pub fn server_name(&self) -> Result<Option<ServerName>, connection::Error> {
         self.api.server_name()

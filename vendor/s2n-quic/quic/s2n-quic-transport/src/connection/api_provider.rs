@@ -79,4 +79,11 @@ pub(crate) trait ConnectionApiProvider: Sync + Send {
     fn datagram_mut(&self, query: &mut dyn QueryMut) -> Result<(), connection::Error>;
 
     fn early_data_mut(&self, query: &mut dyn QueryMut) -> Result<(), connection::Error>;
+
+    fn poll_peer_closed(&self, context: &Context) -> Poll<()>;
+
+    fn peer_stop_code(
+        &self,
+        stream_id: s2n_quic_core::stream::StreamId,
+    ) -> Option<s2n_quic_core::application::Error>;
 }

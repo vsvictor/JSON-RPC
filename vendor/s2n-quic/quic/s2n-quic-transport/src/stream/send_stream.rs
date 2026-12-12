@@ -457,6 +457,8 @@ pub struct SendStream {
     final_state_observed: bool,
     /// Marks the stream as detached from the application
     detached: bool,
+    /// Application error from a peer `STOP_SENDING`. A local reset does not set this.
+    peer_stop: Option<application::Error>,
 }
 
 impl SendStream {
@@ -491,6 +493,7 @@ impl SendStream {
             write_waiter: None,
             final_state_observed: is_closed,
             detached: is_closed,
+            peer_stop: None,
         };
 
         if is_closed {
@@ -572,6 +575,8 @@ impl SendStream {
         //# the RESET_STREAM frame it sends, but it can use any application error
         //# code.
         let error = StreamError::stream_reset(frame.application_error_code.into());
+        // The code belongs to this frame even when a local reset already closed the sender.
+        self.peer_stop = Some(frame.application_error_code.into());
 
         if self.init_reset(ResetSource::StopSendingFrame, error) == InitResetResult::ResetInitiated
         {
@@ -728,6 +733,11 @@ impl SendStream {
         if self.detached {
             self.detach();
         }
+    }
+
+    /// Application error carried by the peer's `STOP_SENDING`, if that frame arrived.
+    pub fn peer_stop_code(&self) -> Option<application::Error> {
+        self.peer_stop
     }
 
     // These functions are called from the client API

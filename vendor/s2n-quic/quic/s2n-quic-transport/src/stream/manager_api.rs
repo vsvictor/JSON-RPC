@@ -140,6 +140,14 @@ pub trait Manager:
         context: Option<&Context>,
     ) -> Result<ops::Response, StreamError>;
 
+    /// Application error from the peer's `STOP_SENDING` on this stream.
+    fn peer_stop_code(
+        &mut self,
+        _stream_id: StreamId,
+    ) -> Option<s2n_quic_core::application::Error> {
+        None
+    }
+
     /// Returns whether or not streams have data to send
     fn has_pending_streams(&self) -> bool;
 

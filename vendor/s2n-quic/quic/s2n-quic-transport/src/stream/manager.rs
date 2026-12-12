@@ -999,6 +999,18 @@ impl<S: 'static + StreamTrait> stream::Manager for AbstractStreamManager<S> {
         )
     }
 
+    fn peer_stop_code(
+        &mut self,
+        stream_id: StreamId,
+    ) -> Option<s2n_quic_core::application::Error> {
+        self.inner
+            .streams
+            .with_stream(stream_id, &mut self.inner.stream_controller, |stream| {
+                stream.peer_stop_code()
+            })
+            .flatten()
+    }
+
     fn open_early_local_bidi(&mut self, final_len: VarInt) {
         if self.early_local.is_some() || self.inner.local_endpoint_type.is_server() {
             return;

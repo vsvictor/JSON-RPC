@@ -493,10 +493,13 @@ impl Connection {
         }
     }
 
-    /// Peer close is observed by `accept_bi` and `accept_uni`. This future
-    /// stays pending so a `select` can also wait on shutdown.
+    /// Completes when the peer closes the connection.
+    ///
+    /// One poll before that close stays `Pending`. A close started on this
+    /// connection does not complete the future.
     pub fn closed(&self) -> impl Future<Output = ()> + Send {
-        std::future::pending()
+        let handle = self.handle.clone();
+        std::future::poll_fn(move |cx| handle.poll_peer_closed(cx))
     }
 
     pub fn close(&self, code: VarInt, _reason: &[u8]) {
@@ -757,12 +760,19 @@ impl SendStream {
         }
     }
 
-    /// Peer stop codes are not observed. The future does not borrow the stream,
-    /// so a writer can keep using it. `Ok(None)` is a normal finish.
+    /// `Ok(None)` when the peer has not stopped the stream.
+    ///
+    /// `Ok(Some(code))` is the application error from the peer's `STOP_SENDING`.
+    /// A reset started on this stream does not fill the code. The future does
+    /// not borrow the stream, so a writer can keep using it.
     pub fn stopped(
         &self,
     ) -> impl Future<Output = Result<Option<VarInt>, ConnectionError>> + Send + 'static {
-        std::future::ready(Ok(None))
+        let code = match &self.kind {
+            SendKind::Live(inner) => inner.peer_stop_code().map(VarInt),
+            SendKind::Buffer { .. } | SendKind::Reply { .. } => None,
+        };
+        std::future::ready(Ok(code))
     }
 
     pub(crate) fn poll_send(
@@ -1086,6 +1096,81 @@ mod tests {
         ));
 
         accepted.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_close_completes_and_reset_returns_the_stop_code() {
+        use super::VarInt;
+        use crate::{QUIC_NO_ERROR, QUIC_REQUEST_CANCELLED};
+
+        let (connection, peer) = connected_pair(QuicProfile::default()).await;
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(&waker);
+        let mut closed = std::pin::pin!(connection.closed());
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+
+        let (mut local_send, _local_recv) =
+            tokio::time::timeout(Duration::from_secs(5), connection.open_bi())
+                .await
+                .expect("local open")
+                .expect("local stream");
+        let (_peer_send, peer_recv) =
+            tokio::time::timeout(Duration::from_secs(5), peer.accept_bi())
+                .await
+                .expect("local accept wait")
+                .expect("local accept");
+        let mut stopped = std::pin::pin!(local_send.stopped());
+        assert!(matches!(
+            stopped.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        local_send
+            .reset(VarInt::from_u32(1))
+            .expect("local reset");
+        let mut stopped = std::pin::pin!(local_send.stopped());
+        assert!(matches!(
+            stopped.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        drop(peer_recv);
+
+        let (send, _recv) = tokio::time::timeout(Duration::from_secs(5), connection.open_bi())
+            .await
+            .expect("open")
+            .expect("stream");
+        let (_peer_send, mut peer_recv) =
+            tokio::time::timeout(Duration::from_secs(5), peer.accept_bi())
+                .await
+                .expect("accept wait")
+                .expect("accept");
+        let mut stopped = std::pin::pin!(send.stopped());
+        assert!(matches!(
+            stopped.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        peer_recv
+            .stop(VarInt::from_u32(QUIC_REQUEST_CANCELLED))
+            .expect("peer stop");
+        let seen = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut stopped = std::pin::pin!(send.stopped());
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(&waker);
+                if let Poll::Ready(Ok(Some(code))) = stopped.as_mut().poll(&mut cx) {
+                    return code;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stop wait");
+        assert_eq!(seen.into_inner(), u64::from(QUIC_REQUEST_CANCELLED));
+
+        peer.close(VarInt::from_u32(QUIC_NO_ERROR), b"");
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("peer close");
+        println!("witness peer close completed closed(); stop code 0x10c");
     }
 
     async fn connected_pair(profile: QuicProfile) -> (super::Connection, super::Connection) {

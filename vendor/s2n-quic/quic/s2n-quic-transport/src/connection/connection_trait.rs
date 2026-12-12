@@ -541,6 +541,19 @@ pub trait ConnectionTrait: 'static + Send + Sized {
 
     fn early_data_mut(&mut self, query: &mut dyn query::QueryMut);
 
+    /// Becomes ready when the peer has closed this connection.
+    fn poll_peer_closed(&mut self, _context: &Context) -> Poll<()> {
+        Poll::Pending
+    }
+
+    /// Application error from the peer's `STOP_SENDING` on this stream.
+    fn peer_stop_code(
+        &mut self,
+        _stream_id: stream::StreamId,
+    ) -> Option<s2n_quic_core::application::Error> {
+        None
+    }
+
     fn with_event_publisher<F>(
         &mut self,
         timestamp: Timestamp,
