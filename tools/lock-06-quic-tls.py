@@ -13,11 +13,11 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/src/client_trust.rs",
-        "47a6924730e5269bba8401e763e0f6cac054a5799850c6b9e39257772754afdc",
+        "e7b7e41671dfeb2d80e28ed4cf76ae24a85b45476b91f37f527bd7b316ebd2a7",
     ),
     (
         "json-rpc-quic/src/identity.rs",
-        "108b10d28d0439698c82a90b231889c81477a589c51989a19b66cdf15ef952d6",
+        "ffaaef864e6cd5001734e1e34fdfda05d23763c15d03394cd6497e69456d558c",
     ),
     (
         "json-rpc-quic/src/client/transports/quic.rs",

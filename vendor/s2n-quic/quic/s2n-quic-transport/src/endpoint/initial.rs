@@ -26,7 +26,7 @@ use s2n_quic_core::{
     transport::{
         self,
         parameters::{
-            InitialMaxPathId, MtuProbingCompleteSupport, ServerTransportParameters,
+            InitialMaxPathId, MinAckDelay, MtuProbingCompleteSupport, ServerTransportParameters,
             VersionInformation,
         },
     },
@@ -243,6 +243,9 @@ impl<Config: endpoint::Config> endpoint::Endpoint<Config> {
             transport_parameters.initial_max_path_id = value;
         }
         transport_parameters.version_information = VersionInformation::offer(wire_version);
+        if self.ack_frequency {
+            transport_parameters.min_ack_delay = MinAckDelay::advertise();
+        }
 
         let local_address = header.path.local_address();
         let connection_info = tls::ConnectionInfo::new(local_address, remote_address);
@@ -347,6 +350,7 @@ impl<Config: endpoint::Config> endpoint::Endpoint<Config> {
             random_generator: endpoint_context.random_generator,
             interceptor_endpoint: endpoint_context.packet_interceptor,
             connection_id_validator: endpoint_context.connection_id_format,
+            ack_frequency: self.ack_frequency,
         };
 
         let mut connection = <Config as endpoint::Config>::Connection::new(connection_parameters)?;

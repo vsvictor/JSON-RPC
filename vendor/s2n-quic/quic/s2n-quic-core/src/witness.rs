@@ -79,6 +79,7 @@ struct State {
     sent: Vec<Sent>,
     received: Vec<Received>,
     abandon: Vec<u8>,
+    ack_frequency: Vec<u8>,
 }
 
 impl Default for State {
@@ -88,6 +89,7 @@ impl Default for State {
             sent: Vec::new(),
             received: Vec::new(),
             abandon: Vec::new(),
+            ack_frequency: Vec::new(),
         }
     }
 }
@@ -112,12 +114,15 @@ static STATE: Mutex<State> = Mutex::new(State {
     sent: Vec::new(),
     received: Vec::new(),
     abandon: Vec::new(),
+    ack_frequency: Vec::new(),
 });
 
 std::thread_local! {
     static STREAM_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// One-shot server version list. `true` offers version 2. `take` restores `true`.
     static SERVER_OFFERS_V2: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// One-shot ACK frequency. `true` advertises `min_ack_delay`. `take` restores `false`.
+    static ACK_FREQUENCY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn reset() {
@@ -141,6 +146,7 @@ pub fn reset() {
     HOLD_CV.notify_all();
     STREAM_FRAME.with(|cell| cell.set(false));
     SERVER_OFFERS_V2.with(|cell| cell.set(true));
+    ACK_FREQUENCY.with(|cell| cell.set(false));
 }
 
 /// The next server endpoint on this thread offers `0x6b3343cf` when `on` is set.
@@ -155,6 +161,22 @@ pub fn take_server_offers_v2() -> bool {
     SERVER_OFFERS_V2.with(|cell| {
         let on = cell.get();
         cell.set(true);
+        on
+    })
+}
+
+/// The next endpoint created on this thread advertises `min_ack_delay` when `on` is set.
+///
+/// `take_ack_frequency` reads the flag once inside `Endpoint::new` and restores `false`.
+pub fn set_ack_frequency(on: bool) {
+    ACK_FREQUENCY.with(|cell| cell.set(on));
+}
+
+/// Reads the one-shot ACK frequency flag and restores the typical `false`.
+pub fn take_ack_frequency() -> bool {
+    ACK_FREQUENCY.with(|cell| {
+        let on = cell.get();
+        cell.set(false);
         on
     })
 }
@@ -319,6 +341,29 @@ pub fn note_abandon_wire(path_id: u64, error_code: u64) {
     STATE.lock().expect("state").abandon.extend(bytes);
 }
 
+/// Eight-byte varint of transport parameter id `0xff04de1b`.
+pub fn note_ack_frequency_parameter() {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    STATE.lock().expect("state").ack_frequency.extend_from_slice(&[
+        0xc0, 0x00, 0x00, 0x00, 0xff, 0x04, 0xde, 0x1b,
+    ]);
+}
+
+/// `ACK_FREQUENCY` type `0xaf` as the two-byte varint `40 af`, then the four fields.
+pub fn note_ack_frequency_frame(sequence: u64, threshold: u64, request_max: u64, reorder: u64) {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut bytes = vec![0x40, 0xaf];
+    push_varint(&mut bytes, sequence);
+    push_varint(&mut bytes, threshold);
+    push_varint(&mut bytes, request_max);
+    push_varint(&mut bytes, reorder);
+    STATE.lock().expect("state").ack_frequency.extend(bytes);
+}
+
 fn push_varint(out: &mut Vec<u8>, value: u64) {
     if value < 64 {
         out.push(value as u8);
@@ -356,11 +401,16 @@ pub fn clear_sent() {
     state.sent.clear();
     state.received.clear();
     state.abandon.clear();
+    state.ack_frequency.clear();
     STREAM_FRAME.with(|cell| cell.set(false));
 }
 
 pub fn abandon_wire() -> Vec<u8> {
     STATE.lock().expect("state").abandon.clone()
+}
+
+pub fn ack_frequency_wire() -> Vec<u8> {
+    STATE.lock().expect("state").ack_frequency.clone()
 }
 
 pub fn status() -> Status {

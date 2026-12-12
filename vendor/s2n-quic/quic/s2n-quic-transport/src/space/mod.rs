@@ -29,7 +29,8 @@ use s2n_quic_core::{
     frame::{
         ack::AckRanges, crypto::CryptoRef, datagram::DatagramRef, stream::StreamRef, Ack,
         ConnectionClose, DataBlocked, DcStatelessResetTokens, HandshakeDone, MaxData,
-        MaxStreamData, MaxStreams, MtuProbingComplete, NewConnectionId, NewToken, PathAbandon,
+        AckFrequency, MaxStreamData, MaxStreams, MtuProbingComplete, NewConnectionId, NewToken,
+        PathAbandon,
         PathChallenge,
         PathResponse, ResetStream, RetireConnectionId, StopSending, StreamDataBlocked,
         StreamsBlocked,
@@ -904,6 +905,13 @@ pub trait PacketSpace<Config: endpoint::Config>: Sized {
         Ok(())
     }
 
+    fn handle_ack_frequency_frame(
+        &mut self,
+        _frame: AckFrequency,
+    ) -> Result<(), transport::Error> {
+        Ok(())
+    }
+
     default_frame_handler!(handle_data_blocked_frame, DataBlocked);
     default_frame_handler!(handle_max_data_frame, MaxData);
     default_frame_handler!(handle_max_stream_data_frame, MaxStreamData);
@@ -1184,6 +1192,11 @@ pub trait PacketSpace<Config: endpoint::Config>: Sized {
                 Frame::PathAbandon(frame) => {
                     let on_error = on_frame_processed!(frame);
                     self.handle_path_abandon_frame(frame, path_manager)
+                        .map_err(on_error)?;
+                }
+                Frame::AckFrequency(frame) => {
+                    let on_error = on_frame_processed!(frame);
+                    self.handle_ack_frequency_frame(frame)
                         .map_err(on_error)?;
                 }
             }

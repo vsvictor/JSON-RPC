@@ -1328,6 +1328,85 @@ decoder_value!(
 
 impl TransportParameterValidator for VersionInformation {}
 
+/// `draft-ietf-quic-ack-frequency-14` `min_ack_delay` (`0xff04de1b`).
+///
+/// Absent unless [`MinAckDelay::advertise`] set the presence flag. A value of 0
+/// is still encoded when the flag is set. The eight-byte varint of the id is
+/// `c0 00 00 00 ff 04 de 1b`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinAckDelay {
+    present: bool,
+    micros: VarInt,
+}
+
+impl MinAckDelay {
+    pub const fn advertise() -> Self {
+        Self {
+            present: true,
+            micros: VarInt::from_u8(0),
+        }
+    }
+
+    pub const fn is_present(self) -> bool {
+        self.present
+    }
+
+    pub const fn micros(self) -> u64 {
+        self.micros.as_u64()
+    }
+}
+
+impl TransportParameter for MinAckDelay {
+    const ID: TransportParameterId = TransportParameterId::from_u32(0xff04de1b);
+    type CodecValue = Self;
+
+    fn from_codec_value(value: Self::CodecValue) -> Self {
+        Self {
+            present: true,
+            micros: value.micros,
+        }
+    }
+
+    fn try_into_codec_value(&self) -> Option<&Self::CodecValue> {
+        if self.present {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    fn default_value() -> Self {
+        Self::default()
+    }
+}
+
+impl EncoderValue for MinAckDelay {
+    fn encode<E: Encoder>(&self, buffer: &mut E) {
+        self.micros.encode(buffer);
+        #[cfg(feature = "std")]
+        if self.present && !core::any::type_name::<E>().contains("EncoderLenEstimator") {
+            crate::witness::note_ack_frequency_parameter();
+        }
+    }
+}
+
+decoder_value!(
+    impl<'a> MinAckDelay {
+        fn decode(buffer: Buffer) -> Result<Self> {
+            let (micros, buffer) = buffer.decode::<VarInt>()?;
+            Ok((
+                Self {
+                    present: true,
+                    micros,
+                },
+                buffer,
+            ))
+        }
+    }
+);
+
+impl TransportParameterValidator for MinAckDelay {}
+
 varint_transport_parameter!(InitialMaxPathId, 0x3e, VarInt::from_u8(0));
 
 impl TransportParameterValidator for InitialMaxPathId {}
@@ -1696,6 +1775,7 @@ impl_transport_parameters!(
         mtu_probing_complete_support: MtuProbingCompleteSupport,
         initial_max_path_id: InitialMaxPathId,
         version_information: VersionInformation,
+        min_ack_delay: MinAckDelay,
     }
 );
 

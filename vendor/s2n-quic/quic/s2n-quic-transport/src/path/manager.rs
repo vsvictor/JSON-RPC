@@ -85,6 +85,10 @@ pub struct Manager<Config: endpoint::Config> {
     challenge_sent: Option<Timestamp>,
     pending_extra_rtt: Option<core::time::Duration>,
     pending_abandon: Option<frame::PathAbandon>,
+    /// Local `ack_frequency`. The frame is sent only after the peer's `min_ack_delay`.
+    local_ack_frequency: bool,
+    peer_min_ack_delay: Option<u64>,
+    ack_frequency_pending: bool,
     /// Congestion controller as it was before any packet was sent.
     /// A newly opened path clones this instead of path 0's in-flight bytes.
     initial_controller:
@@ -93,6 +97,14 @@ pub struct Manager<Config: endpoint::Config> {
 
 impl<Config: endpoint::Config> Manager<Config> {
     pub fn new(initial_path: Path<Config>, peer_id_registry: PeerIdRegistry) -> Self {
+        Self::with_ack_frequency(initial_path, peer_id_registry, false)
+    }
+
+    pub fn with_ack_frequency(
+        initial_path: Path<Config>,
+        peer_id_registry: PeerIdRegistry,
+        ack_frequency: bool,
+    ) -> Self {
         let initial_controller = initial_path.congestion_controller.clone();
         let mut manager = Manager {
             paths: SmallVec::from_elem(initial_path, 1),
@@ -113,6 +125,9 @@ impl<Config: endpoint::Config> Manager<Config> {
             challenge_sent: None,
             pending_extra_rtt: None,
             pending_abandon: None,
+            local_ack_frequency: ack_frequency,
+            peer_min_ack_delay: None,
+            ack_frequency_pending: false,
             initial_controller,
         };
         manager.paths[0].activated = true;
@@ -595,11 +610,27 @@ impl<Config: endpoint::Config> Manager<Config> {
                     self.pending_abandon = Some(frame);
                 }
             }
+            if self.ack_frequency_pending {
+                let request_max = self.peer_min_ack_delay.unwrap_or(0);
+                let frame = frame::AckFrequency::draft(request_max);
+                if context.write_frame(&frame).is_some() {
+                    self.ack_frequency_pending = false;
+                }
+            }
         }
     }
 
     pub fn set_peer_max_path_id(&mut self, id: u64) {
         self.peer_max_path_id = id;
+    }
+
+    /// Arms one `ACK_FREQUENCY` after the peer advertised `min_ack_delay`.
+    pub fn note_peer_min_ack_delay(&mut self, micros: u64) {
+        if !self.local_ack_frequency || self.peer_min_ack_delay.is_some() {
+            return;
+        }
+        self.peer_min_ack_delay = Some(micros);
+        self.ack_frequency_pending = true;
     }
 
     /// Opens path id 1 when the peer allowed it and this host has another address.
@@ -1203,6 +1234,10 @@ impl<Config: endpoint::Config> transmission::interest::Provider for Manager<Conf
         for path in self.paths.iter() {
             // query PATH_CHALLENGE and PATH_RESPONSE interest for each path
             path.transmission_interest(query)?;
+        }
+
+        if self.ack_frequency_pending {
+            query.on_new_data()?;
         }
 
         Ok(())

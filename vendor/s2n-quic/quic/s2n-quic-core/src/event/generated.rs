@@ -431,6 +431,13 @@ pub mod api {
         MtuProbingComplete { mtu: u16 },
         #[non_exhaustive]
         PathAbandon { path_id: u64, error_code: u64 },
+        #[non_exhaustive]
+        AckFrequency {
+            sequence: u64,
+            ack_eliciting_threshold: u64,
+            request_max_ack_delay: u64,
+            reordering_threshold: u64,
+        },
     }
     impl aggregate::AsVariant for Frame {
         const VARIANTS: &'static [aggregate::info::Variant] = &[
@@ -554,6 +561,11 @@ pub mod api {
                 id: 23usize,
             }
             .build(),
+            aggregate::info::variant::Builder {
+                name: aggregate::info::Str::new("ACK_FREQUENCY\0"),
+                id: 24usize,
+            }
+            .build(),
         ];
         #[inline]
         fn variant_idx(&self) -> usize {
@@ -582,6 +594,7 @@ pub mod api {
                 Self::DcStatelessResetTokens { .. } => 21usize,
                 Self::MtuProbingComplete { .. } => 22usize,
                 Self::PathAbandon { .. } => 23usize,
+                Self::AckFrequency { .. } => 24usize,
             }
         }
     }
@@ -5736,6 +5749,12 @@ pub mod builder {
             path_id: u64,
             error_code: u64,
         },
+        AckFrequency {
+            sequence: u64,
+            ack_eliciting_threshold: u64,
+            request_max_ack_delay: u64,
+            reordering_threshold: u64,
+        },
     }
     impl IntoEvent<api::Frame> for Frame {
         #[inline]
@@ -5842,6 +5861,17 @@ pub mod builder {
                 } => PathAbandon {
                     path_id: path_id.into_event(),
                     error_code: error_code.into_event(),
+                },
+                Self::AckFrequency {
+                    sequence,
+                    ack_eliciting_threshold,
+                    request_max_ack_delay,
+                    reordering_threshold,
+                } => AckFrequency {
+                    sequence: sequence.into_event(),
+                    ack_eliciting_threshold: ack_eliciting_threshold.into_event(),
+                    request_max_ack_delay: request_max_ack_delay.into_event(),
+                    reordering_threshold: reordering_threshold.into_event(),
                 },
             }
         }

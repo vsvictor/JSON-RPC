@@ -203,6 +203,7 @@ fn start_server(
 ) -> Result<crate::engine::Endpoint, QuicPemError> {
     let report = apply_quic_profile(&profile).map_err(|error| QuicPemError::new(error.to_string()))?;
     s2n_quic::path_witness::set_server_offers_v2(profile.version_2);
+    s2n_quic::path_witness::set_ack_frequency(profile.ack_frequency);
     let builder = s2n_quic::Server::builder()
         .with_tls(s2n_quic::provider::tls::rustls::Server::from(tls))
         .map_err(|error| QuicPemError::new(error.to_string()))?

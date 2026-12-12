@@ -206,6 +206,10 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher> SessionContext<'
                 .as_varint()
                 .as_u64(),
         );
+        if peer_parameters.min_ack_delay.is_present() {
+            self.path_manager
+                .note_peer_min_ack_delay(peer_parameters.min_ack_delay.micros());
+        }
 
         let initial_flow_control_limits = peer_parameters.flow_control_limits();
         let active_connection_id_limit = peer_parameters.active_connection_id_limit;
@@ -276,6 +280,10 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher> SessionContext<'
                 .as_varint()
                 .as_u64(),
         );
+        if peer_parameters.min_ack_delay.is_present() {
+            self.path_manager
+                .note_peer_min_ack_delay(peer_parameters.min_ack_delay.micros());
+        }
 
         let initial_flow_control_limits = peer_parameters.flow_control_limits();
         let active_connection_id_limit = peer_parameters.active_connection_id_limit;

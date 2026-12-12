@@ -47,8 +47,8 @@ use s2n_quic_core::{
     time::{Clock, Timestamp},
     token::{self, Format},
     transport::parameters::{
-        ClientTransportParameters, DcSupportedVersions, InitialMaxPathId, MtuProbingCompleteSupport,
-        VersionInformation,
+        ClientTransportParameters, DcSupportedVersions, InitialMaxPathId, MinAckDelay,
+        MtuProbingCompleteSupport, VersionInformation,
     },
 };
 
@@ -94,6 +94,8 @@ pub struct Endpoint<Cfg: Config> {
     stateless_reset_dispatch: stateless_reset::Dispatch<Cfg::PathHandle>,
     connection_close_dispatch: connection_close::Dispatch<Cfg::PathHandle>,
     close_packet_buffer: packet_buffer::Buffer,
+    /// Taken once from the calling thread at `start`. Typical value is `false`.
+    ack_frequency: bool,
 }
 
 impl<Cfg: Config> s2n_quic_core::endpoint::Endpoint for Endpoint<Cfg> {
@@ -318,6 +320,7 @@ impl<Cfg: Config> Endpoint<Cfg> {
         let connection_id_mapper =
             ConnectionIdMapper::new(config.context().random_generator, Cfg::ENDPOINT_TYPE);
 
+        let ack_frequency = s2n_quic_core::witness::take_ack_frequency();
         let endpoint = Self {
             config,
             connections: ConnectionContainer::new(acceptor_sender, connector_receiver),
@@ -334,6 +337,7 @@ impl<Cfg: Config> Endpoint<Cfg> {
                 Cfg::ENDPOINT_TYPE,
             ),
             close_packet_buffer: Default::default(),
+            ack_frequency,
         };
 
         (endpoint, handle)
@@ -1289,6 +1293,9 @@ impl<Cfg: Config> Endpoint<Cfg> {
                 transport_parameters.initial_max_path_id = value;
             }
         }
+        if self.ack_frequency {
+            transport_parameters.min_ack_delay = MinAckDelay::advertise();
+        }
 
         //= https://www.rfc-editor.org/rfc/rfc9000#section-7.2
         //# The Destination Connection ID field from the first Initial packet
@@ -1353,6 +1360,7 @@ impl<Cfg: Config> Endpoint<Cfg> {
             random_generator: endpoint_context.random_generator,
             interceptor_endpoint: endpoint_context.packet_interceptor,
             connection_id_validator: endpoint_context.connection_id_format,
+            ack_frequency: self.ack_frequency,
         };
         let connection = <Cfg as crate::endpoint::Config>::Connection::new(connection_parameters)?;
         self.connections

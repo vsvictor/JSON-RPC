@@ -266,6 +266,7 @@ frames! {
     extension[dc_stateless_reset_tokens_tag] => dc_stateless_reset_tokens, handle_dc_stateless_reset_tokens_frame, DcStatelessResetTokens['a];
     extension[mtu_probing_complete_tag] => mtu_probing_complete, handle_mtu_probing_complete_frame, MtuProbingComplete;
     extension[path_abandon_tag] => path_abandon, handle_path_abandon_frame, PathAbandon;
+    extension[ack_frequency_tag] => ack_frequency, handle_ack_frequency_frame, AckFrequency;
 }
 
 #[derive(Clone, Copy, Debug, Default)]

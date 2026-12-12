@@ -94,4 +94,6 @@ pub struct Parameters<'a, Cfg: endpoint::Config> {
     pub random_generator: &'a mut Cfg::RandomGenerator,
     pub interceptor_endpoint: &'a mut Cfg::PacketInterceptor,
     pub connection_id_validator: &'a Cfg::ConnectionIdFormat,
+    /// `true` advertises `min_ack_delay` and may send one `ACK_FREQUENCY` frame.
+    pub ack_frequency: bool,
 }

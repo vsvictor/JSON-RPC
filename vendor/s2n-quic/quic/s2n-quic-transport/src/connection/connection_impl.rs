@@ -818,7 +818,11 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
             parameters.limits.pto_jitter_percentage(),
         );
 
-        let path_manager = path::Manager::new(initial_path, parameters.peer_id_registry);
+        let path_manager = path::Manager::with_ack_frequency(
+            initial_path,
+            parameters.peer_id_registry,
+            parameters.ack_frequency,
+        );
 
         let mut publisher =
             event_context.publisher(parameters.timestamp, parameters.event_subscriber);

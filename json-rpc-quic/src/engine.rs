@@ -1174,6 +1174,13 @@ mod tests {
     }
 
     async fn connected_pair(profile: QuicProfile) -> (super::Connection, super::Connection) {
+        connected_ends(&profile, &profile).await
+    }
+
+    async fn connected_ends(
+        client_profile: &QuicProfile,
+        server_profile: &QuicProfile,
+    ) -> (super::Connection, super::Connection) {
         let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
         let identity = quic_identity_from_pem(
             issued.cert.pem().as_bytes(),
@@ -1184,7 +1191,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             identity,
             QUIC_ALPN,
-            &profile,
+            server_profile,
         )
         .expect("server");
         let server_addr = server.clone();
@@ -1196,7 +1203,7 @@ mod tests {
         trust
             .replace_roots(issued.cert.pem().as_bytes())
             .expect("roots");
-        let (client, _report) = trust.endpoint(QUIC_ALPN, &profile).expect("client");
+        let (client, _report) = trust.endpoint(QUIC_ALPN, client_profile).expect("client");
         let accepted = tokio::spawn(async move {
             let incoming = tokio::time::timeout(Duration::from_secs(5), server.accept())
                 .await
@@ -1249,5 +1256,86 @@ mod tests {
             peer.read_datagram().await,
             Err(SendDatagramError::UnsupportedByPeer)
         ));
+    }
+
+    #[tokio::test]
+    async fn ack_frequency_true_sends_the_draft_frame() {
+        const PARAM: [u8; 8] = [0xc0, 0x00, 0x00, 0x00, 0xff, 0x04, 0xde, 0x1b];
+        const FRAME: [u8; 2] = [0x40, 0xaf];
+
+        fn has(bytes: &[u8], needle: &[u8]) -> bool {
+            bytes.windows(needle.len()).any(|window| window == needle)
+        }
+
+        fn param_before_frame(bytes: &[u8]) -> bool {
+            let param = bytes.windows(PARAM.len()).position(|window| window == PARAM);
+            let frame = bytes.windows(FRAME.len()).position(|window| window == FRAME);
+            matches!((param, frame), (Some(left), Some(right)) if left < right)
+        }
+
+        async fn exchange(connection: &super::Connection, peer: &super::Connection) {
+            let (mut send, _recv) =
+                tokio::time::timeout(Duration::from_secs(5), connection.open_bi())
+                    .await
+                    .expect("open wait")
+                    .expect("open");
+            let (_peer_send, mut peer_recv) =
+                tokio::time::timeout(Duration::from_secs(5), peer.accept_bi())
+                    .await
+                    .expect("accept wait")
+                    .expect("accept");
+            send.write_all(b"af").await.expect("write");
+            let mut buf = [0u8; 2];
+            let count = tokio::time::timeout(Duration::from_secs(5), peer_recv.read(&mut buf))
+                .await
+                .expect("read wait")
+                .expect("read")
+                .expect("bytes");
+            assert_eq!(&buf[..count], b"af");
+        }
+
+        assert!(!QuicProfile::default().ack_frequency);
+        s2n_quic::path_witness::record(true);
+        s2n_quic::path_witness::clear_sent();
+
+        let on = QuicProfile {
+            ack_frequency: true,
+            ..QuicProfile::default()
+        };
+        let (connection, peer) = connected_ends(&on, &on).await;
+        exchange(&connection, &peer).await;
+        let sent = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let bytes = s2n_quic::path_witness::ack_frequency_wire();
+                if param_before_frame(&bytes) {
+                    return bytes;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("frame after parameter");
+        assert!(has(&sent, &PARAM));
+        assert!(has(&sent, &FRAME));
+
+        s2n_quic::path_witness::clear_sent();
+        let (connection, peer) = connected_pair(QuicProfile::default()).await;
+        exchange(&connection, &peer).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let typical = s2n_quic::path_witness::ack_frequency_wire();
+        assert!(!has(&typical, &PARAM));
+        assert!(!has(&typical, &FRAME));
+
+        s2n_quic::path_witness::clear_sent();
+        let (connection, peer) = connected_ends(&on, &QuicProfile::default()).await;
+        exchange(&connection, &peer).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let peer_silent = s2n_quic::path_witness::ack_frequency_wire();
+        assert!(has(&peer_silent, &PARAM));
+        assert!(!has(&peer_silent, &FRAME));
+
+        s2n_quic::path_witness::record(false);
+        s2n_quic::path_witness::clear_sent();
+        println!("witness ack_frequency true sends 0xaf after 0xff04de1b; false sends neither");
     }
 }

@@ -52,7 +52,7 @@ JSON-RPC не є RFC. Тіло документа — JSON, RFC 8259. Діале
 
 ## `quic`
 
-Кінцева точка будується рушієм у `vendor/s2n-quic` цього дерева. `apply_quic_profile` читає профіль і повертає звіт. `bbr: true` ставить контролер BBR цього вендора, і звіт називає BBR. Типовий профіль і `bbr: false` лишають Cubic, і звіт називає Cubic. ACK frequency, qlog, spin і keep-alive на рушій не ставляться. Типовий профіль тримає датаграми, grease, Cubic, spin, `version_2: true`, `compatible_version_negotiation: true`, `initial_max_path_id` `Some(1)`, `bbr: false`, `ack_frequency: false` і вимкнений `qlog`. ACK frequency змінює лише звіт: кадр не шлеться. Типове `zero_rtt` у профілі увімкнене. Цей рушій ранні дані до рукостискання не віддає. `http3`, `ws-http3` і `ws-quic` не пишуть байти застосунку до підтвердження рукостискання. Keep-alive за замовчуванням не ставиться; задане значення приймається від 15 с включно і строго менше за 30 с.
+Кінцева точка будується рушієм у `vendor/s2n-quic` цього дерева. `apply_quic_profile` читає профіль і повертає звіт. `bbr: true` ставить контролер BBR цього вендора, і звіт називає BBR. Типовий профіль і `bbr: false` лишають Cubic, і звіт називає Cubic. qlog, spin і keep-alive на рушій не ставляться. Типовий профіль тримає датаграми, grease, Cubic, spin, `version_2: true`, `compatible_version_negotiation: true`, `initial_max_path_id` `Some(1)`, `bbr: false`, `ack_frequency: false` і вимкнений `qlog`. `ack_frequency: true` шле кадр `0xaf` і параметр `0xff04de1b` на дріт після оголошення вузлом цього параметра. Типовий профіль і `ack_frequency: false` не шлють ні кадру, ні параметра. Типове `zero_rtt` у профілі увімкнене. Цей рушій ранні дані до рукостискання не віддає. `http3`, `ws-http3` і `ws-quic` не пишуть байти застосунку до підтвердження рукостискання. Keep-alive за замовчуванням не ставиться; задане значення приймається від 15 с включно і строго менше за 30 с.
 
 ### Quinn 0.11
 
@@ -68,7 +68,7 @@ JSON-RPC не є RFC. Тіло документа — JSON, RFC 8259. Діале
 | RFC 9312 | spin bit | відповідає: профіль кличе `allow_spin`. Той самий свідок бачить короткий заголовок: spin set 8, spin clear 13 |
 | RFC 9438 | Cubic | відповідає: типовий профіль лишає контролер Cubic. Прапорець `bbr` лишається вимкненим |
 | — | BBR | немає RFC. `draft-ietf-ccwg-bbr-07`, Experimental, опублікована 2026-11-02, спливає 2027-05-06. `bbr: true` ставить BBR цього вендора, і звіт називає BBR. Типовий профіль і `bbr: false` лишають Cubic. |
-| — | ACK frequency | немає чинного RFC. `draft-ietf-quic-ack-frequency-14` прострочений 2026-08-09. Типовий профіль кадр і параметр `0xff04de1b` не шле. Codepoint не є записом IANA |
+| — | ACK frequency | немає чинного RFC. `draft-ietf-quic-ack-frequency-14` прострочений 2026-08-09. `ack_frequency: true` шле кадр `0xaf` і параметр `0xff04de1b`. Типовий профіль і `ack_frequency: false` не шлють ні кадру, ні параметра. Codepoint не є записом IANA |
 | RFC 9369 | QUIC v2 | не профіль стоку. #2740 лишає `0x6b3343cf` відхиленим |
 | RFC 9368 | `version_information` | не профіль стоку. У латці `send_version_information` за замовчуванням `false` |
 | RFC 10069 | кілька шляхів | не профіль стоку. У латці `initial_max_path_id` за замовчуванням `None`. Автомат працює лише коли обидва кінці оголосили параметр |

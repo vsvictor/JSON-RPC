@@ -209,6 +209,7 @@ pub fn quic_client_from_tls(
 ) -> Result<(crate::engine::Endpoint, QuicEndpointReport), QuicPemError> {
     let report =
         apply_quic_profile(profile).map_err(|error| QuicPemError::new(error.to_string()))?;
+    s2n_quic::path_witness::set_ack_frequency(profile.ack_frequency);
     let builder = s2n_quic::Client::builder()
         .with_tls(s2n_quic::provider::tls::rustls::Client::from(tls))
         .map_err(|error| QuicPemError::new(error.to_string()))?
