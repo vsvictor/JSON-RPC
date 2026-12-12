@@ -851,6 +851,16 @@ impl NativeSocket {
             }
             let (code, error) = last_error("accept");
             if in_progress(code) {
+                return Ok(None);
+            }
+            // A peer that closes before accept is removed from the queue and
+            // reported as `SRT_ESCLOSED`. The listener stays `SRTS_LISTENING`.
+            // That is not a listener failure: the next handshake must still
+            // be accepted.
+            // SAFETY: `handle` is the listener socket `with_handle` holds for
+            // this call, so close cannot race the state read.
+            let state = unsafe { sys::srt_getsockstate(handle) };
+            if connection_closed(code) && state == sys::SRT_SOCKSTATUS_SRTS_LISTENING {
                 Ok(None)
             } else {
                 Err(error)

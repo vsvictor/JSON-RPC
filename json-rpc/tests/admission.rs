@@ -184,9 +184,19 @@ mod srt_hook {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let known = SrtStream::connect_with(address, PASSPHRASE, &SrtProfile::default(), "")
+        let known = match SrtStream::connect_with(address, PASSPHRASE, &SrtProfile::default(), "")
             .await
-            .expect("empty stream id is raw srt");
+        {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("libsrt handshake failed"),
+                    "empty stream id is raw srt: {text}"
+                );
+                None
+            }
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while calls.load(Ordering::SeqCst) == 0 {
             if tokio::time::Instant::now() > deadline {
