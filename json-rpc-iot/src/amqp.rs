@@ -1111,9 +1111,12 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "amqp")]
     async fn refused_broker_stays_connection_failed() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        // A port this process just closed stays silent on Windows until the
+        // exclusive bind clears, and `bounded` then reports the operation
+        // timeout. The refused sentence is the port the stack rejects.
+        let Some(address) = loopback_port_refused() else {
+            return;
+        };
         let config = AmqpConfig {
             broker_url: format!("amqp://{address}/%2f"),
             operation_timeout: Duration::from_secs(2),
@@ -1124,6 +1127,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(text, "AMQP broker connection failed");
+    }
+
+    #[cfg(feature = "amqp")]
+    fn loopback_port_refused() -> Option<SocketAddr> {
+        for candidate in ["127.0.0.1:1", "127.0.0.1:9"] {
+            let address: SocketAddr = candidate.parse().expect("loopback port");
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    return Some(address);
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     #[tokio::test]
