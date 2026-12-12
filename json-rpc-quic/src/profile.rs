@@ -22,7 +22,8 @@ pub(crate) const DATAGRAM_QUEUE: usize = 32;
 /// One mebibyte, the receive and send buffer used when datagrams are on.
 const DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// QUIC version 1. The client's first Initial uses this value.
+/// QUIC version 1. A compatible start keeps the first Initial on this value.
+/// An explicit version-2 start and a version-2 ticket use `0x6b3343cf`.
 const QUIC_VERSION_1: u32 = 0x0000_0001;
 
 /// QUIC version 2, RFC 9369.

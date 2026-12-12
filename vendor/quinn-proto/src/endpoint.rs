@@ -353,19 +353,30 @@ impl Endpoint {
             return Err(ConnectError::UnsupportedVersion);
         }
 
-        // RFC 9369 §4.1: the first Initial stays on version 1 when version 2 is
-        // offered. rustls still starts on version 2 so handshake labels are
-        // `quicv2`. Initial salt is set back to the wire version.
+        // An explicit version-2 start, and a recorded version-2 ticket, send
+        // the first Initial as 0x6b3343cf with the version-2 salt. A compatible
+        // start that began on version 1 keeps the first Initial on version 1.
+        // rustls still starts on version 2 when that version is offered, so
+        // handshake labels stay `quicv2`, and the Initial salt is set back to
+        // the wire version.
         let offers_v2 = self
             .config
             .supported_versions
             .contains(&crate::QUIC_VERSION_2);
-        let wire_version = if offers_v2 {
+        let ticket_v2 = config.crypto.ticket_version(server_name) == Some(crate::QUIC_VERSION_2)
+            && self
+                .config
+                .acceptable_versions
+                .contains(&crate::QUIC_VERSION_2);
+        let explicit_v2 = config.version == crate::QUIC_VERSION_2 || ticket_v2;
+        let wire_version = if explicit_v2 {
+            crate::QUIC_VERSION_2
+        } else if offers_v2 {
             crate::QUIC_VERSION_1
         } else {
             config.version
         };
-        let tls_version = if offers_v2 {
+        let tls_version = if explicit_v2 || offers_v2 {
             crate::QUIC_VERSION_2
         } else {
             wire_version
@@ -376,7 +387,7 @@ impl Endpoint {
 
         let ch = ConnectionHandle(self.connections.vacant_key());
         let loc_cid = self.new_cid(ch);
-        let params = TransportParameters::new(
+        let mut params = TransportParameters::new(
             &config.transport,
             &self.config,
             self.local_cid_generator.as_ref(),
@@ -384,6 +395,11 @@ impl Endpoint {
             None,
             &mut self.rng,
         );
+        if wire_version == crate::QUIC_VERSION_2 {
+            if let Some(info) = params.version_information.as_mut() {
+                info.chosen = crate::QUIC_VERSION_2;
+            }
+        }
         let mut tls = Arc::clone(&config.crypto)
             .start_session(tls_version, server_name, &params)
             .inspect_err(|_| {

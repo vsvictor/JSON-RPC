@@ -128,6 +128,14 @@ pub trait ClientConfig: Send + Sync {
         server_name: &str,
         params: &TransportParameters,
     ) -> Result<Box<dyn Session>, ConnectError>;
+
+    /// QUIC version recorded for a TLS 1.3 ticket of `server_name`.
+    ///
+    /// The lookup copies the version and does not take the ticket. The default
+    /// is no recorded ticket.
+    fn ticket_version(&self, _server_name: &str) -> Option<u32> {
+        None
+    }
 }
 
 /// Server-side configuration for the crypto protocol

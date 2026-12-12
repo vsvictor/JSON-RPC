@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "bc93435d73e1099161d172d73650b59e9f2d77c1973519dd0f030ea4e6544d8c",
+        "37c60feedd64320e4344db3bc4b347a047559982f404ab511d48bd9ec4451589",
     ),
     (
         "vendor/quinn-proto/src/connection/multipath.rs",
@@ -17,7 +17,7 @@ EXPECTED = (
     ),
     (
         "vendor/quinn-proto/src/crypto.rs",
-        "a735dae5f02965926d49d4d3a249dad8dbfd5c3122600e52aab2faa4499962a2",
+        "08305f3d72ad8eb9ca918e0a097a19c3f6807e60cfa7835c615184b7418b4c2d",
     ),
     (
         "vendor/quinn-proto/src/connection/mod.rs",

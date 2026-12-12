@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "vendor/quinn-proto/src/endpoint.rs",
-        "ac5708c7d82a1a5b18251b30b30a33f53200035bcd8450c80fae663493b6a0ae",
+        "ace82a3cee86a515aeb5f838af8c2accdaf7b29c837aa57824331c937c568a4c",
     ),
     (
         "vendor/quinn-proto/src/lib.rs",
@@ -17,7 +17,7 @@ EXPECTED = (
     ),
     (
         "vendor/quinn-proto/src/crypto/rustls.rs",
-        "8a2b33d593b5ee057cf0c18b45f092f5bdcd9b3a63efa4e276bee9331414acc5",
+        "2a7b994f445b8279c73e55f7327f701cdbcdf28aae39cf7c2b83e3dea6223395",
     ),
     (
         "vendor/quinn-proto/src/config/transport.rs",
@@ -25,7 +25,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/src/profile.rs",
-        "bc93435d73e1099161d172d73650b59e9f2d77c1973519dd0f030ea4e6544d8c",
+        "37c60feedd64320e4344db3bc4b347a047559982f404ab511d48bd9ec4451589",
     ),
 )
 

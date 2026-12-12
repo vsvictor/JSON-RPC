@@ -5151,10 +5151,8 @@ fn first_client_initial_uses_version_1_salt() {
     let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
     let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
     let now = Instant::now();
-    let mut client = client_config();
-    client.version(crate::QUIC_VERSION_2);
     let (_, mut conn) = endpoint
-        .connect(now, client, remote, "localhost")
+        .connect(now, client_config(), remote, "localhost")
         .expect("connect");
     let mut buf = Vec::new();
     let transmit = conn.poll_transmit(now, 1, &mut buf).expect("initial");
@@ -5211,6 +5209,168 @@ fn first_client_initial_uses_version_1_salt() {
         Err(_) => false,
     };
     assert!(!v2_opens, "v2 salt must not open the first Initial");
+}
+
+fn opened_initial(datagram: &[u8], version: rustls::quic::Version) -> Option<Vec<u8>> {
+    use crate::crypto::rustls::{configured_provider, initial_keys, initial_suite_from_provider};
+    use crate::packet::{FixedLengthConnectionIdParser, Header, PartialDecode};
+
+    let supported = [crate::QUIC_VERSION_1, crate::QUIC_VERSION_2];
+    let suite = initial_suite_from_provider(&configured_provider())?;
+    let (partial, _) = PartialDecode::new(
+        BytesMut::from(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &supported,
+        true,
+    )
+    .ok()?;
+    let dcid = *partial.dst_cid();
+    let keys = initial_keys(version, dcid, Side::Server, &suite);
+    let mut packet = partial.finish(Some(&*keys.header.remote)).ok()?;
+    let pn = match &packet.header {
+        Header::Initial(header) => header.number.expand(0),
+        _ => return None,
+    };
+    keys.packet
+        .remote
+        .decrypt(pn, &packet.header_data, &mut packet.payload)
+        .ok()?;
+    Some(packet.payload.to_vec())
+}
+
+fn first_flight_on(versions: &[u32], client: ClientConfig) -> Vec<u8> {
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(versions.to_vec());
+    let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, false, None);
+    let (_, mut conn) = endpoint
+        .connect(
+            Instant::now(),
+            client,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            "localhost",
+        )
+        .expect("connect");
+    poll_flight(&mut conn, Instant::now())
+}
+
+fn issue_version_2_ticket(config: &Arc<crate::crypto::rustls::QuicClientConfig>) {
+    let params = TransportParameters::default();
+    let mut client = crate::crypto::ClientConfig::start_session(
+        Arc::clone(config),
+        crate::QUIC_VERSION_2,
+        "localhost",
+        &params,
+    )
+    .expect("client session");
+    let mut server = crate::crypto::ServerConfig::start_session(
+        server_config().crypto,
+        crate::QUIC_VERSION_2,
+        &params,
+    );
+    for _ in 0..12 {
+        let mut to_server = Vec::new();
+        client.write_handshake(&mut to_server);
+        let mut to_client = Vec::new();
+        server.write_handshake(&mut to_client);
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+        if !to_server.is_empty() {
+            server
+                .read_handshake(&to_server)
+                .expect("server reads the client flight");
+        }
+        if !to_client.is_empty() {
+            client
+                .read_handshake(&to_client)
+                .expect("client reads the server flight");
+        }
+    }
+}
+
+#[test]
+fn explicit_v2_start_and_v2_ticket_use_version_2_and_709a50c4_gets_negotiation() {
+    let _guard = subscribe();
+    let versions = [crate::QUIC_VERSION_1, crate::QUIC_VERSION_2];
+
+    let mut explicit = client_config();
+    explicit.version(crate::QUIC_VERSION_2);
+    let mut transport = TransportConfig::default();
+    transport.send_version_information(true);
+    explicit.transport_config(Arc::new(transport));
+    let explicit_flight = first_flight_on(&versions, explicit);
+    assert_ne!(explicit_flight[0] & 0x80, 0);
+    assert_eq!(
+        &explicit_flight[1..5],
+        &crate::QUIC_VERSION_2.to_be_bytes()
+    );
+    let payload = opened_initial(&explicit_flight, rustls::quic::Version::V2)
+        .expect("version-2 salt opens an explicit version-2 Initial");
+    let chosen = [
+        0x11, 0x0c, 0x6b, 0x33, 0x43, 0xcf, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00, 0x00, 0x01,
+    ];
+    assert!(
+        payload.windows(chosen.len()).any(|window| window == chosen),
+        "chosen version of an explicit version-2 start is 0x6b3343cf"
+    );
+    assert!(opened_initial(&explicit_flight, rustls::quic::Version::V1).is_none());
+
+    let crypto = Arc::new(client_crypto());
+    issue_version_2_ticket(&crypto);
+    assert_eq!(
+        crate::crypto::ClientConfig::ticket_version(crypto.as_ref(), "localhost"),
+        Some(crate::QUIC_VERSION_2)
+    );
+    assert_eq!(
+        crate::crypto::ClientConfig::ticket_version(crypto.as_ref(), "localhost"),
+        Some(crate::QUIC_VERSION_2)
+    );
+    let ticket_crypto = Arc::<crate::crypto::rustls::QuicClientConfig>::clone(&crypto);
+    let ticket_flight = first_flight_on(&versions, ClientConfig::new(ticket_crypto));
+    assert_eq!(&ticket_flight[1..5], &crate::QUIC_VERSION_2.to_be_bytes());
+    assert!(opened_initial(&ticket_flight, rustls::quic::Version::V2).is_some());
+    assert!(opened_initial(&ticket_flight, rustls::quic::Version::V1).is_none());
+
+    let mut compatible = client_config();
+    let mut transport = TransportConfig::default();
+    transport.send_version_information(true);
+    compatible.transport_config(Arc::new(transport));
+    let compatible_flight = first_flight_on(&versions, compatible);
+    assert_eq!(
+        &compatible_flight[1..5],
+        &crate::QUIC_VERSION_1.to_be_bytes()
+    );
+    assert!(opened_initial(&compatible_flight, rustls::quic::Version::V1).is_some());
+    assert!(opened_initial(&compatible_flight, rustls::quic::Version::V2).is_none());
+
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(versions.to_vec());
+    let mut server = Endpoint::new(
+        Arc::new(endpoint_config),
+        Some(Arc::new(server_config())),
+        true,
+        None,
+    );
+    let packet = padded_unknown_initial(0x709a_50c4);
+    let mut buf = Vec::new();
+    let event = server.handle(
+        Instant::now(),
+        FLIGHT_CLIENT,
+        None,
+        None,
+        BytesMut::from(packet.as_slice()),
+        &mut buf,
+    );
+    let Some(DatagramEvent::Response(transmit)) = event else {
+        panic!("provisional version gets Version Negotiation");
+    };
+    let datagram = &buf[..transmit.size];
+    assert_eq!(&datagram[1..5], &0u32.to_be_bytes());
+    let listed = version_negotiation_versions(datagram);
+    assert!(listed.contains(&crate::QUIC_VERSION_1));
+    assert!(listed.contains(&crate::QUIC_VERSION_2));
+    assert!(!listed.contains(&0x709a_50c4));
+    assert!(!crate::DEFAULT_SUPPORTED_VERSIONS.contains(&0x709a_50c4));
 }
 
 #[test]
@@ -5371,7 +5531,6 @@ fn first_flight_carries_version_information_under_version_1_salt() {
     transport.send_version_information(true);
     let mut client = client_config();
     client.transport_config(Arc::new(transport));
-    client.version(crate::QUIC_VERSION_2);
     let (_, mut conn) = endpoint
         .connect(
             Instant::now(),
@@ -5454,10 +5613,8 @@ fn retry_of_another_version_is_ignored_and_the_token_initial_stays_v1() {
     let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, true, None);
     let address = "[::1]:4433".parse().unwrap();
     let now = Instant::now();
-    let mut client = client_config();
-    client.version(crate::QUIC_VERSION_2);
     let (_, mut conn) = endpoint
-        .connect(now, client, address, "localhost")
+        .connect(now, client_config(), address, "localhost")
         .unwrap();
     assert_eq!(
         conn.versions_for_test(),
@@ -5628,7 +5785,6 @@ fn finish_handshake_on_v2_drop_709a50c4() {
     });
 
     let mut client = client_config();
-    client.version(crate::QUIC_VERSION_2);
     let mut client_transport = TransportConfig::default();
     client_transport.send_version_information(true);
     client.transport_config(Arc::new(client_transport));

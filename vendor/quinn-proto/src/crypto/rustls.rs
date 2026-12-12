@@ -441,6 +441,15 @@ impl crypto::ClientConfig for QuicClientConfig {
             tickets: Some(Arc::clone(&self.tickets)),
         }))
     }
+
+    fn ticket_version(&self, server_name: &str) -> Option<u32> {
+        self.tickets
+            .recorded
+            .lock()
+            .unwrap()
+            .get(server_name)
+            .copied()
+    }
 }
 
 impl TryFrom<rustls::ClientConfig> for QuicClientConfig {
