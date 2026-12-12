@@ -980,33 +980,46 @@ mod tests {
 
     #[test]
     fn feature_off_broker_connects_stop_before_a_socket() {
-        let host = "127.0.0.1".to_owned();
-        assert_eq!(
-            failure(connect_mqtt(host.clone(), 9)),
-            json_rpc::MQTT_NOT_LINKED
-        );
-        assert_eq!(
-            failure(connect_ws_mqtt(host.clone(), 9)),
-            json_rpc::MQTT_NOT_LINKED
-        );
-        assert_eq!(
-            failure(connect_amqp(host.clone(), 9)),
-            json_rpc::AMQP_NOT_LINKED
-        );
-        assert_eq!(
-            failure(connect_ws_amqp(host.clone(), 9)),
-            json_rpc::AMQP_NOT_LINKED
-        );
-        let expected = json_rpc::srt_unavailable().expect("srt off");
-        assert_eq!(
-            expected,
-            "libsrt is not linked; json-rpc-datagram was built without feature srt"
-        );
-        assert_eq!(
-            failure(connect_srt(host.clone(), 9, String::new())),
-            expected
-        );
-        assert_eq!(failure(connect_ws_srt(host, 9, String::new())), expected);
+        // Default `full` links mqtt, amqp, and srt. The not-linked text is the
+        // gate only when that feature is off, and that path returns before a socket.
+        #[cfg(not(feature = "mqtt"))]
+        {
+            let host = "127.0.0.1".to_owned();
+            assert_eq!(
+                failure(connect_mqtt(host.clone(), 9)),
+                json_rpc::MQTT_NOT_LINKED
+            );
+            assert_eq!(
+                failure(connect_ws_mqtt(host, 9)),
+                json_rpc::MQTT_NOT_LINKED
+            );
+        }
+        #[cfg(not(feature = "amqp"))]
+        {
+            let host = "127.0.0.1".to_owned();
+            assert_eq!(
+                failure(connect_amqp(host.clone(), 9)),
+                json_rpc::AMQP_NOT_LINKED
+            );
+            assert_eq!(
+                failure(connect_ws_amqp(host, 9)),
+                json_rpc::AMQP_NOT_LINKED
+            );
+        }
+        #[cfg(not(feature = "srt"))]
+        {
+            let host = "127.0.0.1".to_owned();
+            let expected = json_rpc::srt_unavailable().expect("srt off");
+            assert_eq!(
+                expected,
+                "libsrt is not linked; json-rpc-datagram was built without feature srt"
+            );
+            assert_eq!(
+                failure(connect_srt(host.clone(), 9, String::new())),
+                expected
+            );
+            assert_eq!(failure(connect_ws_srt(host, 9, String::new())), expected);
+        }
     }
 
     #[test]

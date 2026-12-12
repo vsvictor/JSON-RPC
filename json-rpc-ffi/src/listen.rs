@@ -518,6 +518,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "mqtt"))]
     #[test]
     fn mqtt_url_without_the_feature_is_the_unlinked_text() {
         let (cert, key) = pem();
@@ -535,6 +536,7 @@ mod tests {
         assert!(!error.contains(&url));
     }
 
+    #[cfg(not(feature = "amqp"))]
     #[test]
     fn amqp_url_without_the_feature_is_the_unlinked_text() {
         let (cert, key) = pem();

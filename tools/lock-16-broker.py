@@ -33,7 +33,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-ffi/src/listen.rs",
-        "a53a05bc518f5aafc832d3d58475610c63054d9f02a7d566ab7067c1a4fa98d6",
+        "34a1a4d6432f6de37ebe64e9844924145c0c502796e17132f54007ef2af6a5da",
     ),
     (
         "json-rpc-cli/src/main.rs",
