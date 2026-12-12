@@ -23,9 +23,9 @@ use tracing::{
     span::{Attributes, Id, Record},
 };
 
-fn enter_dispatch() -> DispatchGuard {
+async fn enter_dispatch() -> DispatchGuard {
     while dispatch_flag().swap(true, std::sync::atomic::Ordering::SeqCst) {
-        std::thread::yield_now();
+        tokio::task::yield_now().await;
     }
     DispatchGuard
 }
@@ -49,7 +49,7 @@ const OTHER: &str = r#"{"jsonrpc":"3.0","method":"charge","params":{"b":2,"a":1}
 
 #[tokio::test]
 async fn quic_retry_reuses_the_terminal_bytes_and_a_different_body_conflicts() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     tokio::time::timeout(Duration::from_secs(10), async {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server = RpcServer::new();
@@ -83,8 +83,8 @@ async fn quic_retry_reuses_the_terminal_bytes_and_a_different_body_conflicts() {
             .await
             .expect("second connect");
         let again = round_trip(&transport, SAME).await;
-        assert_eq!(again["result"]["n"], 2);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(again, first);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         transport.close().await;
         tokio::time::timeout(Duration::from_secs(2), running.shutdown())
             .await
@@ -95,8 +95,8 @@ async fn quic_retry_reuses_the_terminal_bytes_and_a_different_body_conflicts() {
 }
 
 #[tokio::test]
-async fn session_closed_forgets_the_key() {
-    let _dispatch = enter_dispatch();
+async fn session_closed_keeps_the_stored_key() {
+    let _dispatch = enter_dispatch().await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let server = RpcServer::new();
     server.enable_dialect_3();
@@ -126,13 +126,13 @@ async fn session_closed_forgets_the_key() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     server.session_opened(&context);
     let next_session = session_response(&server, &context, SAME.as_bytes()).await;
-    assert_eq!(next_session["result"], "ok");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(next_session, first);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn overlapped_same_body_runs_the_handler_once() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let (gate, gate_rx) = tokio::sync::watch::channel(false);
     let server = blocking_server(Arc::clone(&calls), gate_rx, json!("leader"));
@@ -159,7 +159,7 @@ async fn overlapped_same_body_runs_the_handler_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn overlapped_handler_error_is_replayed() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let (gate, gate_rx) = tokio::sync::watch::channel(false);
     let server = blocking_error(Arc::clone(&calls), gate_rx);
@@ -191,7 +191,7 @@ async fn overlapped_handler_error_is_replayed() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn overlapped_different_body_conflicts_and_a_later_retry_replays() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let (gate, gate_rx) = tokio::sync::watch::channel(false);
     let server = blocking_server(Arc::clone(&calls), gate_rx, json!("leader"));
@@ -217,8 +217,8 @@ async fn overlapped_different_body_conflicts_and_a_later_retry_replays() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn session_closed_wakes_the_waiter_without_running_the_handler() {
-    let _dispatch = enter_dispatch();
+async fn session_closed_leaves_the_waiter_parked_until_the_leader_finishes() {
+    let _dispatch = enter_dispatch().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let (gate, gate_rx) = tokio::sync::watch::channel(false);
     let server = blocking_server(Arc::clone(&calls), gate_rx, json!("leader"));
@@ -235,13 +235,19 @@ async fn session_closed_wakes_the_waiter_without_running_the_handler() {
         }
     }
     server.session_closed(&context);
-    let woken = waiter.await.expect("waiter");
-    assert_eq!(woken["error"]["code"], -32030);
-    assert_eq!(woken["error"]["data"]["reason"], "connection_failure");
+    for _ in 0..64 {
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("waiter finished before the leader"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     gate.send(true).expect("release");
     let first = leader.await.expect("leader");
+    let woken = waiter.await.expect("waiter");
     assert_eq!(first["result"], "leader");
+    assert_eq!(woken, first);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let after_close = session_response(&server, &context, SAME.as_bytes()).await;
     assert_eq!(after_close["result"], "leader");
@@ -250,7 +256,7 @@ async fn session_closed_wakes_the_waiter_without_running_the_handler() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn calls_without_a_key_both_run_the_handler() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let (gate, gate_rx) = tokio::sync::watch::channel(false);
     let server = blocking_server(Arc::clone(&calls), gate_rx, json!("ran"));
@@ -277,7 +283,7 @@ async fn calls_without_a_key_both_run_the_handler() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn overlapped_cancel_publishes_the_null_result() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let entered = Arc::new(AtomicUsize::new(0));
     let stops = Arc::new(AtomicUsize::new(0));
     let server = RpcServer::new();
@@ -355,7 +361,7 @@ async fn overlapped_cancel_publishes_the_null_result() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn unary_stream_method_with_a_key_takes_no_slot() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let streams = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let server = RpcServer::new();
@@ -433,15 +439,16 @@ async fn unary_stream_method_with_a_key_takes_no_slot() {
         ),
     )
     .await
-    .expect("charge waited on the stream key");
-    assert_eq!(charge["result"], "ok");
-    assert_eq!(calls.load(Ordering::SeqCst), 1025);
+    .expect("charge on a full map");
+    assert_eq!(charge["error"]["code"], -32100);
+    assert_eq!(charge["error"]["data"]["reason"], "storage");
+    assert_eq!(calls.load(Ordering::SeqCst), 1024);
     assert_eq!(streams.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn debug_log_keeps_method_and_id_and_redacts_before_truncation() {
-    let _dispatch = enter_dispatch();
+    let _dispatch = enter_dispatch().await;
     let password = "PWSECRET".repeat(80);
     let token = "TKSECRET".repeat(80);
     let note = "n".repeat(2000);
