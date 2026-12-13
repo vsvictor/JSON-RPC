@@ -29,11 +29,13 @@ static SERVER_OPENED: AtomicBool = AtomicBool::new(false);
 struct HoldGate {
     armed: bool,
     held: u64,
+    waker: Option<std::task::Waker>,
 }
 
 static HOLD: Mutex<HoldGate> = Mutex::new(HoldGate {
     armed: false,
     held: 0,
+    waker: None,
 });
 static HOLD_CV: Condvar = Condvar::new();
 
@@ -140,10 +142,16 @@ pub fn reset() {
     SERVER_OPENED.store(false, Ordering::Release);
     *CALLER.lock().expect("caller") = None;
     *STATE.lock().expect("state") = State::default();
-    let mut hold = HOLD.lock().expect("hold");
-    hold.armed = false;
-    hold.held = 0;
-    HOLD_CV.notify_all();
+    let waker = {
+        let mut hold = HOLD.lock().expect("hold");
+        hold.armed = false;
+        hold.held = 0;
+        HOLD_CV.notify_all();
+        hold.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
     STREAM_FRAME.with(|cell| cell.set(false));
     SERVER_OFFERS_V2.with(|cell| cell.set(true));
     ACK_FREQUENCY.with(|cell| cell.set(false));
@@ -264,6 +272,7 @@ pub fn arm_hold() {
     let mut hold = HOLD.lock().expect("hold");
     hold.armed = true;
     hold.held = 0;
+    hold.waker = None;
     HOLD_ARMED.store(true, Ordering::Release);
 }
 
@@ -271,20 +280,25 @@ pub fn hold_entries() -> u64 {
     HOLD_ENTRIES.load(Ordering::Acquire)
 }
 
-pub fn hold_receive() {
+/// Server packet processing waits here until [`release_hold`].
+///
+/// The task yields, so receive and the client transmit keep the path-1 probe
+/// moving. Production is the atomic load.
+pub fn poll_server_hold(cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
     if !HOLD_ARMED.load(Ordering::Acquire) {
-        return;
+        return std::task::Poll::Ready(());
     }
-    HOLD_ENTRIES.fetch_add(1, Ordering::Release);
     let mut hold = HOLD.lock().expect("hold");
     if !hold.armed {
-        return;
+        return std::task::Poll::Ready(());
     }
-    hold.held = hold.held.saturating_add(1);
-    HOLD_CV.notify_all();
-    while hold.armed {
-        hold = HOLD_CV.wait(hold).expect("hold wait");
+    if hold.held == 0 {
+        hold.held = 1;
+        HOLD_ENTRIES.fetch_add(1, Ordering::Release);
+        HOLD_CV.notify_all();
     }
+    hold.waker = Some(cx.waker().clone());
+    std::task::Poll::Pending
 }
 
 pub fn wait_held() {
@@ -296,9 +310,15 @@ pub fn wait_held() {
 
 pub fn release_hold() {
     HOLD_ARMED.store(false, Ordering::Release);
-    let mut hold = HOLD.lock().expect("hold");
-    hold.armed = false;
-    HOLD_CV.notify_all();
+    let waker = {
+        let mut hold = HOLD.lock().expect("hold");
+        hold.armed = false;
+        HOLD_CV.notify_all();
+        hold.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
 }
 
 pub fn note_stream_frame() {

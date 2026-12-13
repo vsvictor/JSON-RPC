@@ -86,7 +86,7 @@ mod tests {
                     path_witness::abandon_wire()
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -191,10 +191,18 @@ mod tests {
         path_witness::clear_sent();
         mark("send-pre");
         stream.send(bytes::Bytes::from_static(PRE)).await.expect("pre");
+        // The stream is recorded at encode time. `refused_equal` is published
+        // on a later pass, so the wait stays until that flag is visible.
         wait_until("pre", || {
-            client_sent(server_addr).iter().any(|sent| {
+            let status = path_witness::status();
+            let stream = client_sent(server_addr).iter().any(|sent| {
                 sent.has_stream && sent.path_id == 0 && sent.local.ip() != path1_addr.ip()
-            })
+            });
+            stream
+                && status.refused_equal
+                && !status.opened
+                && !status.scanned
+                && !status.server_opened
         })
         .await;
         let status = path_witness::status();

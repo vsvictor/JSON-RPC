@@ -126,10 +126,15 @@ where
 
             match rx_result {
                 Some(Ok(())) => {
-                    // A test hold delays packet processing so an RTT sample can
-                    // include a clock offset. Production is one atomic load.
+                    // A test hold delays the server's packet processing so an
+                    // RTT sample can include a clock offset. The wait yields
+                    // this task, so receive and the client transmit keep
+                    // running and the path-1 probe is recorded at recvmsg.
+                    // Production is one atomic load.
                     #[cfg(feature = "std")]
-                    crate::witness::hold_receive();
+                    if E::ENDPOINT_TYPE.is_server() {
+                        core::future::poll_fn(crate::witness::poll_server_hold).await;
+                    }
                     // we received some packets. give them to the endpoint.
                     rx.queue(|queue| {
                         endpoint.receive(queue, &clock);
