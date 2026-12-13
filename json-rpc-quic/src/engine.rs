@@ -107,6 +107,10 @@ enum Side {
 pub struct Endpoint {
     side: Arc<Side>,
     profile: QuicProfile,
+    /// Server address copied before the accept mutex. `None` on a client.
+    ///
+    /// `local_addr` runs on the Tokio runtime. Locking that mutex there panics.
+    server_addr: Option<std::net::SocketAddr>,
 }
 
 impl Endpoint {
@@ -114,9 +118,11 @@ impl Endpoint {
         server: s2n_quic::Server,
         profile: QuicProfile,
     ) -> Self {
+        let server_addr = server.local_addr().ok();
         Self {
             side: Arc::new(Side::Server(Arc::new(AsyncMutex::new(server)))),
             profile,
+            server_addr,
         }
     }
 
@@ -124,15 +130,18 @@ impl Endpoint {
         Self {
             side: Arc::new(Side::Client(client)),
             profile,
+            server_addr: None,
         }
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         match self.side.as_ref() {
-            Side::Server(server) => {
-                let server = server.blocking_lock();
-                server.local_addr()
-            }
+            Side::Server(_) => self.server_addr.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "QUIC server address was not captured",
+                )
+            }),
             Side::Client(client) => client.local_addr(),
         }
     }
@@ -1020,6 +1029,22 @@ mod tests {
     use crate::identity::{quic_endpoint, quic_identity_from_pem};
     use crate::profile::QuicProfile;
     use crate::QUIC_ALPN;
+
+    #[tokio::test]
+    async fn local_addr_from_the_runtime_returns_the_bound_address() {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+        let identity = quic_identity_from_pem(
+            issued.cert.pem().as_bytes(),
+            issued.key_pair.serialize_pem().as_bytes(),
+        )
+        .expect("identity");
+        let server =
+            quic_endpoint(SocketAddr::from(([127, 0, 0, 1], 0)), identity).expect("server");
+        let address = server.local_addr().expect("bound address");
+        assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(address.port(), 0);
+        assert_eq!(server.local_addr().expect("bound address"), address);
+    }
 
     #[tokio::test]
     async fn engine_stubs_keep_datagrams_and_early_data_off() {
