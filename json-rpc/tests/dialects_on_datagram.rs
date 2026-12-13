@@ -1,10 +1,9 @@
-//! Dialect `"2.0"`, `"3.0"`, and `"4.0"` on the eight datagram carriers.
+//! Dialect `"2.0"`, `"3.0"`, and `"4.0"` on the six datagram carriers.
 //!
 //! One connection serves echo `"2.0"`, then a `"3.0"` stream, then a `"4.0"`
 //! stream. The `"3.0"` call does not send `rpc.negotiate`: a successful
 //! negotiate narrows that session to the chosen dialect. The `"4.0"` client
-//! negotiates after those two calls. `UDP-Lite is not available` skips a name
-//! only when the kernel refuses that socket.
+//! negotiates after those two calls.
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -15,10 +14,9 @@ use json_rpc::{
     RpcServer, decode_message,
 };
 use json_rpc_datagram::{
-    DatagramServer, RtpClientTransport, RudpClientTransport, UDP_LITE_UNAVAILABLE,
-    UdpClientTransport, UdpLiteClientTransport, WsRtpClientTransport, WsRudpClientTransport,
-    WsUdpClientTransport, WsUdpLiteClientTransport, serve_rtp, serve_rudp, serve_udp, serve_udplite,
-    serve_ws_rtp, serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
+    DatagramServer, RtpClientTransport, RudpClientTransport, UdpClientTransport,
+    WsRtpClientTransport, WsRudpClientTransport, WsUdpClientTransport, serve_rtp, serve_rudp,
+    serve_udp, serve_ws_rtp, serve_ws_rudp, serve_ws_udp,
 };
 use json_rpc_transport::TransportError;
 use serde_json::{Value, json};
@@ -37,13 +35,6 @@ async fn datagram_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
         carry("ws-udp", WsUdpClientTransport::connect, serve_ws_udp).await;
         carry("ws-rtp", WsRtpClientTransport::connect, serve_ws_rtp).await;
         carry("ws-rudp", WsRudpClientTransport::connect, serve_ws_rudp).await;
-        carry("udplite", UdpLiteClientTransport::connect, serve_udplite).await;
-        carry(
-            "ws-udplite",
-            WsUdpLiteClientTransport::connect,
-            serve_ws_udplite,
-        )
-        .await;
     })
     .await
     .expect("dialects on one datagram connection");
@@ -98,11 +89,6 @@ fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
-fn unavailable(error: &TransportError) -> bool {
-    let reason = error.to_string();
-    reason == UDP_LITE_UNAVAILABLE
-}
-
 async fn carry<T, C, S, FutC, FutS>(name: &str, connect: C, serve: S)
 where
     T: RpcClientTransport,
@@ -111,25 +97,13 @@ where
     S: Fn(SocketAddr, Arc<RpcServer>) -> FutS,
     FutS: Future<Output = Result<DatagramServer, TransportError>>,
 {
-    let started = serve(loopback(), Arc::new(dialect_server())).await;
-    let server = match started {
-        Ok(server) => server,
-        Err(error) if unavailable(&error) => {
-            skip(name, &error.to_string());
-            return;
-        }
-        Err(error) => panic!("{name} failed to listen: {error}"),
-    };
+    let server = serve(loopback(), Arc::new(dialect_server()))
+        .await
+        .unwrap_or_else(|error| panic!("{name} failed to listen: {error}"));
     let address = server.local_addr();
-    let transport = match connect(address).await {
-        Ok(transport) => transport,
-        Err(error) if unavailable(&error) => {
-            skip(name, &error.to_string());
-            server.shutdown().await;
-            return;
-        }
-        Err(error) => panic!("{name} failed to connect: {error}"),
-    };
+    let transport = connect(address)
+        .await
+        .unwrap_or_else(|error| panic!("{name} failed to connect: {error}"));
     three_calls(name, transport).await;
     server.shutdown().await;
 }
@@ -278,10 +252,4 @@ fn decode_frame(name: &str, bytes: &[u8]) -> Message<'static> {
 
 fn json_text(raw: &str) -> Value {
     serde_json::from_str(raw.trim()).unwrap_or_else(|error| panic!("{error}: {raw}"))
-}
-
-fn skip(name: &str, reason: &str) {
-    assert!(!reason.contains("stream_unsupported"), "{name}: {reason}");
-    assert!(!reason.contains("-32005"), "{name}: {reason}");
-    eprintln!("skip: {name}: {reason}");
 }

@@ -2326,7 +2326,6 @@ dependencies = [
  "bytes",
  "json-rpc-core",
  "json-rpc-transport",
- "libc",
  "serde_json",
  "socket2",
  "tokio",

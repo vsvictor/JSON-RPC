@@ -11,10 +11,9 @@ mod listen;
 pub use bind::{
     BindingError, BoundClient, connect_amqp, connect_coap, connect_http1, connect_http3,
     connect_mqtt, connect_quic, connect_rtp, connect_rudp, connect_sctp, connect_srt, connect_tcp,
-    connect_tls, connect_udp, connect_udplite, connect_ws_amqp, connect_ws_coap, connect_ws_http1,
-    connect_ws_http3, connect_ws_mqtt, connect_ws_quic, connect_ws_rtp, connect_ws_rudp,
-    connect_ws_sctp, connect_ws_srt, connect_ws_tcp, connect_ws_tls, connect_ws_udp,
-    connect_ws_udplite,
+    connect_tls, connect_udp, connect_ws_amqp, connect_ws_coap, connect_ws_http1, connect_ws_http3,
+    connect_ws_mqtt, connect_ws_quic, connect_ws_rtp, connect_ws_rudp, connect_ws_sctp,
+    connect_ws_srt, connect_ws_tcp, connect_ws_tls, connect_ws_udp,
 };
 pub use client::{FfiClient, FfiError, SessionNotify, StreamHandler};
 
@@ -63,16 +62,12 @@ pub enum FfiTransportKind {
     Rtp,
     /// `RUDP` datagrams. A 4.0 stream is reassembled by `seq`.
     Rudp,
-    /// UDP-Lite carrying the same `JRP2` datagram as `Udp`.
-    UdpLite,
     /// One `WSU2` frame inside a UDP datagram.
     WebSocketUdp,
     /// One `WSU2` frame inside an RTP payload.
     WebSocketRtp,
     /// One `WSU2` frame inside an `RUDP` datagram.
     WebSocketRudp,
-    /// One `WSU2` frame inside a UDP-Lite datagram.
-    WebSocketUdpLite,
     /// HTTP/3 POST. A stream is JSON lines in one response body.
     Http3,
     /// CoAP POST. A stream keeps one token. Later frames are confirmable.
@@ -121,11 +116,9 @@ impl FfiTransportKind {
             Self::Udp
             | Self::Rtp
             | Self::Rudp
-            | Self::UdpLite
             | Self::WebSocketUdp
             | Self::WebSocketRtp
-            | Self::WebSocketRudp
-            | Self::WebSocketUdpLite => TransportCapabilitySet {
+            | Self::WebSocketRudp => TransportCapabilitySet {
                 message_flow: MessageFlow::UnorderedDuplex,
             },
             Self::Http3 => TransportCapabilitySet {
@@ -225,10 +218,6 @@ mod tests {
             MessageFlow::UnorderedDuplex
         );
         assert_eq!(
-            FfiTransportKind::UdpLite.capabilities().message_flow,
-            MessageFlow::UnorderedDuplex
-        );
-        assert_eq!(
             FfiTransportKind::WebSocketUdp.capabilities().message_flow,
             MessageFlow::UnorderedDuplex
         );
@@ -238,12 +227,6 @@ mod tests {
         );
         assert_eq!(
             FfiTransportKind::WebSocketRudp.capabilities().message_flow,
-            MessageFlow::UnorderedDuplex
-        );
-        assert_eq!(
-            FfiTransportKind::WebSocketUdpLite
-                .capabilities()
-                .message_flow,
             MessageFlow::UnorderedDuplex
         );
         assert_eq!(
@@ -277,11 +260,11 @@ mod tests {
                 }
             }
 
-            fn each_ffi() -> [FfiTransportKind; 28] {
+            fn each_ffi() -> [FfiTransportKind; 26] {
                 [$(FfiTransportKind::$variant),*]
             }
 
-            fn each_runtime() -> [json_rpc::TransportKind; 28] {
+            fn each_runtime() -> [json_rpc::TransportKind; 26] {
                 [$(json_rpc::TransportKind::$variant),*]
             }
 
@@ -323,11 +306,9 @@ mod tests {
         Udp => "udp",
         Rtp => "rtp",
         Rudp => "rudp",
-        UdpLite => "udplite",
         WebSocketUdp => "ws-udp",
         WebSocketRtp => "ws-rtp",
         WebSocketRudp => "ws-rudp",
-        WebSocketUdpLite => "ws-udplite",
     }
 
     fn catalog_rows() -> Vec<(&'static str, MessageFlow)> {
@@ -361,7 +342,7 @@ mod tests {
     #[test]
     fn catalog_matches_transports_md() {
         let rows = catalog_rows();
-        assert_eq!(rows.len(), 28);
+        assert_eq!(rows.len(), 26);
         let mut seen_ffi = Vec::new();
         let mut seen_runtime = Vec::new();
         for (name, flow) in &rows {

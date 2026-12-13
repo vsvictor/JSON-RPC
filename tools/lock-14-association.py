@@ -17,7 +17,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-datagram/src/pump.rs",
-        "6b231fc422b18310b60b52a5b0cfa78cbc1252d2821fd9d836d298c0f2c2c784",
+        "5b6ded41157577fe4e74f0ef771acca48070fd6cb97a0d841f8dcd1eec9341fe",
     ),
     (
         "json-rpc-websockets/src/server/transports/sctp.rs",

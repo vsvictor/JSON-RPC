@@ -1,8 +1,7 @@
 //! Phase 6 step 7: datagram carriers stream on dialect 4.0.
 //!
 //! A dialect 3.0 stream is delivered as frames. The pump does not turn it
-//! into `-32005`. Unary `"2.0"` stays one document. UDP-Lite prints the
-//! platform skip only when the kernel refuses that socket.
+//! into `-32005`. Unary `"2.0"` stays one document.
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -11,10 +10,9 @@ use json_rpc::{
     RpcClient, RpcClientConfig, RpcClientTransport, RpcServer,
 };
 use json_rpc_datagram::{
-    DatagramServer, RtpClientTransport, RudpClientTransport, UDP_LITE_UNAVAILABLE,
-    UdpClientTransport, UdpLiteClientTransport, WsRtpClientTransport, WsRudpClientTransport,
-    WsUdpClientTransport, WsUdpLiteClientTransport, serve_rtp, serve_rudp, serve_udp, serve_udplite,
-    serve_ws_rtp, serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
+    DatagramServer, RtpClientTransport, RudpClientTransport, UdpClientTransport,
+    WsRtpClientTransport, WsRudpClientTransport, WsUdpClientTransport, serve_rtp, serve_rudp,
+    serve_udp, serve_ws_rtp, serve_ws_rudp, serve_ws_udp,
 };
 use json_rpc_transport::TransportError;
 use serde_json::json;
@@ -154,16 +152,9 @@ where
     S: Fn(SocketAddr, Arc<RpcServer>) -> FutS,
     FutS: Future<Output = Result<DatagramServer, TransportError>>,
 {
-    let started = serve(loopback(), Arc::new(stream_server())).await;
-    let server = match started {
-        Ok(server) => server,
-        Err(error) if error.to_string() == UDP_LITE_UNAVAILABLE =>
-        {
-            println!("skip: {error}");
-            return;
-        }
-        Err(error) => panic!("{name} failed to listen: {error}"),
-    };
+    let server = serve(loopback(), Arc::new(stream_server()))
+        .await
+        .unwrap_or_else(|error| panic!("{name} failed to listen: {error}"));
     let address = server.local_addr();
 
     let transport = connect(address).await.expect(name);
@@ -207,13 +198,6 @@ async fn datagram_streams_are_dialect_4_and_keep_unary_2() {
         exercise("ws-udp", WsUdpClientTransport::connect, serve_ws_udp).await;
         exercise("ws-rtp", WsRtpClientTransport::connect, serve_ws_rtp).await;
         exercise("ws-rudp", WsRudpClientTransport::connect, serve_ws_rudp).await;
-        exercise("udplite", UdpLiteClientTransport::connect, serve_udplite).await;
-        exercise(
-            "ws-udplite",
-            WsUdpLiteClientTransport::connect,
-            serve_ws_udplite,
-        )
-        .await;
     })
     .await
     .expect("datagram stream");

@@ -6,9 +6,9 @@
 
 ## Імена
 
-Двадцять вісім імен, у порядку таблиці носіїв. Це весь каталог:
+Двадцять шість імен, у порядку таблиці носіїв. Це весь каталог:
 
-`quic`, `tcp`, `tls`, `ws-tcp`, `ws-http1`, `ws-tls`, `ws-quic`, `ws-http3`, `srt`, `ws-srt`, `sctp`, `ws-sctp`, `mqtt`, `amqp`, `ws-mqtt`, `ws-amqp`, `http1`, `http3`, `coap`, `ws-coap`, `udp`, `rtp`, `rudp`, `udplite`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`.
+`quic`, `tcp`, `tls`, `ws-tcp`, `ws-http1`, `ws-tls`, `ws-quic`, `ws-http3`, `srt`, `ws-srt`, `sctp`, `ws-sctp`, `mqtt`, `amqp`, `ws-mqtt`, `ws-amqp`, `http1`, `http3`, `coap`, `ws-coap`, `udp`, `rtp`, `rudp`, `ws-udp`, `ws-rtp`, `ws-rudp`.
 
 ## Фічі, вимкнені типово
 
@@ -20,13 +20,11 @@
 
 ## Де відкривається сокет
 
-`udplite` і `ws-udplite` відкривають сокет лише на Linux і Android. Поза цими двома системами текст є `UDP-Lite is not available`, і сокет не відкривається.
-
 `sctp` і `ws-sctp` поза Unix відмовляють текстом `SCTP is not available` до сокета. На Unix ядро пробується; відмова ядра має той самий текст.
 
 ## Конверт
 
-Десять імен несуть конверт `WSU2`, і це не RFC 6455: `ws-tcp`, `ws-quic`, `ws-sctp`, `ws-srt`, `ws-mqtt`, `ws-amqp`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`.
+Дев’ять імен несуть конверт `WSU2`, і це не RFC 6455: `ws-tcp`, `ws-quic`, `ws-sctp`, `ws-srt`, `ws-mqtt`, `ws-amqp`, `ws-udp`, `ws-rtp`, `ws-rudp`.
 
 RFC 6455 є на `ws-http1`, `ws-tls` і `ws-http3` як JSON. Ці три імені конверта `WSU2` не несуть. `ws-coap` — бінарний кадр із субпротоколом `coap`.
 

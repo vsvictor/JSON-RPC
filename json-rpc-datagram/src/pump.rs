@@ -69,10 +69,6 @@ impl Profile {
         Self::new(Wire::Rudp, Wrap::Raw, "rudp")
     }
 
-    const fn udplite() -> Self {
-        Self::new(Wire::Udp, Wrap::Raw, "udplite")
-    }
-
     const fn ws_udp() -> Self {
         Self::new(Wire::Udp, Wrap::Wsu2, "ws-udp")
     }
@@ -83,10 +79,6 @@ impl Profile {
 
     const fn ws_rudp() -> Self {
         Self::new(Wire::Rudp, Wrap::Wsu2, "ws-rudp")
-    }
-
-    const fn ws_udplite() -> Self {
-        Self::new(Wire::Udp, Wrap::Wsu2, "ws-udplite")
     }
 }
 
@@ -287,10 +279,6 @@ unordered_client!(
     "RUDP client. Each JSON document is one `RUDP` datagram."
 );
 unordered_client!(
-    UdpLiteClientTransport,
-    "UDP-Lite client. The payload is the same `JRP2` datagram as UDP."
-);
-unordered_client!(
     WsUdpClientTransport,
     "UDP client. Each datagram is one `WSU2` frame around one JSON document."
 );
@@ -301,10 +289,6 @@ unordered_client!(
 unordered_client!(
     WsRudpClientTransport,
     "RUDP client. Each datagram is one `WSU2` frame around one JSON document."
-);
-unordered_client!(
-    WsUdpLiteClientTransport,
-    "UDP-Lite client. Each datagram is one `WSU2` frame around one JSON document."
 );
 
 impl UdpClientTransport {
@@ -382,66 +366,6 @@ impl WsRudpClientTransport {
         connect_udp(peer, Profile::ws_rudp())
             .await
             .map(|shared| Self { shared })
-    }
-}
-
-impl UdpLiteClientTransport {
-    /// Bind a UDP-Lite socket with the default coverage of 8 bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
-    /// Any other socket error is returned as text.
-    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
-        Self::connect_with_config(peer, crate::codec::UdpLiteConfig::default()).await
-    }
-
-    /// Bind a UDP-Lite socket and connect it to `peer`.
-    ///
-    /// # Errors
-    ///
-    /// Coverage of 1..=7 names the field and does not open a socket. A kernel
-    /// that refuses the socket returns [`crate::UDP_LITE_UNAVAILABLE`]. Any other socket
-    /// error is returned as text.
-    pub async fn connect_with_config(
-        peer: SocketAddr,
-        config: crate::codec::UdpLiteConfig,
-    ) -> Result<Self, TransportError> {
-        config.validate()?;
-        let socket = io::open_udplite(peer, &config, true).await?;
-        Ok(Self {
-            shared: Shared::spawn(socket, peer, Profile::udplite()),
-        })
-    }
-}
-
-impl WsUdpLiteClientTransport {
-    /// Bind a UDP-Lite socket with the default coverage of 8 bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
-    /// Any other socket error is returned as text.
-    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
-        Self::connect_with_config(peer, crate::codec::UdpLiteConfig::default()).await
-    }
-
-    /// Bind a UDP-Lite socket and connect it to `peer`.
-    ///
-    /// # Errors
-    ///
-    /// Coverage of 1..=7 names the field and does not open a socket. A kernel
-    /// that refuses the socket returns [`crate::UDP_LITE_UNAVAILABLE`]. Any other socket
-    /// error is returned as text.
-    pub async fn connect_with_config(
-        peer: SocketAddr,
-        config: crate::codec::UdpLiteConfig,
-    ) -> Result<Self, TransportError> {
-        config.validate()?;
-        let socket = io::open_udplite(peer, &config, true).await?;
-        Ok(Self {
-            shared: Shared::spawn(socket, peer, Profile::ws_udplite()),
-        })
     }
 }
 
@@ -553,42 +477,6 @@ where
     serve_bound(addr, Profile::rudp(), protocol).await
 }
 
-/// Bind a UDP-Lite socket with the default coverage of 8 bytes.
-///
-/// # Errors
-///
-/// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
-/// Any other socket error is returned as text.
-pub async fn serve_udplite<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    serve_udplite_with_config(addr, crate::codec::UdpLiteConfig::default(), protocol).await
-}
-
-/// Bind a UDP-Lite socket.
-///
-/// # Errors
-///
-/// Coverage of 1..=7 names the field and does not open a socket. A kernel
-/// that refuses the socket returns [`crate::UDP_LITE_UNAVAILABLE`]. Any other socket error
-/// is returned as text.
-pub async fn serve_udplite_with_config<P>(
-    addr: SocketAddr,
-    config: crate::codec::UdpLiteConfig,
-    protocol: Arc<P>,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    config.validate()?;
-    let socket = io::open_udplite(addr, &config, false).await?;
-    spawn_bound(socket, Profile::udplite(), protocol)
-}
-
 /// Bind a UDP socket. Each datagram is one `WSU2` frame.
 ///
 /// # Errors
@@ -632,25 +520,6 @@ where
     P: SessionProtocol + JsonRpcProtocol + 'static,
 {
     serve_bound(addr, Profile::ws_rudp(), protocol).await
-}
-
-/// Bind a UDP-Lite socket. Each datagram is one `WSU2` frame.
-///
-/// # Errors
-///
-/// Returns [`crate::UDP_LITE_UNAVAILABLE`] when the kernel refuses a UDP-Lite socket.
-/// Any other socket error is returned as text.
-pub async fn serve_ws_udplite<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    let config = crate::codec::UdpLiteConfig::default();
-    config.validate()?;
-    let socket = io::open_udplite(addr, &config, false).await?;
-    spawn_bound(socket, Profile::ws_udplite(), protocol)
 }
 
 async fn serve_bound<P>(
@@ -1696,7 +1565,7 @@ mod tests {
 
     use super::{PacketOrder, Profile, SSRC, *};
     use crate::codec::{
-        App, KIND_ACK, KIND_REQUEST, KIND_RESPONSE, UdpLiteConfig, Wire, Wrap, decode_app,
+        App, KIND_ACK, KIND_REQUEST, KIND_RESPONSE, Wire, Wrap, decode_app,
         decode_packet, encode_packet, encode_wsu2_document,
     };
     use crate::reorder;
@@ -1706,11 +1575,9 @@ mod tests {
         assert!(supports_datagram_ping(Profile::udp()));
         assert!(supports_datagram_ping(Profile::rtp()));
         assert!(supports_datagram_ping(Profile::rudp()));
-        assert!(supports_datagram_ping(Profile::udplite()));
         assert!(supports_datagram_ping(Profile::ws_udp()));
         assert!(supports_datagram_ping(Profile::ws_rtp()));
         assert!(supports_datagram_ping(Profile::ws_rudp()));
-        assert!(supports_datagram_ping(Profile::ws_udplite()));
     }
 
     #[test]
@@ -1726,32 +1593,6 @@ mod tests {
             assert_eq!(value["method"], "logs");
             assert_eq!(value["id"], 7);
             assert!(value.get("error").is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn udp_lite_coverage_fails_before_the_socket() {
-        let peer = "127.0.0.1:9".parse().unwrap();
-        let error = must_err(
-            UdpLiteClientTransport::connect_with_config(
-                peer,
-                UdpLiteConfig {
-                    send_checksum_coverage: 7,
-                    recv_checksum_coverage: 8,
-                },
-            )
-            .await,
-        );
-        assert_eq!(
-            error.to_string(),
-            "UDP-Lite send_checksum_coverage must be 0 (full coverage) or at least 8 bytes"
-        );
-    }
-
-    fn must_err<T, E>(result: Result<T, E>) -> E {
-        match result {
-            Ok(_) => panic!("expected an error"),
-            Err(error) => error,
         }
     }
 

@@ -573,12 +573,6 @@ async fn start_extra(
         TransportKind::WebSocketRudp => {
             datagram(json_rpc_datagram::serve_ws_rudp(addr, Arc::clone(server)).await)
         }
-        TransportKind::UdpLite => {
-            datagram(json_rpc_datagram::serve_udplite(addr, Arc::clone(server)).await)
-        }
-        TransportKind::WebSocketUdpLite => {
-            datagram(json_rpc_datagram::serve_ws_udplite(addr, Arc::clone(server)).await)
-        }
         TransportKind::Sctp => {
             let listener = json_rpc_tcp::SctpListener::bind(addr)
                 .map_err(|error| ListenError::new(error.to_string()))?;
@@ -770,68 +764,6 @@ impl ExtraListener {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    mod refusal {
-        use std::{
-            net::{Ipv4Addr, SocketAddr},
-            sync::Arc,
-            time::Duration,
-        };
-
-        use json_rpc_server::RpcServer;
-
-        use super::super::{ListenPlan, listen, prepare_pem};
-        use crate::TransportKind;
-
-        fn loopback() -> SocketAddr {
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-        }
-
-        fn plan(extras: Vec<(TransportKind, SocketAddr)>) -> ListenPlan {
-            let address = loopback();
-            ListenPlan {
-                tcp: address,
-                udp: address,
-                tls: address,
-                quic: address,
-                extras,
-                srt_passphrase: None,
-                shutdown_deadline: Duration::from_secs(5),
-                mqtt: None,
-                amqp: None,
-            }
-        }
-
-        fn crypto() -> super::super::PreparedCrypto {
-            let identity =
-                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-            prepare_pem(
-                identity.cert.pem().as_bytes(),
-                identity.key_pair.serialize_pem().as_bytes(),
-            )
-            .unwrap()
-        }
-
-        #[tokio::test]
-        async fn udplite_refusal_stops_the_set() {
-            let server = Arc::new(RpcServer::new());
-            let started = listen(
-                server,
-                plan(vec![(TransportKind::UdpLite, loopback())]),
-                crypto(),
-            )
-            .await;
-            let error = match started {
-                Ok(handle) => {
-                    handle.close().await;
-                    panic!("udplite kept the listeners");
-                }
-                Err(error) => error,
-            };
-            assert_eq!(error.to_string(), json_rpc_datagram::UDP_LITE_UNAVAILABLE);
-        }
-    }
-
     mod broker {
         use std::{
             net::{Ipv4Addr, SocketAddr},

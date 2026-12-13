@@ -295,11 +295,9 @@ fn kind_by_name(name: &str) -> Option<json_rpc::TransportKind> {
         "udp" => TransportKind::Udp,
         "rtp" => TransportKind::Rtp,
         "rudp" => TransportKind::Rudp,
-        "udplite" => TransportKind::UdpLite,
         "ws-udp" => TransportKind::WebSocketUdp,
         "ws-rtp" => TransportKind::WebSocketRtp,
         "ws-rudp" => TransportKind::WebSocketRudp,
-        "ws-udplite" => TransportKind::WebSocketUdpLite,
         "http3" => TransportKind::Http3,
         "coap" => TransportKind::Coap,
         "ws-coap" => TransportKind::WebSocketCoap,
@@ -622,15 +620,6 @@ mod tests {
         assert!(!error.contains("gateway"));
     }
 
-    /// UDP-Lite refusal still fails the call.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    #[test]
-    fn udplite_refusal_fails_the_call() {
-        let error = refused(None, vec!["udplite".to_owned()], None);
-        assert_eq!(error, json_rpc::UDP_LITE_UNAVAILABLE);
-        assert!(!error.contains("gateway"));
-    }
-
     #[cfg(not(feature = "srt"))]
     #[test]
     fn srt_without_the_feature_is_the_unlinked_text() {
@@ -670,7 +659,7 @@ mod tests {
         names
     }
 
-    fn catalog_kinds() -> [json_rpc::TransportKind; 28] {
+    fn catalog_kinds() -> [json_rpc::TransportKind; 26] {
         use json_rpc::TransportKind;
         [
             TransportKind::Quic,
@@ -696,11 +685,9 @@ mod tests {
             TransportKind::Udp,
             TransportKind::Rtp,
             TransportKind::Rudp,
-            TransportKind::UdpLite,
             TransportKind::WebSocketUdp,
             TransportKind::WebSocketRtp,
             TransportKind::WebSocketRudp,
-            TransportKind::WebSocketUdpLite,
         ]
     }
 

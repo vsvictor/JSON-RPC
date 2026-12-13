@@ -775,15 +775,6 @@ async fn connect_transport(
             )
             .await
         }
-        TransportKind::UdpLite => {
-            finish(
-                json_rpc::UdpLiteClientTransport::connect(address).await,
-                method,
-                params,
-                config,
-            )
-            .await
-        }
         TransportKind::WebSocketUdp => {
             finish(
                 json_rpc::WsUdpClientTransport::connect(address).await,
@@ -805,15 +796,6 @@ async fn connect_transport(
         TransportKind::WebSocketRudp => {
             finish(
                 json_rpc::WsRudpClientTransport::connect(address).await,
-                method,
-                params,
-                config,
-            )
-            .await
-        }
-        TransportKind::WebSocketUdpLite => {
-            finish(
-                json_rpc::WsUdpLiteClientTransport::connect(address).await,
                 method,
                 params,
                 config,

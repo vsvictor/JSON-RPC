@@ -1,6 +1,6 @@
 //! Wire codecs for the datagram family.
 //!
-//! UDP and UDP-Lite share the `JRP2` header. RTP carries the document after a
+//! UDP carries the `JRP2` header. RTP carries the document after a
 //! 12-byte header and 9 bytes of metadata. Control on that socket is one
 //! compound RTCP packet: an empty RR (type 201), one SDES CNAME, then the APP
 //! (`JRP2`, type 204) for ack, ping, and pong. RUDP uses the `RUDP` header. A
@@ -60,7 +60,7 @@ const WSU2_PONG: u8 = 5;
 /// Which datagram header wraps one payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wire {
-    /// `JRP2` on UDP or UDP-Lite.
+    /// `JRP2` on UDP.
     Udp,
     /// RTP plus compound RTCP on the same UDP socket.
     Rtp,
@@ -104,51 +104,6 @@ pub(crate) enum App {
     Pong,
     /// `WSU2` close. The session ends.
     Close,
-}
-
-/// UDP-Lite checksum coverage (RFC 3828).
-///
-/// `0` is full coverage. A partial value is at least 8 bytes so the UDP-Lite
-/// header stays inside the checksum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UdpLiteConfig {
-    /// Coverage requested for outbound packets.
-    pub send_checksum_coverage: u16,
-    /// Minimum coverage required for inbound packets.
-    pub recv_checksum_coverage: u16,
-}
-
-impl Default for UdpLiteConfig {
-    fn default() -> Self {
-        Self {
-            send_checksum_coverage: 8,
-            recv_checksum_coverage: 8,
-        }
-    }
-}
-
-impl UdpLiteConfig {
-    /// Rejects a coverage of 1..=7.
-    ///
-    /// # Errors
-    ///
-    /// [`TransportError`] naming the field when coverage is neither 0 nor at
-    /// least 8.
-    pub fn validate(self) -> Result<(), TransportError> {
-        check_coverage(self.send_checksum_coverage, "send_checksum_coverage")?;
-        check_coverage(self.recv_checksum_coverage, "recv_checksum_coverage")?;
-        Ok(())
-    }
-}
-
-fn check_coverage(value: u16, field: &str) -> Result<(), TransportError> {
-    if value == 0 || value >= 8 {
-        Ok(())
-    } else {
-        Err(TransportError::new(format!(
-            "UDP-Lite {field} must be 0 (full coverage) or at least 8 bytes"
-        )))
-    }
 }
 
 pub(crate) fn encode_packet(
@@ -751,26 +706,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn udp_lite_coverage_rejects_a_partial_header() {
-        let error = UdpLiteConfig {
-            send_checksum_coverage: 7,
-            recv_checksum_coverage: 8,
-        }
-        .validate()
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "UDP-Lite send_checksum_coverage must be 0 (full coverage) or at least 8 bytes"
-        );
-        assert!(UdpLiteConfig::default().validate().is_ok());
-        assert!(
-            UdpLiteConfig {
-                send_checksum_coverage: 0,
-                recv_checksum_coverage: 0,
-            }
-            .validate()
-            .is_ok()
-        );
-    }
 }

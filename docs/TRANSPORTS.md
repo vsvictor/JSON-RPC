@@ -1,6 +1,6 @@
 # Носії
 
-`MessageFlow` для кожного імені каталогу. Сирий QUIC — `OrderedDuplex`. Варіант `Unary` лишається значенням трейта `RpcClientTransport::message_flow` за замовчуванням. Жоден із цих 28 носіїв на `Unary` не сідає.
+`MessageFlow` для кожного імені каталогу. Сирий QUIC — `OrderedDuplex`. Варіант `Unary` лишається значенням трейта `RpcClientTransport::message_flow` за замовчуванням. Жоден із цих 26 носіїв на `Unary` не сідає.
 
 | Ім'я | MessageFlow |
 |---|---|
@@ -27,12 +27,8 @@
 | `udp` | `UnorderedDuplex` |
 | `rtp` | `UnorderedDuplex` |
 | `rudp` | `UnorderedDuplex` |
-| `udplite` | `UnorderedDuplex` |
 | `ws-udp` | `UnorderedDuplex` |
 | `ws-rtp` | `UnorderedDuplex` |
 | `ws-rudp` | `UnorderedDuplex` |
-| `ws-udplite` | `UnorderedDuplex` |
-
-`udplite` і `ws-udplite` доступні лише на Linux і Android.
 
 `http1` і `http3` несуть потік `"3.0"` і `"4.0"` рядками JSON в одному тілі. Датаграмні імена лишаються `UnorderedDuplex`: порядок кадрів там збирає `seq`, а не носій.

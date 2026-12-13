@@ -571,11 +571,9 @@ fn extra_kind(key: &str) -> Option<TransportKind> {
         "BACKEND_WS_SCTP_PORT" => Some(TransportKind::WebSocketSctp),
         "BACKEND_RTP_PORT" => Some(TransportKind::Rtp),
         "BACKEND_RUDP_PORT" => Some(TransportKind::Rudp),
-        "BACKEND_UDPLITE_PORT" => Some(TransportKind::UdpLite),
         "BACKEND_WS_UDP_PORT" => Some(TransportKind::WebSocketUdp),
         "BACKEND_WS_RTP_PORT" => Some(TransportKind::WebSocketRtp),
         "BACKEND_WS_RUDP_PORT" => Some(TransportKind::WebSocketRudp),
-        "BACKEND_WS_UDPLITE_PORT" => Some(TransportKind::WebSocketUdpLite),
         "BACKEND_COAP_PORT" => Some(TransportKind::Coap),
         "BACKEND_WS_COAP_PORT" => Some(TransportKind::WebSocketCoap),
         _ => None,
@@ -587,7 +585,6 @@ fn reject_collisions(ports: &[(TransportKind, u16)]) -> Result<(), BackendError>
         CollisionGroup::Tcp,
         CollisionGroup::Sctp,
         CollisionGroup::Udp,
-        CollisionGroup::UdpLite,
     ];
     for group in groups {
         if let Some(message) = group.collision(ports) {
@@ -601,7 +598,6 @@ enum CollisionGroup {
     Tcp,
     Sctp,
     Udp,
-    UdpLite,
 }
 
 impl CollisionGroup {
@@ -616,32 +612,22 @@ impl CollisionGroup {
                 TransportKind::WebSocketTls,
             ],
             Self::Sctp => vec![TransportKind::Sctp, TransportKind::WebSocketSctp],
-            Self::Udp => {
-                let mut kinds = vec![
-                    TransportKind::Udp,
-                    TransportKind::Rtp,
-                    TransportKind::Rudp,
-                    TransportKind::WebSocketUdp,
-                    TransportKind::WebSocketRtp,
-                    TransportKind::WebSocketRudp,
-                    TransportKind::Coap,
-                    TransportKind::WebSocketCoap,
-                    TransportKind::Quic,
-                    TransportKind::Http3,
-                    TransportKind::WebSocketQuic,
-                    TransportKind::WebSocketHttp3,
-                    TransportKind::Srt,
-                    TransportKind::WebSocketSrt,
-                ];
-                if udp_lite_shares_udp() {
-                    kinds.extend([
-                        TransportKind::UdpLite,
-                        TransportKind::WebSocketUdpLite,
-                    ]);
-                }
-                kinds
-            }
-            Self::UdpLite => vec![TransportKind::UdpLite, TransportKind::WebSocketUdpLite],
+            Self::Udp => vec![
+                TransportKind::Udp,
+                TransportKind::Rtp,
+                TransportKind::Rudp,
+                TransportKind::WebSocketUdp,
+                TransportKind::WebSocketRtp,
+                TransportKind::WebSocketRudp,
+                TransportKind::Coap,
+                TransportKind::WebSocketCoap,
+                TransportKind::Quic,
+                TransportKind::Http3,
+                TransportKind::WebSocketQuic,
+                TransportKind::WebSocketHttp3,
+                TransportKind::Srt,
+                TransportKind::WebSocketSrt,
+            ],
         }
     }
 
@@ -672,10 +658,6 @@ impl CollisionGroup {
         }
         None
     }
-}
-
-fn udp_lite_shares_udp() -> bool {
-    !cfg!(any(target_os = "linux", target_os = "android"))
 }
 
 fn collision_message(left: TransportKind, right: TransportKind) -> String {

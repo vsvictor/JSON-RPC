@@ -35,5 +35,5 @@
 - `json-rpc-core/tests/wire_profiles.rs` тримає вектори `"2.0"`, `"3.0"` і `"4.0"`, включно з дробовим `id` `1.5`.
 - `json-rpc-server/tests/interop_external.rs` тримає клієнт jsonrpsee на `"2.0"`. Сервер із `enable_dialect_3()` на такий запит відповідає `"jsonrpc":"2.0"`.
 - `json-rpc/tests/transport_contract.rs` покриває QUIC-потік: `seq`, дірку `stream_gap` і скасування кодом `0x10c`.
-- `docs/TRANSPORTS.md` дає `MessageFlow` кожному з 28 імен каталогу.
+- `docs/TRANSPORTS.md` дає `MessageFlow` кожному з 26 імен каталогу.
 - `docs/RETRY-SEMANTICS.md` розділяє protocol ack і transport ack.

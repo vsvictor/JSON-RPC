@@ -40,6 +40,4 @@ fn request_observed(
 
 ## Носії
 
-UDP-Lite доступний лише на Linux і Android.
-
 `sctp` і `ws-sctp` доступні лише на Linux і Android.

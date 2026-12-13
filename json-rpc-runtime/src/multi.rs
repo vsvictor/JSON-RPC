@@ -10,7 +10,7 @@
 //! user record. `WebSocketSctp` is the project envelope on that association.
 //! `Mqtt` and `Amqp` are ordered broker clients. `WebSocketMqtt` and
 //! `WebSocketAmqp` carry one `WSU2` frame in the broker body.
-//! `Udp`, `Rtp`, `Rudp`, `UdpLite`, and their `WebSocket*` forms
+//! `Udp`, `Rtp`, `Rudp`, and their `WebSocket*` forms
 //! are unordered. The datagram crate reassembles a 4.0 stream by `seq`.
 //! `Http1` and `Http3` carry a stream as JSON lines in one response body.
 //! `Coap` keeps one token, and later frames are confirmable. `WebSocketCoap`
@@ -64,16 +64,12 @@ pub enum TransportKind {
     Rtp,
     /// `RUDP` datagrams. A 4.0 stream is reassembled by `seq`.
     Rudp,
-    /// UDP-Lite carrying the same `JRP2` datagram as `Udp`.
-    UdpLite,
     /// One `WSU2` frame inside a UDP datagram.
     WebSocketUdp,
     /// One `WSU2` frame inside an RTP payload.
     WebSocketRtp,
     /// One `WSU2` frame inside an `RUDP` datagram.
     WebSocketRudp,
-    /// One `WSU2` frame inside a UDP-Lite datagram.
-    WebSocketUdpLite,
     /// HTTP/3 POST. One request stream per call. A stream is JSON lines in that body.
     Http3,
     /// CoAP POST. A stream keeps one token. Later frames are confirmable.
@@ -122,11 +118,9 @@ impl TransportKind {
             Self::Udp
             | Self::Rtp
             | Self::Rudp
-            | Self::UdpLite
             | Self::WebSocketUdp
             | Self::WebSocketRtp
-            | Self::WebSocketRudp
-            | Self::WebSocketUdpLite => TransportCapabilitySet {
+            | Self::WebSocketRudp => TransportCapabilitySet {
                 message_flow: MessageFlow::UnorderedDuplex,
             },
             Self::Http3 => TransportCapabilitySet {
@@ -332,10 +326,6 @@ mod tests {
             MessageFlow::UnorderedDuplex
         );
         assert_eq!(
-            TransportKind::UdpLite.capabilities().message_flow,
-            MessageFlow::UnorderedDuplex
-        );
-        assert_eq!(
             TransportKind::WebSocketUdp.capabilities().message_flow,
             MessageFlow::UnorderedDuplex
         );
@@ -345,10 +335,6 @@ mod tests {
         );
         assert_eq!(
             TransportKind::WebSocketRudp.capabilities().message_flow,
-            MessageFlow::UnorderedDuplex
-        );
-        assert_eq!(
-            TransportKind::WebSocketUdpLite.capabilities().message_flow,
             MessageFlow::UnorderedDuplex
         );
         assert_eq!(

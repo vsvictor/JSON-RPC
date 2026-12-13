@@ -29,7 +29,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-ffi/src/bind.rs",
-        "7eae470af579fbf45199fc60901340b9c7cdcda2a3b96f91cf1d70cf17d14bb4",
+        "903665ec650dba60ae45609727f6ef24c9878135314a7e0142dcf8f61687a08c",
     ),
     (
         "json-rpc-quic/Cargo.toml",
