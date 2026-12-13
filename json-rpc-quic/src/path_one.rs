@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn path_one_smaller_rtt_carries_the_next_document() {
+    async fn short_document_stays_on_path_0_when_path_1_rtt_is_smaller() {
         let _release = ReleaseHold;
         let _ = std::fs::write("/tmp/path-progress.txt", "");
         let path0_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("path 0 socket");
