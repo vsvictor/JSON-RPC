@@ -43,6 +43,9 @@ use crate::{
 
 const SSRC: u32 = 0x4a52_5032;
 const SEEN_LIMIT: usize = 4096;
+/// Silence after which a raw datagram peer that already holds a slot returns it.
+/// The admission witnesses wait two seconds, so this pause stays past those waits.
+const RAW_PEER_IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct Profile {
@@ -1121,10 +1124,15 @@ async fn run_bound<P>(
     };
     let mut next_id = 1_u64;
     loop {
+        let idle_at = earliest_raw_idle(&book, profile);
         let received = tokio::select! {
             biased;
             _ = stop.cancelled() => break,
             received = socket.recv() => received,
+            _ = raw_idle_wait(idle_at), if idle_at.is_some() => {
+                release_idle_raw_peers(&mut book, profile);
+                continue;
+            }
         };
         let Ok((bytes, peer)) = received else {
             break;
@@ -1136,6 +1144,7 @@ async fn run_bound<P>(
             continue;
         };
         let Some(prepared) = prepare(&mut book.peers, peer, profile, &mut next_id, inbound) else {
+            note_raw_datagram(&mut book.peers, peer, profile);
             continue;
         };
         let peer_ids = book.peers.get(&peer).map(|state| Arc::clone(&state.ids));
@@ -1165,6 +1174,7 @@ async fn run_bound<P>(
                 }
             }
         }
+        note_raw_datagram(&mut book.peers, peer, profile);
         let reply = Reply {
             outgoing: outgoing.clone(),
             ids: peer_ids.unwrap_or_else(|| Arc::new(PacketIds::new())),
@@ -1241,6 +1251,7 @@ struct PeerState {
     announced: bool,
     closed: bool,
     permit: Option<AssociationPermit>,
+    seen_at: tokio::time::Instant,
 }
 
 impl PeerState {
@@ -1257,6 +1268,7 @@ impl PeerState {
             announced: false,
             closed: false,
             permit: None,
+            seen_at: tokio::time::Instant::now(),
         }
     }
 
@@ -1417,6 +1429,67 @@ async fn deliver_ordered(
     }
     for frame in frames {
         route_document(frame, &inner.pending, &inner.batch, &inner.observer).await;
+    }
+}
+
+fn earliest_raw_idle<P: JsonRpcProtocol>(
+    book: &PeerBook<P>,
+    profile: Profile,
+) -> Option<tokio::time::Instant> {
+    if profile.wrap != Wrap::Raw {
+        return None;
+    }
+    book.peers
+        .values()
+        .filter_map(|state| {
+            if state.permit.is_some() {
+                Some(state.seen_at + RAW_PEER_IDLE)
+            } else {
+                None
+            }
+        })
+        .min()
+}
+
+async fn raw_idle_wait(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn release_idle_raw_peers<P: JsonRpcProtocol>(book: &mut PeerBook<P>, profile: Profile) {
+    if profile.wrap != Wrap::Raw {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    let due: Vec<SocketAddr> = book
+        .peers
+        .iter()
+        .filter(|(_, state)| state.permit.is_some() && now >= state.seen_at + RAW_PEER_IDLE)
+        .map(|(addr, _)| *addr)
+        .collect();
+    let protocol = Arc::clone(&book.protocol);
+    for addr in due {
+        if let Some(mut state) = book.peers.remove(&addr) {
+            state.finish(protocol.as_ref());
+        }
+    }
+}
+
+fn note_raw_datagram(
+    peers: &mut HashMap<SocketAddr, PeerState>,
+    peer: SocketAddr,
+    profile: Profile,
+) {
+    if profile.wrap != Wrap::Raw {
+        return;
+    }
+    let Some(state) = peers.get_mut(&peer) else {
+        return;
+    };
+    if state.permit.is_some() {
+        state.seen_at = tokio::time::Instant::now();
     }
 }
 
@@ -2193,6 +2266,67 @@ mod tests {
         assert_eq!(
             gate.driven.lock().expect("driven").as_slice(),
             &[first_document, next_document]
+        );
+        running.shutdown().await;
+    }
+
+    async fn send_raw_udp(socket: &UdpSocket, server: SocketAddr, packet_id: u64, payload: &[u8]) {
+        let packet = encode_packet(Wire::Udp, KIND_REQUEST, packet_id, 0, SSRC, payload).unwrap();
+        socket.send_to(&packet, server).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_peer_idle_returns_the_slot_while_the_listener_runs() {
+        let gate = Arc::new(SlotGate {
+            slots: Arc::new(Semaphore::new(1)),
+            opened: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::Mutex::new(Vec::new()),
+            driven: std::sync::Mutex::new(Vec::new()),
+        });
+        let running = serve_udp("127.0.0.1:0".parse().unwrap(), Arc::clone(&gate))
+            .await
+            .unwrap();
+        let server = running.local_addr();
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_document = echo_document(1, "first");
+        assert!(matches!(
+            decode_app(Wrap::Raw, &first_document),
+            Ok(App::Document(_))
+        ));
+        send_raw_udp(&first, server, 1, &first_document).await;
+        wait_gate(&gate, 1, 0, 1, 0).await;
+        let first_id = gate.opened.lock().expect("opened")[0].clone();
+
+        let idle_deadline =
+            tokio::time::Instant::now() + super::RAW_PEER_IDLE + Duration::from_secs(2);
+        loop {
+            let closed_now = gate.closed.lock().expect("closed").clone();
+            let opened_now = gate.opened.lock().expect("opened").len();
+            let free_now = gate.slots.available_permits();
+            if closed_now.as_slice() == [first_id.clone()] && opened_now == 1 && free_now == 1 {
+                break;
+            }
+            if tokio::time::Instant::now() > idle_deadline {
+                panic!(
+                    "raw peer stayed open: closed {closed_now:?} opened {opened_now} free {free_now}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(running.local_addr(), server);
+
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second_document = echo_document(1, "second");
+        send_raw_udp(&second, server, 1, &second_document).await;
+        wait_gate(&gate, 2, 1, 2, 0).await;
+        let opened = gate.opened.lock().expect("opened").clone();
+        assert_eq!(opened[0], first_id);
+        assert_ne!(opened[1], first_id);
+        assert_eq!(gate.closed.lock().expect("closed").as_slice(), &[first_id]);
+        assert_eq!(
+            gate.driven.lock().expect("driven").as_slice(),
+            &[first_document, second_document]
         );
         running.shutdown().await;
     }
