@@ -1,4 +1,4 @@
-//! HTTP/3 on the in-tree engine. `h3` stays. `h3-quinn` does not.
+//! HTTP/3 on the in-tree engine. `h3` stays.
 
 use std::future::Future;
 use std::pin::Pin;

@@ -1,7 +1,6 @@
 //! QUIC endpoint, connection, and streams on the in-tree `s2n-quic` engine.
 //!
-//! Callers in this crate used to name Quinn types. Those names now sit on this
-//! module so the rest of the port keeps one stream and one path id per document.
+//! One stream and one path id per document live on this module.
 
 use std::future::Future;
 use std::pin::Pin;

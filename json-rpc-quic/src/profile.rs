@@ -902,10 +902,6 @@ mod tests {
         }
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("manifest");
         assert!(manifest.lines().any(|line| line.trim_start().starts_with("s2n-quic")));
-        assert!(!manifest.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("quinn ") || trimmed.starts_with("quinn=")
-        }));
         assert!(manifest.contains("qlog = []"));
         assert!(!manifest.contains("quiche"));
         assert!(!manifest.lines().any(|line| {

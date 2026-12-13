@@ -1,4 +1,4 @@
-//! `ws-quic`: the project envelope on one Quinn bidirectional stream.
+//! `ws-quic`: the project envelope on one QUIC bidirectional stream.
 //!
 //! The endpoint was built with [`json_rpc_quic::apply_quic_profile`]. One
 //! stream carries many `WSU2` frames. This is not an HTTP Upgrade and not

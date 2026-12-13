@@ -8,7 +8,7 @@
 //! upgrade, one text or binary message is one JSON document. The reader and
 //! the writer are split, so the flow is ordered duplex.
 //!
-//! `ws-quic` is the same `WSU2` envelope on one Quinn bidirectional stream.
+//! `ws-quic` is the same `WSU2` envelope on one QUIC bidirectional stream.
 //! The endpoint is already built with [`json_rpc_quic::apply_quic_profile`].
 //! `ws-http3` is RFC 6455 after an HTTP/3 extended CONNECT. JSON sits in the
 //! WebSocket frame. Unary HTTP/3 POST is not served here.

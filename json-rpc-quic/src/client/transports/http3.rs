@@ -22,7 +22,7 @@ const PING_PATH: &str = "/.well-known/json-rpc/ping";
 
 type H3Sender = h3::client::SendRequest<crate::h3_engine::OpenStreams, Bytes>;
 
-/// One HTTP/3 connection built on a caller-supplied Quinn endpoint.
+/// One HTTP/3 connection built on a caller-supplied endpoint.
 pub struct Http3ClientTransport {
     sender: Mutex<H3Sender>,
     driver: tokio::task::JoinHandle<h3::error::ConnectionError>,
