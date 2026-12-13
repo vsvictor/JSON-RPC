@@ -1149,27 +1149,20 @@ async fn run_bound<P>(
         }
         let mut notify = None;
         if let Some(context) = prepared.open.clone() {
-            if profile.wire == Wire::Dccp {
-                match protocol.try_admit() {
-                    Some(permit) => {
-                        protocol.session_opened(&context);
-                        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
-                        protocol.bind_notify(&context, tx);
-                        notify = Some(rx);
-                        if let Some(state) = book.peers.get_mut(&peer) {
-                            state.permit = Some(permit);
-                        }
-                    }
-                    None => {
-                        book.peers.remove(&peer);
-                        continue;
+            match protocol.try_admit() {
+                Some(permit) => {
+                    protocol.session_opened(&context);
+                    let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+                    protocol.bind_notify(&context, tx);
+                    notify = Some(rx);
+                    if let Some(state) = book.peers.get_mut(&peer) {
+                        state.permit = Some(permit);
                     }
                 }
-            } else {
-                protocol.session_opened(&context);
-                let (tx, rx) = mpsc::channel(STREAM_BUFFER);
-                protocol.bind_notify(&context, tx);
-                notify = Some(rx);
+                None => {
+                    book.peers.remove(&peer);
+                    continue;
+                }
             }
         }
         let reply = Reply {
@@ -1827,14 +1820,17 @@ mod tests {
     use std::{future::Future, time::Duration};
 
     use bytes::Bytes;
-    use json_rpc_transport::{CancellationToken, MessageFlow, RpcClientTransport, TransportError};
+    use json_rpc_transport::{
+        CancellationToken, MessageFlow, ProtocolFuture, RpcClientTransport, SessionFuture,
+        TransportError,
+    };
     use serde_json::json;
-    use tokio::net::UdpSocket;
+    use tokio::{net::UdpSocket, sync::Semaphore};
 
     use super::{PacketOrder, Profile, SSRC, *};
     use crate::codec::{
-        KIND_ACK, KIND_RESPONSE, UdpLiteConfig, Wire, Wrap, decode_packet, encode_packet,
-        encode_wsu2_document,
+        App, KIND_ACK, KIND_REQUEST, KIND_RESPONSE, UdpLiteConfig, Wire, Wrap, decode_app,
+        decode_packet, encode_packet, encode_wsu2_document,
     };
     use crate::reorder;
 
@@ -2042,5 +2038,162 @@ mod tests {
         let document = br#"{"jsonrpc":"2.0","method":"note"}"#.to_vec();
         route_document(document.clone(), &pending, &batch, &observer).await;
         assert_eq!(seen.lock().expect("log")[0].as_ref(), document.as_slice());
+    }
+
+    /// One semaphore permit. `AssociationPermit::hold` drops it with the permit.
+    struct SlotGate {
+        slots: Arc<Semaphore>,
+        opened: std::sync::Mutex<Vec<String>>,
+        closed: std::sync::Mutex<Vec<String>>,
+        driven: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl SessionProtocol for SlotGate {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            self.driven
+                .lock()
+                .expect("driven")
+                .push(input.to_vec());
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl JsonRpcProtocol for SlotGate {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            Box::pin(async { None })
+        }
+
+        fn try_admit(&self) -> Option<AssociationPermit> {
+            match Arc::clone(&self.slots).try_acquire_owned() {
+                Ok(permit) => Some(AssociationPermit::hold(permit)),
+                Err(_) => None,
+            }
+        }
+
+        fn session_opened(&self, context: &TransportContext) {
+            self.opened
+                .lock()
+                .expect("opened")
+                .push(context.connection_id.clone());
+        }
+
+        fn session_closed(&self, context: &TransportContext) {
+            self.closed
+                .lock()
+                .expect("closed")
+                .push(context.connection_id.clone());
+        }
+    }
+
+    fn echo_document(id: u64, token: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "method": "echo",
+            "params": [token],
+            "id": id
+        }))
+        .unwrap()
+    }
+
+    /// Empty close payload. `decode_wsu2` rejects a close payload of one byte.
+    fn wsu2_close_frame() -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"WSU2");
+        frame.push(1);
+        frame.push(3);
+        frame.extend_from_slice(&0_u32.to_be_bytes());
+        frame
+    }
+
+    async fn send_ws_udp(socket: &UdpSocket, server: SocketAddr, packet_id: u64, payload: &[u8]) {
+        let packet = encode_packet(Wire::Udp, KIND_REQUEST, packet_id, 0, SSRC, payload).unwrap();
+        socket.send_to(&packet, server).await.unwrap();
+    }
+
+    async fn wait_gate(gate: &SlotGate, opened: usize, closed: usize, driven: usize, free: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let opened_now = gate.opened.lock().expect("opened").len();
+            let closed_now = gate.closed.lock().expect("closed").len();
+            let driven_now = gate.driven.lock().expect("driven").len();
+            let free_now = gate.slots.available_permits();
+            if opened_now == opened
+                && closed_now == closed
+                && driven_now == driven
+                && free_now == free
+            {
+                return;
+            }
+            if tokio::time::Instant::now() > deadline {
+                panic!(
+                    "gate opened {opened_now} closed {closed_now} driven {driven_now} free {free_now}, wanted opened {opened} closed {closed} driven {driven} free {free}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_datagram_peer_takes_no_session_and_close_returns_the_slot() {
+        let gate = Arc::new(SlotGate {
+            slots: Arc::new(Semaphore::new(1)),
+            opened: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::Mutex::new(Vec::new()),
+            driven: std::sync::Mutex::new(Vec::new()),
+        });
+        let running = serve_ws_udp("127.0.0.1:0".parse().unwrap(), Arc::clone(&gate))
+            .await
+            .unwrap();
+        let server = running.local_addr();
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_document = echo_document(1, "first");
+        let first_frame = encode_wsu2_document(&first_document).unwrap();
+        send_ws_udp(&first, server, 1, &first_frame).await;
+        wait_gate(&gate, 1, 0, 1, 0).await;
+        let first_id = gate.opened.lock().expect("opened")[0].clone();
+        assert_eq!(
+            gate.driven.lock().expect("driven").as_slice(),
+            &[first_document.clone()]
+        );
+
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refused_document = echo_document(1, "refused");
+        let refused_frame = encode_wsu2_document(&refused_document).unwrap();
+        send_ws_udp(&second, server, 1, &refused_frame).await;
+        let mut buf = [0_u8; 64];
+        match tokio::time::timeout(Duration::from_secs(2), second.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => panic!("refused peer received {n} bytes"),
+            Ok(Err(error)) => panic!("refused peer socket failed: {error}"),
+            Err(_) => {}
+        }
+        assert_eq!(gate.opened.lock().expect("opened").as_slice(), &[first_id.clone()]);
+        assert_eq!(
+            gate.driven.lock().expect("driven").as_slice(),
+            &[first_document.clone()]
+        );
+        assert_eq!(gate.slots.available_permits(), 0);
+
+        let close = wsu2_close_frame();
+        assert!(matches!(decode_app(Wrap::Wsu2, &close), Ok(App::Close)));
+        send_ws_udp(&first, server, 2, &close).await;
+        wait_gate(&gate, 1, 1, 1, 1).await;
+        assert_eq!(gate.closed.lock().expect("closed").as_slice(), &[first_id]);
+
+        let next = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let next_document = echo_document(1, "next");
+        let next_frame = encode_wsu2_document(&next_document).unwrap();
+        send_ws_udp(&next, server, 1, &next_frame).await;
+        wait_gate(&gate, 2, 1, 2, 0).await;
+        assert_eq!(
+            gate.driven.lock().expect("driven").as_slice(),
+            &[first_document, next_document]
+        );
+        running.shutdown().await;
     }
 }

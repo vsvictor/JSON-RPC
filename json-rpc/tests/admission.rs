@@ -119,15 +119,20 @@ async fn a_datagram_into_an_open_session_does_not_take_a_slot() {
         .await
         .unwrap();
     assert_eq!(two, json!(["two"]));
-    assert_eq!(server.session_ids().len(), 1);
+    let open = server.session_ids();
+    assert_eq!(open.len(), 1);
 
     let other = RpcClient::new(UdpClientTransport::connect(address).await.unwrap());
-    let echoed = other
-        .request_value("echo", Some(json!(["other"])))
-        .await
-        .unwrap();
-    assert_eq!(echoed, json!(["other"]));
-    assert_eq!(server.session_ids().len(), 2);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(2),
+        other.request_value("echo", Some(json!(["other"]))),
+    )
+    .await;
+    match refused {
+        Ok(Ok(value)) => panic!("refused datagram echoed {value}"),
+        Ok(Err(_)) | Err(_) => {}
+    }
+    assert_eq!(server.session_ids(), open);
     running.shutdown().await;
 }
 
