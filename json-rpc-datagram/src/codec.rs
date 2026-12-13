@@ -66,8 +66,6 @@ pub(crate) enum Wire {
     Rtp,
     /// `RUDP`.
     Rudp,
-    /// The datagram is the payload. DCCP has no extra header.
-    Dccp,
 }
 
 /// Raw JSON, or one `WSU2` frame around that JSON.
@@ -82,12 +80,12 @@ pub(crate) enum Wrap {
 /// One decoded datagram after the family header, before the envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Inbound {
-    /// Transport correlation. `None` on DCCP, which has no packet id.
+    /// Transport correlation. Absent when the packet has no id.
     pub id: Option<u64>,
     /// Packet number `encode_packet` already writes, used to order a `"3.0"`
     /// stream. `JRP2` stores the packet id (`u64`); the `u16` at bytes 6–7
     /// stays zero. RUDP stores its `u32` sequence. RTP stores its `u16`
-    /// sequence. DCCP and RTCP APP have no such number.
+    /// sequence. RTCP APP has no such number.
     pub order: Option<u64>,
     /// [`KIND_REQUEST`], [`KIND_RESPONSE`], [`KIND_ACK`], [`KIND_PING`], or [`KIND_PONG`].
     pub kind: u8,
@@ -171,12 +169,6 @@ pub(crate) fn encode_packet(
             }
         }
         Wire::Rudp => encode_rudp(kind, sequence, packet_id, payload),
-        Wire::Dccp => {
-            if payload.len() > MAX_MESSAGE_BYTES {
-                return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
-            }
-            Ok(payload.to_vec())
-        }
     }
 }
 
@@ -185,17 +177,6 @@ pub(crate) fn decode_packet(wire: Wire, bytes: &[u8]) -> Result<Inbound, Transpo
         Wire::Udp => decode_udp(bytes),
         Wire::Rtp => decode_rtp_family(bytes),
         Wire::Rudp => decode_rudp(bytes),
-        Wire::Dccp => {
-            if bytes.len() > MAX_MESSAGE_BYTES {
-                return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
-            }
-            Ok(Inbound {
-                id: None,
-                order: None,
-                kind: KIND_REQUEST,
-                payload: bytes.to_vec(),
-            })
-        }
     }
 }
 
@@ -644,9 +625,6 @@ mod tests {
 
         let rtp = encode_packet(Wire::Rtp, KIND_RESPONSE, 4, 9, 1, b"{}").unwrap();
         assert_eq!(decode_packet(Wire::Rtp, &rtp).unwrap().order, Some(9));
-
-        let dccp = encode_packet(Wire::Dccp, KIND_RESPONSE, 4, 9, 0, b"{}").unwrap();
-        assert_eq!(decode_packet(Wire::Dccp, &dccp).unwrap().order, None);
     }
 
     #[test]

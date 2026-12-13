@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Walk the thirty catalog names on this machine.
+# Walk the twenty-eight catalog names on this machine.
 # A name the kernel and the default features can open does one echo.
 # A name that refuses before a socket is recorded and is not dialed again.
 set -euo pipefail
@@ -16,8 +16,8 @@ ALL=(
   ws-tcp ws-http1 ws-tls ws-quic ws-http3
   srt ws-srt sctp ws-sctp
   mqtt amqp ws-mqtt ws-amqp
-  udp rtp rudp udplite dccp
-  ws-udp ws-rtp ws-rudp ws-udplite ws-dccp
+  udp rtp rudp udplite
+  ws-udp ws-rtp ws-rudp ws-udplite
   http3 coap ws-coap
 )
 
@@ -27,12 +27,12 @@ REFUSE=(srt ws-srt sctp ws-sctp mqtt amqp ws-mqtt ws-amqp)
 LIVE=(
   http1 quic tcp tls
   ws-tcp ws-http1 ws-tls ws-quic ws-http3
-  udp rtp rudp udplite dccp
-  ws-udp ws-rtp ws-rudp ws-udplite ws-dccp
+  udp rtp rudp udplite
+  ws-udp ws-rtp ws-rudp ws-udplite
   http3 coap ws-coap
 )
 
-if [[ "${#ALL[@]}" -ne 30 ]]; then
+if [[ "${#ALL[@]}" -ne 28 ]]; then
   printf 'catalog is %s names\n' "${#ALL[@]}" >&2
   exit 1
 fi

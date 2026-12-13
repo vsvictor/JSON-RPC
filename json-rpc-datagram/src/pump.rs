@@ -20,13 +20,11 @@ use bytes::Bytes;
 use json_rpc_core::RpcId;
 use serde_json::Value;
 use json_rpc_transport::{
-    AcceptHook, AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
+    AssociationPermit, CancellationToken, ClientTransportFuture, ControlFuture, Egress,
     ExchangeFuture, JsonRpcProtocol, MessageFlow, RpcClientTransport, SHUTDOWN_DEADLINE,
     STREAM_BUFFER, SessionObserver, SessionProtocol, SessionSet, TransportContext, TransportError,
     shutdown_listener,
 };
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use json_rpc_transport::spawn_session;
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
@@ -75,10 +73,6 @@ impl Profile {
         Self::new(Wire::Udp, Wrap::Raw, "udplite")
     }
 
-    const fn dccp() -> Self {
-        Self::new(Wire::Dccp, Wrap::Raw, "dccp")
-    }
-
     const fn ws_udp() -> Self {
         Self::new(Wire::Udp, Wrap::Wsu2, "ws-udp")
     }
@@ -93,10 +87,6 @@ impl Profile {
 
     const fn ws_udplite() -> Self {
         Self::new(Wire::Udp, Wrap::Wsu2, "ws-udplite")
-    }
-
-    const fn ws_dccp() -> Self {
-        Self::new(Wire::Dccp, Wrap::Wsu2, "ws-dccp")
     }
 }
 
@@ -301,10 +291,6 @@ unordered_client!(
     "UDP-Lite client. The payload is the same `JRP2` datagram as UDP."
 );
 unordered_client!(
-    DccpClientTransport,
-    "DCCP client. The datagram is the JSON document, with no extra header."
-);
-unordered_client!(
     WsUdpClientTransport,
     "UDP client. Each datagram is one `WSU2` frame around one JSON document."
 );
@@ -319,10 +305,6 @@ unordered_client!(
 unordered_client!(
     WsUdpLiteClientTransport,
     "UDP-Lite client. Each datagram is one `WSU2` frame around one JSON document."
-);
-unordered_client!(
-    WsDccpClientTransport,
-    "DCCP client. Each datagram is one `WSU2` frame around one JSON document."
 );
 
 impl UdpClientTransport {
@@ -459,36 +441,6 @@ impl WsUdpLiteClientTransport {
         let socket = io::open_udplite(peer, &config, true).await?;
         Ok(Self {
             shared: Shared::spawn(socket, peer, Profile::ws_udplite()),
-        })
-    }
-}
-
-impl DccpClientTransport {
-    /// Connect a DCCP socket to `peer`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
-    /// Any other socket error is returned as text.
-    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
-        let socket = io::open_dccp_client(peer).await?;
-        Ok(Self {
-            shared: Shared::spawn(socket, peer, Profile::dccp()),
-        })
-    }
-}
-
-impl WsDccpClientTransport {
-    /// Connect a DCCP socket to `peer`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
-    /// Any other socket error is returned as text.
-    pub async fn connect(peer: SocketAddr) -> Result<Self, TransportError> {
-        let socket = io::open_dccp_client(peer).await?;
-        Ok(Self {
-            shared: Shared::spawn(socket, peer, Profile::ws_dccp()),
         })
     }
 }
@@ -637,40 +589,6 @@ where
     spawn_bound(socket, Profile::udplite(), protocol)
 }
 
-/// Listen for DCCP connections.
-///
-/// # Errors
-///
-/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
-/// Any other socket error is returned as text.
-pub async fn serve_dccp<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    serve_dccp_with(addr, protocol, AcceptHook::empty()).await
-}
-
-/// [`serve_dccp`] with an accept hook. The hook runs after the kernel accepts
-/// a socket. Outside Linux and Android this still returns [`crate::DCCP_UNAVAILABLE`]
-/// before the hook.
-///
-/// # Errors
-///
-/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
-pub async fn serve_dccp_with<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-    hook: AcceptHook,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    serve_dccp_profile(addr, protocol, Profile::dccp(), hook).await
-}
-
 /// Bind a UDP socket. Each datagram is one `WSU2` frame.
 ///
 /// # Errors
@@ -735,39 +653,6 @@ where
     spawn_bound(socket, Profile::ws_udplite(), protocol)
 }
 
-/// Listen for DCCP connections. Each datagram is one `WSU2` frame.
-///
-/// # Errors
-///
-/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
-/// Any other socket error is returned as text.
-pub async fn serve_ws_dccp<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    serve_ws_dccp_with(addr, protocol, AcceptHook::empty()).await
-}
-
-/// [`serve_ws_dccp`] with an accept hook. Outside Linux and Android this still
-/// returns [`crate::DCCP_UNAVAILABLE`] before the hook.
-///
-/// # Errors
-///
-/// Returns [`crate::DCCP_UNAVAILABLE`] when the kernel refuses a DCCP socket.
-pub async fn serve_ws_dccp_with<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-    hook: AcceptHook,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    serve_dccp_profile(addr, protocol, Profile::ws_dccp(), hook).await
-}
-
 async fn serve_bound<P>(
     addr: SocketAddr,
     profile: Profile,
@@ -796,90 +681,6 @@ where
         run_bound(Arc::new(socket), profile, protocol, task_stop).await;
     });
     Ok(started(local_addr, stop, task, sessions))
-}
-
-async fn serve_dccp_profile<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-    profile: Profile,
-    hook: AcceptHook,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        serve_dccp_linux(addr, protocol, profile, hook).await
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = hook;
-        let socket = io::open_dccp_listener(addr).await?;
-        spawn_bound(socket, profile, protocol)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-async fn serve_dccp_linux<P>(
-    addr: SocketAddr,
-    protocol: Arc<P>,
-    profile: Profile,
-    hook: AcceptHook,
-) -> Result<DatagramServer, TransportError>
-where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    let listener = io::bind_dccp_listener(addr)?;
-    let local_addr = listener.local_addr();
-    let stop = CancellationToken::new();
-    let task_stop = stop.clone();
-    let sessions = SessionSet::new();
-    let task_sessions = sessions.clone();
-    let task = tokio::spawn(async move {
-        accept_dccp(listener, profile, protocol, task_stop, hook, task_sessions).await;
-    });
-    Ok(started(local_addr, stop, task, sessions))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-async fn accept_dccp<P>(
-    listener: io::Listener,
-    profile: Profile,
-    protocol: Arc<P>,
-    stop: CancellationToken,
-    hook: AcceptHook,
-    sessions: SessionSet,
-) where
-    P: SessionProtocol + JsonRpcProtocol + 'static,
-{
-    let mut tasks = Vec::new();
-    loop {
-        tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
-        let accepted = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break,
-            accepted = listener.accept() => accepted,
-        };
-        let Ok(socket) = accepted else {
-            break;
-        };
-        let lease = match hook.lease() {
-            Ok(lease) => lease,
-            Err(_) => {
-                drop(socket);
-                continue;
-            }
-        };
-        let protocol = Arc::clone(&protocol);
-        let stop = stop.clone();
-        tasks.push(spawn_session(&sessions, async move {
-            let _lease = lease;
-            run_bound(Arc::new(socket), profile, protocol, stop).await;
-        }));
-    }
-    for task in tasks {
-        let _ = task.await;
-    }
 }
 
 fn send_message(inner: &Arc<ClientInner>, message: Bytes) -> ClientTransportFuture<'_> {
@@ -1324,7 +1125,7 @@ fn prepare(
         });
     }
     let context = state.context.clone();
-    let ack = inbound.id.filter(|_| profile.wire != Wire::Dccp);
+    let ack = inbound.id;
     match decode_app(profile.wrap, &inbound.payload) {
         Ok(crate::codec::App::Document(document)) => {
             release_peer(state, context, ack, inbound.order, Some(document), None)
@@ -1402,11 +1203,10 @@ fn release_peer(
     })
 }
 
-fn packet_origin(wire: Wire) -> Option<u64> {
+fn packet_origin(wire: Wire) -> u64 {
     match wire {
-        Wire::Udp => Some(1),
-        Wire::Rudp | Wire::Rtp => Some(0),
-        Wire::Dccp => None,
+        Wire::Udp => 1,
+        Wire::Rudp | Wire::Rtp => 0,
     }
 }
 
@@ -1502,10 +1302,7 @@ fn take_open(state: &mut PeerState) -> Option<TransportContext> {
     }
 }
 
-fn accepts_document(profile: Profile, side: Side, kind: u8) -> bool {
-    if profile.wire == Wire::Dccp {
-        return kind == KIND_REQUEST;
-    }
+fn accepts_document(_profile: Profile, side: Side, kind: u8) -> bool {
     match side {
         Side::Server => kind == KIND_REQUEST,
         Side::Client => kind == KIND_RESPONSE,
@@ -1761,8 +1558,8 @@ async fn send_document(reply: &Reply, document: &[u8]) -> Result<(), TransportEr
         .map_err(|_| TransportError::new("connection closed"))
 }
 
-fn supports_datagram_ping(profile: Profile) -> bool {
-    !(profile.wire == Wire::Dccp && profile.wrap == Wrap::Raw)
+fn supports_datagram_ping(_profile: Profile) -> bool {
+    true
 }
 
 async fn client_ping(inner: &ClientInner) -> Result<(), TransportError> {
@@ -1821,9 +1618,6 @@ impl Drop for PongGuard {
 }
 
 async fn send_signal(reply: &Reply, kind: u8, packet_id: u64) -> bool {
-    if reply.profile.wire == Wire::Dccp {
-        return true;
-    }
     let Ok(bytes) = encode_packet(reply.profile.wire, kind, packet_id, 0, SSRC, &[]) else {
         return false;
     };
@@ -1908,20 +1702,21 @@ mod tests {
     use crate::reorder;
 
     #[test]
-    fn raw_dccp_has_no_transport_ping() {
-        assert!(!supports_datagram_ping(Profile::dccp()));
+    fn datagram_profiles_keep_transport_ping() {
         assert!(supports_datagram_ping(Profile::udp()));
         assert!(supports_datagram_ping(Profile::rtp()));
         assert!(supports_datagram_ping(Profile::rudp()));
         assert!(supports_datagram_ping(Profile::udplite()));
-        assert!(supports_datagram_ping(Profile::ws_dccp()));
         assert!(supports_datagram_ping(Profile::ws_udp()));
+        assert!(supports_datagram_ping(Profile::ws_rtp()));
+        assert!(supports_datagram_ping(Profile::ws_rudp()));
+        assert!(supports_datagram_ping(Profile::ws_udplite()));
     }
 
     #[test]
     fn dialect_three_stream_is_not_rewritten_to_unsupported() {
         let request = br#"{"jsonrpc":"3.0","method":"logs","id":7,"options":{"stream":true}}"#;
-        let mut packets = PacketOrder::new(Some(1));
+        let mut packets = PacketOrder::new(1);
         assert!(packets.push(Some(2), Some(request.to_vec())).is_empty());
         let ready = packets.push(Some(1), Some(request.to_vec()));
         assert_eq!(ready.len(), 2);

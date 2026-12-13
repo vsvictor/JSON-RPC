@@ -9,12 +9,12 @@ mod client;
 mod listen;
 
 pub use bind::{
-    BindingError, BoundClient, connect_amqp, connect_coap, connect_dccp, connect_http1,
-    connect_http3, connect_mqtt, connect_quic, connect_rtp, connect_rudp, connect_sctp,
-    connect_srt, connect_tcp, connect_tls, connect_udp, connect_udplite, connect_ws_amqp,
-    connect_ws_coap, connect_ws_dccp, connect_ws_http1, connect_ws_http3, connect_ws_mqtt,
-    connect_ws_quic, connect_ws_rtp, connect_ws_rudp, connect_ws_sctp, connect_ws_srt,
-    connect_ws_tcp, connect_ws_tls, connect_ws_udp, connect_ws_udplite,
+    BindingError, BoundClient, connect_amqp, connect_coap, connect_http1, connect_http3,
+    connect_mqtt, connect_quic, connect_rtp, connect_rudp, connect_sctp, connect_srt, connect_tcp,
+    connect_tls, connect_udp, connect_udplite, connect_ws_amqp, connect_ws_coap, connect_ws_http1,
+    connect_ws_http3, connect_ws_mqtt, connect_ws_quic, connect_ws_rtp, connect_ws_rudp,
+    connect_ws_sctp, connect_ws_srt, connect_ws_tcp, connect_ws_tls, connect_ws_udp,
+    connect_ws_udplite,
 };
 pub use client::{FfiClient, FfiError, SessionNotify, StreamHandler};
 
@@ -65,8 +65,6 @@ pub enum FfiTransportKind {
     Rudp,
     /// UDP-Lite carrying the same `JRP2` datagram as `Udp`.
     UdpLite,
-    /// DCCP. The datagram is the JSON document.
-    Dccp,
     /// One `WSU2` frame inside a UDP datagram.
     WebSocketUdp,
     /// One `WSU2` frame inside an RTP payload.
@@ -75,8 +73,6 @@ pub enum FfiTransportKind {
     WebSocketRudp,
     /// One `WSU2` frame inside a UDP-Lite datagram.
     WebSocketUdpLite,
-    /// One `WSU2` frame inside a DCCP datagram.
-    WebSocketDccp,
     /// HTTP/3 POST. A stream is JSON lines in one response body.
     Http3,
     /// CoAP POST. A stream keeps one token. Later frames are confirmable.
@@ -126,12 +122,10 @@ impl FfiTransportKind {
             | Self::Rtp
             | Self::Rudp
             | Self::UdpLite
-            | Self::Dccp
             | Self::WebSocketUdp
             | Self::WebSocketRtp
             | Self::WebSocketRudp
-            | Self::WebSocketUdpLite
-            | Self::WebSocketDccp => TransportCapabilitySet {
+            | Self::WebSocketUdpLite => TransportCapabilitySet {
                 message_flow: MessageFlow::UnorderedDuplex,
             },
             Self::Http3 => TransportCapabilitySet {
@@ -235,10 +229,6 @@ mod tests {
             MessageFlow::UnorderedDuplex
         );
         assert_eq!(
-            FfiTransportKind::Dccp.capabilities().message_flow,
-            MessageFlow::UnorderedDuplex
-        );
-        assert_eq!(
             FfiTransportKind::WebSocketUdp.capabilities().message_flow,
             MessageFlow::UnorderedDuplex
         );
@@ -254,10 +244,6 @@ mod tests {
             FfiTransportKind::WebSocketUdpLite
                 .capabilities()
                 .message_flow,
-            MessageFlow::UnorderedDuplex
-        );
-        assert_eq!(
-            FfiTransportKind::WebSocketDccp.capabilities().message_flow,
             MessageFlow::UnorderedDuplex
         );
         assert_eq!(
@@ -291,11 +277,11 @@ mod tests {
                 }
             }
 
-            fn each_ffi() -> [FfiTransportKind; 30] {
+            fn each_ffi() -> [FfiTransportKind; 28] {
                 [$(FfiTransportKind::$variant),*]
             }
 
-            fn each_runtime() -> [json_rpc::TransportKind; 30] {
+            fn each_runtime() -> [json_rpc::TransportKind; 28] {
                 [$(json_rpc::TransportKind::$variant),*]
             }
 
@@ -338,12 +324,10 @@ mod tests {
         Rtp => "rtp",
         Rudp => "rudp",
         UdpLite => "udplite",
-        Dccp => "dccp",
         WebSocketUdp => "ws-udp",
         WebSocketRtp => "ws-rtp",
         WebSocketRudp => "ws-rudp",
         WebSocketUdpLite => "ws-udplite",
-        WebSocketDccp => "ws-dccp",
     }
 
     fn catalog_rows() -> Vec<(&'static str, MessageFlow)> {
@@ -377,7 +361,7 @@ mod tests {
     #[test]
     fn catalog_matches_transports_md() {
         let rows = catalog_rows();
-        assert_eq!(rows.len(), 30);
+        assert_eq!(rows.len(), 28);
         let mut seen_ffi = Vec::new();
         let mut seen_runtime = Vec::new();
         for (name, flow) in &rows {

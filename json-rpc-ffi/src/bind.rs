@@ -154,12 +154,10 @@ enum ClientSlot {
     Rtp(json_rpc::RtpClientTransport),
     Rudp(json_rpc::RudpClientTransport),
     UdpLite(json_rpc::UdpLiteClientTransport),
-    Dccp(json_rpc::DccpClientTransport),
     WsUdp(json_rpc::WsUdpClientTransport),
     WsRtp(json_rpc::WsRtpClientTransport),
     WsRudp(json_rpc::WsRudpClientTransport),
     WsUdpLite(json_rpc::WsUdpLiteClientTransport),
-    WsDccp(json_rpc::WsDccpClientTransport),
     Coap(json_rpc::CoapClientTransport),
     WsCoap(json_rpc::WebSocketCoapClientTransport),
     Sctp(json_rpc::SctpClientTransport),
@@ -210,12 +208,10 @@ macro_rules! forward {
             Self::Rtp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::Rudp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::UdpLite(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
-            Self::Dccp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::WsUdp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::WsRtp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::WsRudp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::WsUdpLite(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
-            Self::WsDccp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::Coap(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::WsCoap(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
             Self::Sctp(inner) => json_rpc::RpcClientTransport::$method(inner $(, $arg)*),
@@ -569,21 +565,6 @@ pub fn connect_udplite(host: String, port: u16) -> Result<Arc<BoundClient>, Bind
     })
 }
 
-/// DCCP client.
-///
-/// # Errors
-///
-/// [`BindingError`] when `host` does not resolve or the facade `connect` fails.
-#[uniffi::export]
-pub fn connect_dccp(host: String, port: u16) -> Result<Arc<BoundClient>, BindingError> {
-    connect_address(&host, port, |address| async move {
-        let transport = json_rpc::DccpClientTransport::connect(address)
-            .await
-            .map_err(transport_error)?;
-        Ok(ClientSlot::Dccp(transport))
-    })
-}
-
 /// `WSU2` on UDP.
 ///
 /// # Errors
@@ -641,21 +622,6 @@ pub fn connect_ws_udplite(host: String, port: u16) -> Result<Arc<BoundClient>, B
             .await
             .map_err(transport_error)?;
         Ok(ClientSlot::WsUdpLite(transport))
-    })
-}
-
-/// `WSU2` on DCCP.
-///
-/// # Errors
-///
-/// [`BindingError`] when `host` does not resolve or the facade `connect` fails.
-#[uniffi::export]
-pub fn connect_ws_dccp(host: String, port: u16) -> Result<Arc<BoundClient>, BindingError> {
-    connect_address(&host, port, |address| async move {
-        let transport = json_rpc::WsDccpClientTransport::connect(address)
-            .await
-            .map_err(transport_error)?;
-        Ok(ClientSlot::WsDccp(transport))
     })
 }
 

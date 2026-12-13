@@ -270,12 +270,10 @@ impl ProcessConfig {
             TransportKind::Rtp => "rtp",
             TransportKind::Rudp => "rudp",
             TransportKind::UdpLite => "udplite",
-            TransportKind::Dccp => "dccp",
             TransportKind::WebSocketUdp => "ws-udp",
             TransportKind::WebSocketRtp => "ws-rtp",
             TransportKind::WebSocketRudp => "ws-rudp",
             TransportKind::WebSocketUdpLite => "ws-udplite",
-            TransportKind::WebSocketDccp => "ws-dccp",
             TransportKind::Http3 => "http3",
             TransportKind::Coap => "coap",
             TransportKind::WebSocketCoap => "ws-coap",
@@ -306,12 +304,10 @@ impl ProcessConfig {
             "rtp" => TransportKind::Rtp,
             "rudp" => TransportKind::Rudp,
             "udplite" => TransportKind::UdpLite,
-            "dccp" => TransportKind::Dccp,
             "ws-udp" => TransportKind::WebSocketUdp,
             "ws-rtp" => TransportKind::WebSocketRtp,
             "ws-rudp" => TransportKind::WebSocketRudp,
             "ws-udplite" => TransportKind::WebSocketUdpLite,
-            "ws-dccp" => TransportKind::WebSocketDccp,
             "http3" => TransportKind::Http3,
             "coap" => TransportKind::Coap,
             "ws-coap" => TransportKind::WebSocketCoap,
@@ -1239,7 +1235,7 @@ mod tests {
         names
     }
 
-    fn catalog_kinds() -> [TransportKind; 30] {
+    fn catalog_kinds() -> [TransportKind; 28] {
         [
             TransportKind::Quic,
             TransportKind::Tcp,
@@ -1265,12 +1261,10 @@ mod tests {
             TransportKind::Rtp,
             TransportKind::Rudp,
             TransportKind::UdpLite,
-            TransportKind::Dccp,
             TransportKind::WebSocketUdp,
             TransportKind::WebSocketRtp,
             TransportKind::WebSocketRudp,
             TransportKind::WebSocketUdpLite,
-            TransportKind::WebSocketDccp,
         ]
     }
 

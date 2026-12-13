@@ -1,10 +1,10 @@
-//! Dialect `"2.0"`, `"3.0"`, and `"4.0"` on the ten datagram carriers.
+//! Dialect `"2.0"`, `"3.0"`, and `"4.0"` on the eight datagram carriers.
 //!
 //! One connection serves echo `"2.0"`, then a `"3.0"` stream, then a `"4.0"`
 //! stream. The `"3.0"` call does not send `rpc.negotiate`: a successful
 //! negotiate narrows that session to the chosen dialect. The `"4.0"` client
-//! negotiates after those two calls. `UDP-Lite is not available` and
-//! `DCCP is not available` skip a name only when the kernel refuses that socket.
+//! negotiates after those two calls. `UDP-Lite is not available` skips a name
+//! only when the kernel refuses that socket.
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -15,11 +15,10 @@ use json_rpc::{
     RpcServer, decode_message,
 };
 use json_rpc_datagram::{
-    DCCP_UNAVAILABLE, DatagramServer, DccpClientTransport, RtpClientTransport, RudpClientTransport,
-    UDP_LITE_UNAVAILABLE, UdpClientTransport, UdpLiteClientTransport, WsDccpClientTransport,
-    WsRtpClientTransport, WsRudpClientTransport, WsUdpClientTransport, WsUdpLiteClientTransport,
-    serve_dccp, serve_rtp, serve_rudp, serve_udp, serve_udplite, serve_ws_dccp, serve_ws_rtp,
-    serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
+    DatagramServer, RtpClientTransport, RudpClientTransport, UDP_LITE_UNAVAILABLE,
+    UdpClientTransport, UdpLiteClientTransport, WsRtpClientTransport, WsRudpClientTransport,
+    WsUdpClientTransport, WsUdpLiteClientTransport, serve_rtp, serve_rudp, serve_udp, serve_udplite,
+    serve_ws_rtp, serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
 };
 use json_rpc_transport::TransportError;
 use serde_json::{Value, json};
@@ -45,8 +44,6 @@ async fn datagram_carriers_carry_2_0_3_0_and_4_0_on_one_connection() {
             serve_ws_udplite,
         )
         .await;
-        carry("dccp", DccpClientTransport::connect, serve_dccp).await;
-        carry("ws-dccp", WsDccpClientTransport::connect, serve_ws_dccp).await;
     })
     .await
     .expect("dialects on one datagram connection");
@@ -103,7 +100,7 @@ fn loopback() -> SocketAddr {
 
 fn unavailable(error: &TransportError) -> bool {
     let reason = error.to_string();
-    reason == UDP_LITE_UNAVAILABLE || reason == DCCP_UNAVAILABLE
+    reason == UDP_LITE_UNAVAILABLE
 }
 
 async fn carry<T, C, S, FutC, FutS>(name: &str, connect: C, serve: S)

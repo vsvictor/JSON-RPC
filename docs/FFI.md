@@ -40,6 +40,6 @@ fn request_observed(
 
 ## Носії
 
-UDP-Lite і DCCP доступні лише на Linux і Android, як `sctp`.
+UDP-Lite доступний лише на Linux і Android.
 
 `sctp` і `ws-sctp` доступні лише на Linux і Android.

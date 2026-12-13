@@ -3,21 +3,16 @@
 //! One `RpcServer` budget covers every listener. A second association is
 //! closed without `session_opened`. A later datagram of an open peer does not
 //! take another slot. An unknown SRT stream id never calls the accept hook.
-//! Off Linux and Android, DCCP returns before that hook.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use json_rpc::{JsonRpcProtocol, RpcClient, RpcServer, ServerLimits};
-use json_rpc_datagram::{DCCP_UNAVAILABLE, UdpClientTransport, serve_dccp_with, serve_udp};
+use json_rpc_datagram::{UdpClientTransport, serve_udp};
 use json_rpc_tcp::serve;
-use json_rpc_transport::{AcceptHook, AssociationLease};
 use serde_json::json;
 use tokio::{
     io::AsyncReadExt,
@@ -134,22 +129,6 @@ async fn a_datagram_into_an_open_session_does_not_take_a_slot() {
     }
     assert_eq!(server.session_ids(), open);
     running.shutdown().await;
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[tokio::test]
-async fn dccp_unavailable_does_not_call_the_hook() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&calls);
-    let hook = AcceptHook::new(move || {
-        seen.fetch_add(1, Ordering::SeqCst);
-        Ok(AssociationLease::empty())
-    });
-    match serve_dccp_with(loopback(), Arc::new(RpcServer::new()), hook).await {
-        Err(error) => assert_eq!(error.to_string(), DCCP_UNAVAILABLE),
-        Ok(_) => panic!("DCCP listener opened"),
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(feature = "srt")]

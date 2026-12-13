@@ -1,11 +1,9 @@
-//! UDP sockets, plus UDP-Lite and DCCP.
+//! UDP sockets, plus UDP-Lite.
 //!
 //! UDP, RTP, and RUDP share one Tokio UDP socket. On Linux and Android,
-//! UDP-Lite and DCCP use the kernel protocol numbers. A kernel that refuses
-//! that socket returns [`UDP_LITE_UNAVAILABLE`] or [`DCCP_UNAVAILABLE`].
-//! Android `EACCES` on a DCCP socket is that same DCCP refusal. UDP and
-//! UDP-Lite keep the raw error. Elsewhere those four names return the same
-//! two refusals and do not open a socket.
+//! UDP-Lite uses the kernel protocol number. A kernel that refuses that
+//! socket returns [`UDP_LITE_UNAVAILABLE`]. UDP keeps the raw error.
+//! Elsewhere UDP-Lite returns the same refusal and does not open a socket.
 
 use std::{
     io,
@@ -20,9 +18,6 @@ use crate::codec::UdpLiteConfig;
 
 /// Skip reason when the kernel refuses a UDP-Lite socket.
 pub const UDP_LITE_UNAVAILABLE: &str = "UDP-Lite is not available";
-
-/// Skip reason when the kernel refuses a DCCP socket.
-pub const DCCP_UNAVAILABLE: &str = "DCCP is not available";
 
 const DATAGRAM_BUFFER: usize = 65_535;
 
@@ -107,42 +102,8 @@ pub(crate) async fn open_udplite(
     }
 }
 
-pub(crate) async fn open_dccp_client(peer: SocketAddr) -> Result<Socket, TransportError> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        open_dccp_client_linux(peer).await
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        portable::open_dccp_client(peer).await
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) async fn open_dccp_listener(addr: SocketAddr) -> Result<Socket, TransportError> {
-    portable::open_dccp_listener(addr).await
-}
-
 pub(crate) fn io_error(error: io::Error) -> TransportError {
     TransportError::new(error.to_string())
-}
-
-/// Failure of `socket`, `bind`, or `connect` on a DCCP socket.
-///
-/// Os error 13 (`EACCES`) is the Android refusal. That code stays out of
-/// `protocol_missing`, because UDP-Lite uses the same check and must keep
-/// [`io_error`]. Linux and Android call this from the kernel open. The macOS
-/// test calls the same function.
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
-pub(crate) fn dccp_open_error(error: io::Error) -> TransportError {
-    if error.raw_os_error() == Some(libc::EACCES) {
-        return TransportError::new(DCCP_UNAVAILABLE);
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if linux::protocol_missing(&error) {
-        return TransportError::new(DCCP_UNAVAILABLE);
-    }
-    io_error(error)
 }
 
 fn unspecified(peer: SocketAddr) -> SocketAddr {
@@ -194,7 +155,6 @@ mod linux {
 
     const UDPLITE_SEND_CSCOV: libc::c_int = 10;
     const UDPLITE_RECV_CSCOV: libc::c_int = 11;
-    const LISTEN_BACKLOG: i32 = 128;
 
     pub(super) struct Polled {
         fd: AsyncFd<OwnedFd>,
@@ -254,34 +214,6 @@ mod linux {
         }
     }
 
-    pub(crate) struct DccpListener {
-        fd: AsyncFd<OwnedFd>,
-        local_addr: SocketAddr,
-    }
-
-    impl DccpListener {
-        pub(crate) fn local_addr(&self) -> SocketAddr {
-            self.local_addr
-        }
-
-        pub(crate) async fn accept(&self) -> io::Result<super::Socket> {
-            loop {
-                let mut guard = self.fd.readable().await?;
-                let accepted = guard.try_io(|fd| SockRef::from(fd.get_ref()).accept());
-                match accepted {
-                    Ok(Ok((socket, addr))) => {
-                        let peer = socket_addr(addr)?;
-                        socket.set_nonblocking(true)?;
-                        let polled = into_polled(socket, Mode::Connected(peer))?;
-                        return Ok(super::Socket::Polled(polled));
-                    }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_would_block) => continue,
-                }
-            }
-        }
-    }
-
     pub(super) async fn open_udplite_linux(
         addr: SocketAddr,
         config: &UdpLiteConfig,
@@ -312,50 +244,10 @@ mod linux {
             .map_err(io_error)
     }
 
-    pub(super) async fn open_dccp_client_linux(
-        peer: SocketAddr,
-    ) -> Result<super::Socket, TransportError> {
-        let socket = stream_socket(peer, libc::SOCK_DCCP, libc::IPPROTO_DCCP)
-            .map_err(super::dccp_open_error)?;
-        connect_in_progress(&socket, peer).map_err(super::dccp_open_error)?;
-        let polled = into_polled(socket, Mode::Connected(peer)).map_err(io_error)?;
-        wait_connected(&polled)
-            .await
-            .map_err(super::dccp_open_error)?;
-        Ok(super::Socket::Polled(polled))
-    }
-
-    pub(super) fn bind_dccp(addr: SocketAddr) -> Result<DccpListener, TransportError> {
-        let socket = stream_socket(addr, libc::SOCK_DCCP, libc::IPPROTO_DCCP)
-            .map_err(super::dccp_open_error)?;
-        bind_socket(&socket, addr).map_err(super::dccp_open_error)?;
-        socket.listen(LISTEN_BACKLOG).map_err(io_error)?;
-        let local_addr = socket_addr(socket.local_addr().map_err(io_error)?).map_err(io_error)?;
-        let polled = into_polled(socket, Mode::Bound).map_err(io_error)?;
-        Ok(DccpListener {
-            fd: polled.fd,
-            local_addr,
-        })
-    }
-
     fn datagram_socket(addr: SocketAddr, protocol: libc::c_int) -> io::Result<Socket> {
         let socket = Socket::new(
             Domain::for_address(addr),
             Type::DGRAM,
-            Some(Protocol::from(protocol)),
-        )?;
-        prepare(addr, &socket)?;
-        Ok(socket)
-    }
-
-    fn stream_socket(
-        addr: SocketAddr,
-        kind: libc::c_int,
-        protocol: libc::c_int,
-    ) -> io::Result<Socket> {
-        let socket = Socket::new(
-            Domain::for_address(addr),
-            Type::from(kind),
             Some(Protocol::from(protocol)),
         )?;
         prepare(addr, &socket)?;
@@ -384,29 +276,11 @@ mod linux {
         }
     }
 
-    fn connect_in_progress(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
-        connect_socket(socket, addr)
-    }
-
     fn in_progress(error: &io::Error) -> bool {
         matches!(
             error.raw_os_error(),
             Some(code) if code == libc::EINPROGRESS || code == libc::EALREADY || code == libc::EWOULDBLOCK
         ) || error.kind() == io::ErrorKind::WouldBlock
-    }
-
-    async fn wait_connected(polled: &Polled) -> io::Result<()> {
-        loop {
-            let mut guard = polled.fd.writable().await?;
-            let polled = guard.try_io(|fd| match SockRef::from(fd.get_ref()).take_error()? {
-                Some(error) => Err(error),
-                None => Ok(()),
-            });
-            match polled {
-                Ok(result) => return result,
-                Err(_would_block) => continue,
-            }
-        }
     }
 
     fn apply_coverage(fd: std::os::fd::RawFd, config: &UdpLiteConfig) -> io::Result<()> {
@@ -516,17 +390,9 @@ mod linux {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use linux::{Polled, bind_dccp, open_dccp_client_linux, open_udplite_linux};
+use linux::{Polled, open_udplite_linux};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) use linux::DccpListener as Listener;
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn bind_dccp_listener(addr: SocketAddr) -> Result<Listener, TransportError> {
-    bind_dccp(addr)
-}
-
-/// UDP-Lite and DCCP where the kernel socket is absent.
+/// UDP-Lite where the kernel socket is absent.
 ///
 /// macOS and Windows return the refusal before any socket is opened.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -545,18 +411,6 @@ mod portable {
         Err(TransportError::new(super::UDP_LITE_UNAVAILABLE))
     }
 
-    pub(super) async fn open_dccp_client(
-        _peer: SocketAddr,
-    ) -> Result<super::Socket, TransportError> {
-        Err(TransportError::new(super::DCCP_UNAVAILABLE))
-    }
-
-    pub(super) async fn open_dccp_listener(
-        _addr: SocketAddr,
-    ) -> Result<super::Socket, TransportError> {
-        Err(TransportError::new(super::DCCP_UNAVAILABLE))
-    }
-
     #[cfg(test)]
     mod tests {
         use std::{sync::Arc, time::Duration};
@@ -567,12 +421,11 @@ mod portable {
         };
         use tokio::net::UdpSocket;
 
-        use super::{open_dccp_client, open_dccp_listener, open_udplite};
+        use super::open_udplite;
         use crate::codec::UdpLiteConfig;
         use crate::{
-            DCCP_UNAVAILABLE, DccpClientTransport, UDP_LITE_UNAVAILABLE, UdpLiteClientTransport,
-            WsDccpClientTransport, WsUdpLiteClientTransport, serve_dccp, serve_udplite,
-            serve_ws_dccp, serve_ws_udplite,
+            UDP_LITE_UNAVAILABLE, UdpLiteClientTransport, WsUdpLiteClientTransport, serve_udplite,
+            serve_ws_udplite,
         };
 
         struct Idle;
@@ -611,8 +464,6 @@ mod portable {
                 refused(open_udplite(peer, &config, true).await),
                 UDP_LITE_UNAVAILABLE
             );
-            assert_eq!(refused(open_dccp_client(peer).await), DCCP_UNAVAILABLE);
-            assert_eq!(refused(open_dccp_listener(peer).await), DCCP_UNAVAILABLE);
 
             assert_eq!(
                 refused(UdpLiteClientTransport::connect(peer).await),
@@ -622,14 +473,6 @@ mod portable {
                 refused(WsUdpLiteClientTransport::connect(peer).await),
                 UDP_LITE_UNAVAILABLE
             );
-            assert_eq!(
-                refused(DccpClientTransport::connect(peer).await),
-                DCCP_UNAVAILABLE
-            );
-            assert_eq!(
-                refused(WsDccpClientTransport::connect(peer).await),
-                DCCP_UNAVAILABLE
-            );
 
             let protocol = Arc::new(Idle);
             assert_eq!(
@@ -637,16 +480,8 @@ mod portable {
                 UDP_LITE_UNAVAILABLE
             );
             assert_eq!(
-                refused(serve_ws_udplite(peer, Arc::clone(&protocol)).await),
+                refused(serve_ws_udplite(peer, protocol).await),
                 UDP_LITE_UNAVAILABLE
-            );
-            assert_eq!(
-                refused(serve_dccp(peer, Arc::clone(&protocol)).await),
-                DCCP_UNAVAILABLE
-            );
-            assert_eq!(
-                refused(serve_ws_dccp(peer, protocol).await),
-                DCCP_UNAVAILABLE
             );
 
             let mut buf = [0_u8; 64];
@@ -658,18 +493,14 @@ mod portable {
 }
 
 #[cfg(test)]
-mod dccp_refusal_tests {
+mod refusal_tests {
     use std::io;
 
-    use super::{DCCP_UNAVAILABLE, dccp_open_error, io_error};
+    use super::{UDP_LITE_UNAVAILABLE, io_error};
 
     #[test]
-    fn eacces_on_dccp_open_is_unavailable_and_udp_keeps_the_io_text() {
-        let dccp = dccp_open_error(io::Error::from_raw_os_error(13));
-        assert_eq!(dccp.to_string(), DCCP_UNAVAILABLE);
+    fn eacces_on_udp_keeps_the_io_text() {
         let udp = io_error(io::Error::from_raw_os_error(13));
-        assert_ne!(udp.to_string(), DCCP_UNAVAILABLE);
-        let other = dccp_open_error(io::Error::from_raw_os_error(1));
-        assert_ne!(other.to_string(), DCCP_UNAVAILABLE);
+        assert_ne!(udp.to_string(), UDP_LITE_UNAVAILABLE);
     }
 }

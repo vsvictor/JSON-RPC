@@ -29,23 +29,23 @@ EXPECTED = (
     ),
     (
         "json-rpc-runtime/src/listen.rs",
-        "32ff3dab4ab764f3f7bc76b57064f2b3088c2bc86dbdfd9ad27928be68f0db9c",
+        "e757d15c72589837a49699dc0ad1e02f65c7086812a8d3d908af48216ee99122",
     ),
     (
         "json-rpc-ffi/src/listen.rs",
-        "34a1a4d6432f6de37ebe64e9844924145c0c502796e17132f54007ef2af6a5da",
+        "d683c797eca9bdeba9d276160861f30d4b10516a7e0dc4a25c7785e9b9c727b4",
     ),
     (
         "json-rpc-cli/src/main.rs",
-        "a2c539ce583b217e9c7de4102a01a662a1930bbed944ae2f2e6848a5a0ee1af0",
+        "9386108a9c631afdb21aafffd38b3d50c17b0fbbe257bc0690e2bc410488fcbf",
     ),
     (
         "json-rpc-backend/src/builder.rs",
-        "44e12b8ce3ff480d1e328377d8a7bddf4e81b3d9e3a85177086a80f46c160427",
+        "f3e35fbdeaa5414a4607787794689ed864683bdba5e72f7e66e674c343f9a53b",
     ),
     (
         "json-rpc-config/src/lib.rs",
-        "2b9a090143120a2820c4e0792347840a42c89286c933f21e54a76e607eadbd30",
+        "28d5b04961a0628d4823ef0edf3e669dcac98983f342e0000748c7cb1c726e46",
     ),
     (
         "json-rpc-iot/src/lib.rs",

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-transport/src/admission.rs",
-        "a544f9cab5d4793af9e3426946fe516b4de454019f19f0cb21058b5c44240f0d",
+        "911536a5c747895c99676467e3145e5a630f507574c5a68ffa40cb0516c919d7",
     ),
     (
         "json-rpc-transport/src/server_transport.rs",
@@ -17,7 +17,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-datagram/src/pump.rs",
-        "72de9c089f300f4efbf9d68a838271af5dc598a9e5b8e0c67b2b83398987ca60",
+        "6b231fc422b18310b60b52a5b0cfa78cbc1252d2821fd9d836d298c0f2c2c784",
     ),
     (
         "json-rpc-websockets/src/server/transports/sctp.rs",

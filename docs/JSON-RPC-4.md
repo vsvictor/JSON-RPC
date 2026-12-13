@@ -119,12 +119,12 @@ enum MessageFlow {
 }
 ```
 
-Класифікація каталогу з 30 імен збігається з `docs/TRANSPORTS.md`. Жоден із них не є `Unary`. `Unary` лишається типовим значенням `RpcClientTransport::message_flow`, доки конкретний носій його не замінить.
+Класифікація каталогу з 28 імен збігається з `docs/TRANSPORTS.md`. Жоден із них не є `Unary`. `Unary` лишається типовим значенням `RpcClientTransport::message_flow`, доки конкретний носій його не замінить.
 
 | Потік | Транспорти каталогу | Діалект потоку |
 |---|---|---|
 | `OrderedDuplex` | `quic`, `tcp`, `tls`, `ws-tcp`, `ws-http1`, `ws-tls`, `ws-quic`, `ws-http3`, `srt`, `ws-srt`, `sctp`, `ws-sctp`, `mqtt`, `amqp`, `ws-mqtt`, `ws-amqp`, `http1`, `http3`, `coap`, `ws-coap` | 3.0 і 4.0 |
-| `UnorderedDuplex` | `udp`, `rtp`, `rudp`, `udplite`, `dccp`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite`, `ws-dccp` | лише 4.0 (потрібен `seq`); запит потоку 3.0 отримує `-32005` |
+| `UnorderedDuplex` | `udp`, `rtp`, `rudp`, `udplite`, `ws-udp`, `ws-rtp`, `ws-rudp`, `ws-udplite` | лише 4.0 (потрібен `seq`); запит потоку 3.0 отримує `-32005` |
 
 Приватний WebSocket-конверт датаграм лишається тим самим конвертом. Кадри потоку — це JSON-повідомлення всередині вже наявного text/binary envelope, без нового opcode.
 

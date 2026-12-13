@@ -35,7 +35,7 @@ impl AssociationPermit {
     }
 }
 
-/// Resource from an SRT, SCTP, or DCCP accept hook. It drops with the session task.
+/// Resource from an SRT or SCTP accept hook. It drops with the session task.
 pub struct AssociationLease {
     _resource: Option<Box<dyn Send>>,
 }
@@ -77,7 +77,7 @@ impl std::fmt::Display for AcceptHookError {
 
 impl std::error::Error for AcceptHookError {}
 
-/// Accept hook for SRT, SCTP, and DCCP. Empty is the default and calls nothing.
+/// Accept hook for SRT and SCTP. Empty is the default and calls nothing.
 #[derive(Clone, Default)]
 pub struct AcceptHook {
     call: Option<Arc<dyn Fn() -> Result<AssociationLease, AcceptHookError> + Send + Sync>>,

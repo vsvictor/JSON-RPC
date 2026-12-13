@@ -1,8 +1,8 @@
 //! Phase 6 step 7: datagram carriers stream on dialect 4.0.
 //!
 //! A dialect 3.0 stream is delivered as frames. The pump does not turn it
-//! into `-32005`. Unary `"2.0"` stays one document. UDP-Lite and DCCP print
-//! the platform skip only when the kernel refuses that socket.
+//! into `-32005`. Unary `"2.0"` stays one document. UDP-Lite prints the
+//! platform skip only when the kernel refuses that socket.
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -11,11 +11,10 @@ use json_rpc::{
     RpcClient, RpcClientConfig, RpcClientTransport, RpcServer,
 };
 use json_rpc_datagram::{
-    DCCP_UNAVAILABLE, DatagramServer, DccpClientTransport, RtpClientTransport, RudpClientTransport,
-    UDP_LITE_UNAVAILABLE, UdpClientTransport, UdpLiteClientTransport, WsDccpClientTransport,
-    WsRtpClientTransport, WsRudpClientTransport, WsUdpClientTransport, WsUdpLiteClientTransport,
-    serve_dccp, serve_rtp, serve_rudp, serve_udp, serve_udplite, serve_ws_dccp, serve_ws_rtp,
-    serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
+    DatagramServer, RtpClientTransport, RudpClientTransport, UDP_LITE_UNAVAILABLE,
+    UdpClientTransport, UdpLiteClientTransport, WsRtpClientTransport, WsRudpClientTransport,
+    WsUdpClientTransport, WsUdpLiteClientTransport, serve_rtp, serve_rudp, serve_udp, serve_udplite,
+    serve_ws_rtp, serve_ws_rudp, serve_ws_udp, serve_ws_udplite,
 };
 use json_rpc_transport::TransportError;
 use serde_json::json;
@@ -158,9 +157,7 @@ where
     let started = serve(loopback(), Arc::new(stream_server())).await;
     let server = match started {
         Ok(server) => server,
-        Err(error)
-            if error.to_string() == UDP_LITE_UNAVAILABLE
-                || error.to_string() == DCCP_UNAVAILABLE =>
+        Err(error) if error.to_string() == UDP_LITE_UNAVAILABLE =>
         {
             println!("skip: {error}");
             return;
@@ -217,8 +214,6 @@ async fn datagram_streams_are_dialect_4_and_keep_unary_2() {
             serve_ws_udplite,
         )
         .await;
-        exercise("dccp", DccpClientTransport::connect, serve_dccp).await;
-        exercise("ws-dccp", WsDccpClientTransport::connect, serve_ws_dccp).await;
     })
     .await
     .expect("datagram stream");

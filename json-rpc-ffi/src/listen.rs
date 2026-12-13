@@ -296,12 +296,10 @@ fn kind_by_name(name: &str) -> Option<json_rpc::TransportKind> {
         "rtp" => TransportKind::Rtp,
         "rudp" => TransportKind::Rudp,
         "udplite" => TransportKind::UdpLite,
-        "dccp" => TransportKind::Dccp,
         "ws-udp" => TransportKind::WebSocketUdp,
         "ws-rtp" => TransportKind::WebSocketRtp,
         "ws-rudp" => TransportKind::WebSocketRudp,
         "ws-udplite" => TransportKind::WebSocketUdpLite,
-        "ws-dccp" => TransportKind::WebSocketDccp,
         "http3" => TransportKind::Http3,
         "coap" => TransportKind::Coap,
         "ws-coap" => TransportKind::WebSocketCoap,
@@ -624,22 +622,7 @@ mod tests {
         assert!(!error.contains("gateway"));
     }
 
-    /// DCCP success on this host is a skip, not a Linux listener.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    #[test]
-    fn dccp_skip_keeps_the_four_sockets_and_has_no_address() {
-        let (cert, key) = pem();
-        let listener = FfiListener::listen(cert, key, None, None, vec!["dccp".to_owned()], None)
-            .expect("dccp is skipped on this host");
-        opened(&listener.tcp_addr());
-        opened(&listener.udp_addr());
-        opened(&listener.tls_addr());
-        opened(&listener.quic_addr());
-        assert!(listener.extra_addr("dccp".to_owned()).is_none());
-        listener.close();
-    }
-
-    /// UDP-Lite is not the DCCP skip. Its refusal still fails the call.
+    /// UDP-Lite refusal still fails the call.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[test]
     fn udplite_refusal_fails_the_call() {
@@ -687,7 +670,7 @@ mod tests {
         names
     }
 
-    fn catalog_kinds() -> [json_rpc::TransportKind; 30] {
+    fn catalog_kinds() -> [json_rpc::TransportKind; 28] {
         use json_rpc::TransportKind;
         [
             TransportKind::Quic,
@@ -714,12 +697,10 @@ mod tests {
             TransportKind::Rtp,
             TransportKind::Rudp,
             TransportKind::UdpLite,
-            TransportKind::Dccp,
             TransportKind::WebSocketUdp,
             TransportKind::WebSocketRtp,
             TransportKind::WebSocketRudp,
             TransportKind::WebSocketUdpLite,
-            TransportKind::WebSocketDccp,
         ]
     }
 

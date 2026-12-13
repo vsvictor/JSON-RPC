@@ -200,9 +200,6 @@ pub fn prepare_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<PreparedCrypto, Li
 ///
 /// TCP, UDP, TLS, and QUIC start first. Extra kinds then start in list order.
 /// A later bind failure shuts down the listeners that already started.
-/// `dccp` and `ws-dccp` are the exception when the error text is exactly
-/// `DCCP is not available`: that name is skipped, its address stays empty,
-/// and the listeners already started keep running.
 /// `srt` and `ws-srt` share one [`json_rpc_datagram`] socket and one
 /// [`json_rpc_websockets::serve_srt`] call when feature `srt` is on. With that
 /// feature off, a plan that names either kind returns [`json_rpc_datagram::srt_unavailable`]
@@ -239,12 +236,8 @@ pub async fn listen(
             .add(*kind, *addr, &server, plan.srt_passphrase.as_deref())
             .await
         {
-            let message = error.to_string();
-            if dccp_name_skipped(*kind, &message) {
-                continue;
-            }
             bound.shutdown().await;
-            return Err(ListenError::new(message));
+            return Err(ListenError::new(error.to_string()));
         }
     }
     if let Err(error) = reject_empty_broker_urls(&plan) {
@@ -586,12 +579,6 @@ async fn start_extra(
         TransportKind::WebSocketUdpLite => {
             datagram(json_rpc_datagram::serve_ws_udplite(addr, Arc::clone(server)).await)
         }
-        TransportKind::Dccp => {
-            datagram(json_rpc_datagram::serve_dccp(addr, Arc::clone(server)).await)
-        }
-        TransportKind::WebSocketDccp => {
-            datagram(json_rpc_datagram::serve_ws_dccp(addr, Arc::clone(server)).await)
-        }
         TransportKind::Sctp => {
             let listener = json_rpc_tcp::SctpListener::bind(addr)
                 .map_err(|error| ListenError::new(error.to_string()))?;
@@ -668,11 +655,6 @@ async fn start_brokers(
         bound.brokers.push(running);
     }
     Ok(())
-}
-
-fn dccp_name_skipped(kind: TransportKind, message: &str) -> bool {
-    matches!(kind, TransportKind::Dccp | TransportKind::WebSocketDccp)
-        && message == json_rpc_datagram::DCCP_UNAVAILABLE
 }
 
 fn datagram(
@@ -788,32 +770,6 @@ impl ExtraListener {
 
 #[cfg(test)]
 mod tests {
-    use crate::TransportKind;
-
-    #[test]
-    fn dccp_unavailable_is_the_only_skipped_text() {
-        assert!(super::dccp_name_skipped(
-            TransportKind::Dccp,
-            json_rpc_datagram::DCCP_UNAVAILABLE
-        ));
-        assert!(super::dccp_name_skipped(
-            TransportKind::WebSocketDccp,
-            json_rpc_datagram::DCCP_UNAVAILABLE
-        ));
-        assert!(!super::dccp_name_skipped(
-            TransportKind::Dccp,
-            "Permission denied (os error 13)"
-        ));
-        assert!(!super::dccp_name_skipped(
-            TransportKind::Udp,
-            json_rpc_datagram::DCCP_UNAVAILABLE
-        ));
-        assert!(!super::dccp_name_skipped(
-            TransportKind::UdpLite,
-            json_rpc_datagram::UDP_LITE_UNAVAILABLE
-        ));
-    }
-
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     mod refusal {
         use std::{
@@ -854,26 +810,6 @@ mod tests {
                 identity.key_pair.serialize_pem().as_bytes(),
             )
             .unwrap()
-        }
-
-        #[tokio::test]
-        async fn dccp_refusal_leaves_the_sibling_listener() {
-            let server = Arc::new(RpcServer::new());
-            let handle = listen(
-                server,
-                plan(vec![
-                    (TransportKind::Dccp, loopback()),
-                    (TransportKind::WebSocketDccp, loopback()),
-                ]),
-                crypto(),
-            )
-            .await
-            .unwrap();
-            assert_ne!(handle.tcp_addr().port(), 0);
-            assert_ne!(handle.udp_addr().port(), 0);
-            assert!(handle.listener_addr(TransportKind::Dccp).is_none());
-            assert!(handle.listener_addr(TransportKind::WebSocketDccp).is_none());
-            handle.close().await;
         }
 
         #[tokio::test]

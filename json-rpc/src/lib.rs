@@ -6,10 +6,9 @@ pub use json_rpc_client::{
 };
 pub use json_rpc_core::*;
 pub use json_rpc_datagram::{
-    DCCP_UNAVAILABLE, DccpClientTransport, RtpClientTransport, RudpClientTransport,
-    UDP_LITE_UNAVAILABLE, UdpClientTransport, UdpLiteClientTransport, UdpLiteConfig,
-    WsDccpClientTransport, WsRtpClientTransport, WsRudpClientTransport, WsUdpClientTransport,
-    WsUdpLiteClientTransport, srt_unavailable,
+    RtpClientTransport, RudpClientTransport, UDP_LITE_UNAVAILABLE, UdpClientTransport,
+    UdpLiteClientTransport, UdpLiteConfig, WsRtpClientTransport, WsRudpClientTransport,
+    WsUdpClientTransport, WsUdpLiteClientTransport, srt_unavailable,
 };
 pub use json_rpc_iot::{
     AMQP_NOT_LINKED, AmqpConfig, CoapClientTransport, MQTT_NOT_LINKED, MqttConfig,

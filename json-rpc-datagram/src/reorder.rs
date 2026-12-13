@@ -96,17 +96,17 @@ impl Reorder {
 
 /// Packet-number order for one association.
 ///
-/// `None` as the origin means the carrier has no number (DCCP). Those
-/// documents leave in the order they arrived. Any other origin is the first
-/// data packet number `encode_packet` writes on that wire.
+/// `origin` is the first data packet number `encode_packet` writes on that
+/// wire. A packet with no number, such as RTCP APP, leaves in the order it
+/// arrived.
 #[derive(Debug)]
 pub(crate) struct PacketOrder {
-    next: Option<u64>,
+    next: u64,
     held: BTreeMap<u64, Option<Vec<u8>>>,
 }
 
 impl PacketOrder {
-    pub(crate) fn new(origin: Option<u64>) -> Self {
+    pub(crate) fn new(origin: u64) -> Self {
         Self {
             next: origin,
             held: BTreeMap::new(),
@@ -119,12 +119,10 @@ impl PacketOrder {
     /// document. A number below `next` was already delivered; a repeat of it
     /// is dropped and is not `stream_gap`.
     pub(crate) fn push(&mut self, order: Option<u64>, body: Option<Vec<u8>>) -> Vec<Vec<u8>> {
-        let Some(expected) = self.next else {
-            return body.into_iter().collect();
-        };
         let Some(order) = order else {
             return body.into_iter().collect();
         };
+        let expected = self.next;
         if order < expected {
             return Vec::new();
         }
@@ -137,8 +135,8 @@ impl PacketOrder {
         }
         let mut ready = Vec::new();
         self.take(body, &mut ready);
-        while let Some(at) = self.next {
-            let Some(next) = self.held.remove(&at) else {
+        loop {
+            let Some(next) = self.held.remove(&self.next) else {
                 break;
             };
             self.take(next, &mut ready);
@@ -172,9 +170,7 @@ impl PacketOrder {
         if let Some(document) = body {
             ready.push(document);
         }
-        if let Some(next) = self.next {
-            self.next = Some(next.saturating_add(1));
-        }
+        self.next = self.next.saturating_add(1);
     }
 }
 
@@ -274,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_filled_packet_hole_is_not_stream_gap() {
-        let mut packets = PacketOrder::new(Some(0));
+        let mut packets = PacketOrder::new(0);
         let chunk = v3(r#"{"jsonrpc":"3.0","stream":{"id":7,"data":"one"}}"#);
         assert!(packets.push(Some(1), Some(chunk.clone())).is_empty());
         let ack = v3(r#"{"jsonrpc":"3.0","ack":{},"id":7}"#);
@@ -286,7 +282,7 @@ mod tests {
 
     #[test]
     fn an_abandoned_packet_hole_is_one_stream_gap() {
-        let mut packets = PacketOrder::new(Some(0));
+        let mut packets = PacketOrder::new(0);
         let end = v3(r#"{"jsonrpc":"3.0","stream":{"id":7},"result":"done"}"#);
         assert!(packets.push(Some(2), Some(end)).is_empty());
         let gaps = packets.give_up();
@@ -298,14 +294,5 @@ mod tests {
         assert_eq!(value["error"]["data"]["reason"], "stream_gap");
         assert!(value.get("result").is_none());
         assert!(packets.give_up().is_empty());
-    }
-
-    #[test]
-    fn dccp_releases_a_stream_in_receive_order() {
-        let mut packets = PacketOrder::new(None);
-        let first = v3(r#"{"jsonrpc":"3.0","ack":{},"id":7}"#);
-        let second = v3(r#"{"jsonrpc":"3.0","stream":{"id":7,"data":"one"}}"#);
-        assert_eq!(packets.push(None, Some(first.clone())), vec![first]);
-        assert_eq!(packets.push(None, Some(second.clone())), vec![second]);
     }
 }

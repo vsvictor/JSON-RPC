@@ -21,7 +21,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-datagram/src/codec.rs",
-        "a085a9a8cd2da0cfb920d06b8707d3c5404cb870b0b60039441ccdb83826419a",
+        "f74fb16f33098e9d2a3c2c5c0fac6705918c9aced0b7a98cdb4af67b1c34fde0",
     ),
     (
         "json-rpc-iot/src/wsu2.rs",
