@@ -5,8 +5,8 @@
 //! frame of a Content response carries it while it is set, and a later Block2
 //! frame of that response does not. An OSCORE socket also generates one inner
 //! Echo and places those bytes in the first plaintext. A plaintext Echo is
-//! accepted only when it is that value. A second unprotected request that
-//! reuses a token is dropped. Chunks of one Block1, and a live observation's
+//! accepted only when it is that value. A second unprotected request from
+//! the same peer that reuses a token is dropped. Chunks of one Block1, and a live observation's
 //! register or cancel, keep the token. Request-Tag stays inside one token's
 //! Block1 assembly and is not a second key. A unary call is one confirmable
 //! POST and one piggybacked Content (or an empty acknowledgement). A body that
@@ -33,8 +33,9 @@
 //! 2 s to 3 s and then
 //! doubles, and
 //! the fourth retransmission is the last. The listener answers a repeated
-//! message id from an exchange-lifetime cache (247 s on those constants) and
-//! does not call the dispatcher again. An empty ping accepts an empty
+//! message id from the same peer out of an exchange-lifetime cache (247 s
+//! on those constants) and does not call the dispatcher again. Another peer
+//! with that message id is a new exchange. An empty ping accepts an empty
 //! acknowledgement or an empty Reset. The listener does not send Reset.
 
 use std::{
@@ -1193,7 +1194,7 @@ where
     let mut buffer = vec![0_u8; 65_535];
     let mut cache = Cache::default();
     let mut inbox: HashMap<AssemblyKey, BlockAssembly> = HashMap::new();
-    let mut used_tokens: HashSet<Vec<u8>> = HashSet::new();
+    let mut used_tokens: HashMap<SocketAddr, HashSet<Vec<u8>>> = HashMap::new();
     let mut outer: HashMap<(AssemblyKey, Vec<u8>), BlockAssembly> = HashMap::new();
     let mut peers = PeerGuard {
         protocol,
@@ -1217,7 +1218,7 @@ where
         if packet.ty != TYPE_CON {
             continue;
         }
-        if let Some(saved) = cache.fresh(packet.message_id) {
+        if let Some(saved) = cache.fresh(peer, packet.message_id) {
             for datagram in saved {
                 let _ = socket.send_to(&datagram, peer).await;
             }
@@ -1225,7 +1226,7 @@ where
         }
         if packet.code == CODE_EMPTY && packet.payload.is_empty() && packet.oscore.is_none() {
             if let Ok(reply) = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"") {
-                cache.store(packet.message_id, reply.clone());
+                cache.store(peer, packet.message_id, reply.clone());
                 let _ = socket.send_to(&reply, peer).await;
             }
             continue;
@@ -1261,7 +1262,7 @@ where
                     .is_some_and(|state| token_is_observed(&state, &packet.token))
         });
         if oscore.is_none()
-            && reject_unprotected_token(&inbox, &packet, &mut used_tokens, live_observe)
+            && reject_unprotected_token(&inbox, &packet, peer, &mut used_tokens, live_observe)
         {
             continue;
         }
@@ -1274,7 +1275,7 @@ where
                 if let Ok(reply) =
                     encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"")
                 {
-                    cache.store(packet.message_id, reply.clone());
+                    cache.store(peer, packet.message_id, reply.clone());
                     let _ = socket.send_to(&reply, peer).await;
                 }
                 continue;
@@ -1344,7 +1345,7 @@ where
         else {
             continue;
         };
-        cache.store_all(packet.message_id, replies.clone());
+        cache.store_all(peer, packet.message_id, replies.clone());
         for datagram in replies {
             let _ = socket.send_to(&datagram, peer).await;
         }
@@ -1385,15 +1386,16 @@ fn fresh_inner_echo() -> Result<Vec<u8>, TransportError> {
     Ok(bytes)
 }
 
-/// A second independent request on the unprotected path reuses a token.
+/// A second independent request from the same peer reuses a token.
 ///
 /// Chunks of one Block1, including those that carry a Request-Tag, are one
 /// exchange and stay. A live observation's register or cancel stays too.
-/// The protected path does not call this.
+/// Another peer keeps its own set. The protected path does not call this.
 fn reject_unprotected_token(
     inbox: &HashMap<AssemblyKey, BlockAssembly>,
     packet: &Packet,
-    used: &mut HashSet<Vec<u8>>,
+    peer: SocketAddr,
+    used: &mut HashMap<SocketAddr, HashSet<Vec<u8>>>,
     live_observe: bool,
 ) -> bool {
     let key = assembly_key(&packet.token, &packet.request_tag);
@@ -1404,12 +1406,13 @@ fn reject_unprotected_token(
     if continuation || live_observe {
         return false;
     }
-    if used.contains(&packet.token) {
+    let seen = used.entry(peer).or_default();
+    if seen.contains(&packet.token) {
         return true;
     }
     let starts = packet.block1.as_ref().is_none_or(|block| block.num == 0);
     if starts {
-        used.insert(packet.token.clone());
+        seen.insert(packet.token.clone());
     }
     false
 }
@@ -2149,7 +2152,7 @@ async fn drive_stream<P>(
                     continue;
                 }
                 if incoming.ty == TYPE_CON && incoming.message_id == request_id {
-                    if let Some(saved) = cache.fresh(request_id) {
+                    if let Some(saved) = cache.fresh(peer, request_id) {
                         for datagram in saved {
                             let _ = socket.send_to(&datagram, peer).await;
                         }
@@ -2274,7 +2277,7 @@ async fn send_frame(
             }
         }
         if *first {
-            cache.store_all(request_id, sealed.clone());
+            cache.store_all(peer, request_id, sealed.clone());
             *first = false;
         }
         *last_id = cursor;
@@ -2328,7 +2331,7 @@ async fn send_frame(
             .iter()
             .map(|(_, _, bytes)| bytes.clone())
             .collect::<Vec<_>>();
-        cache.store_all(request_id, series);
+        cache.store_all(peer, request_id, series);
         *first = false;
     }
     *last_id = cursor;
@@ -2361,7 +2364,7 @@ async fn send_empty(
     let Ok(bytes) = encode(TYPE_ACK, CODE_EMPTY, request_id, token, b"") else {
         return false;
     };
-    cache.store(request_id, bytes.clone());
+    cache.store(peer, request_id, bytes.clone());
     socket.send_to(&bytes, peer).await.is_ok()
 }
 
@@ -2485,30 +2488,32 @@ struct Slot {
 
 #[derive(Default)]
 struct Cache {
-    slots: HashMap<u16, Slot>,
-    order: VecDeque<u16>,
+    slots: HashMap<(SocketAddr, u16), Slot>,
+    order: VecDeque<(SocketAddr, u16)>,
 }
 
 impl Cache {
-    fn fresh(&mut self, message_id: u16) -> Option<Vec<Vec<u8>>> {
+    fn fresh(&mut self, peer: SocketAddr, message_id: u16) -> Option<Vec<Vec<u8>>> {
+        let key = (peer, message_id);
         let expired = self
             .slots
-            .get(&message_id)
+            .get(&key)
             .is_some_and(|slot| slot.expires <= Instant::now());
         if expired {
-            self.slots.remove(&message_id);
-            self.order.retain(|id| *id != message_id);
+            self.slots.remove(&key);
+            self.order.retain(|id| *id != key);
             return None;
         }
-        self.slots.get(&message_id).map(|slot| slot.packets.clone())
+        self.slots.get(&key).map(|slot| slot.packets.clone())
     }
 
-    fn store(&mut self, message_id: u16, packet: Vec<u8>) {
-        self.store_all(message_id, vec![packet]);
+    fn store(&mut self, peer: SocketAddr, message_id: u16, packet: Vec<u8>) {
+        self.store_all(peer, message_id, vec![packet]);
     }
 
-    fn store_all(&mut self, message_id: u16, packets: Vec<Vec<u8>>) {
-        if let Some(slot) = self.slots.get_mut(&message_id) {
+    fn store_all(&mut self, peer: SocketAddr, message_id: u16, packets: Vec<Vec<u8>>) {
+        let key = (peer, message_id);
+        if let Some(slot) = self.slots.get_mut(&key) {
             slot.expires = Instant::now() + exchange_lifetime();
             slot.packets = packets;
             return;
@@ -2519,9 +2524,9 @@ impl Cache {
             };
             self.slots.remove(&old);
         }
-        self.order.push_back(message_id);
+        self.order.push_back(key);
         self.slots.insert(
-            message_id,
+            key,
             Slot {
                 expires: Instant::now() + exchange_lifetime(),
                 packets,
@@ -2810,6 +2815,54 @@ mod tests {
             .unwrap();
         assert_eq!(first, buffer[..second]);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn second_peer_with_the_same_message_id_gets_its_own_payload() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = 1_u16.to_be_bytes();
+        let alpha = encode(TYPE_CON, CODE_POST, 1, &token, b"alpha").unwrap();
+        first.send_to(&alpha, server.local_addr()).await.unwrap();
+        let own = recv_packet(&first).await;
+        assert_eq!(own.payload, b"alpha");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let beta = encode(TYPE_CON, CODE_POST, 1, &token, b"beta").unwrap();
+        second.send_to(&beta, server.local_addr()).await.unwrap();
+        let other = recv_packet(&second).await;
+        assert_eq!(other.payload, b"beta");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        first.send_to(&alpha, server.local_addr()).await.unwrap();
+        let repeated = recv_packet(&first).await;
+        assert_eq!(repeated.payload, b"alpha");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let next_token = 2_u16.to_be_bytes();
+        let gamma = encode(TYPE_CON, CODE_POST, 2, &next_token, b"gamma").unwrap();
+        first.send_to(&gamma, server.local_addr()).await.unwrap();
+        let third = recv_packet(&first).await;
+        assert_eq!(third.payload, b"gamma");
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        let spent = encode(TYPE_CON, CODE_POST, 3, &token, b"spent").unwrap();
+        first.send_to(&spent, server.local_addr()).await.unwrap();
+        let mut buffer = [0_u8; MAX_PACKET];
+        let silent = timeout(Duration::from_millis(400), first.recv_from(&mut buffer)).await;
+        assert!(silent.is_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        assert_eq!(exchange_lifetime(), Duration::from_secs(247));
         server.shutdown().await;
     }
 
