@@ -153,6 +153,19 @@ fn build_mbedtls(sanitizer: Option<&str>) -> PathBuf {
         c_flags.push(' ');
         c_flags.push_str(san);
     }
+    let target = env::var("TARGET").unwrap_or_default();
+    if target.contains("android") {
+        // Bionic is not glibc, so this mbedtls skips getrandom() and reads
+        // MBEDTLS_PLATFORM_DEV_RANDOM. The default file blocks on Android 10.
+        let header = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("android_dev_random.h");
+        std::fs::write(
+            &header,
+            "#define MBEDTLS_PLATFORM_DEV_RANDOM \"/dev/urandom\"\n",
+        )
+        .expect("android entropy header");
+        c_flags.push_str(" -include ");
+        c_flags.push_str(&header.to_string_lossy());
+    }
 
     let mut cfg = cmake::Config::new(&mbedtls_dir);
     cfg.define("ENABLE_PROGRAMS", "OFF")
@@ -168,7 +181,6 @@ fn build_mbedtls(sanitizer: Option<&str>) -> PathBuf {
         // this the wheel link fails: "relocation R_X86_64_32S ... can not be
         // used when making a shared object; recompile with -fPIC". No-op on MSVC.
         .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON");
-    let target = env::var("TARGET").unwrap_or_default();
     apply_apple_ios(&mut cfg, &target);
     apply_android(&mut cfg, &target);
     cfg.build()
