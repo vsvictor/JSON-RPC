@@ -462,13 +462,17 @@ impl<Config: endpoint::Config> tx::Message for ConnectionTransmission<'_, '_, Co
                     continue;
                 }
 
-                s2n_quic_core::witness::record_sent(
-                    self.context.path_id.as_u8(),
-                    core::net::SocketAddr::from(local_address),
-                    core::net::SocketAddr::from(remote_address),
-                    self.context.path().peer_connection_id.as_bytes(),
-                    encoder.len(),
-                );
+                if self.context.path_manager.uses_witness() {
+                    s2n_quic_core::witness::record_sent(
+                        self.context.path_id.as_u8(),
+                        core::net::SocketAddr::from(local_address),
+                        core::net::SocketAddr::from(remote_address),
+                        self.context.path().peer_connection_id.as_bytes(),
+                        encoder.len(),
+                    );
+                } else {
+                    s2n_quic_core::witness::discard_stream_mark();
+                }
 
                 encoder.len()
             };

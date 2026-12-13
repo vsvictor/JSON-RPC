@@ -43,6 +43,8 @@ pub struct EarlyData {
     client_hold: bool,
     hold_released: bool,
     confirmed: bool,
+    /// The peer refused 0-RTT. The queued document is written again on 1-RTT.
+    rejected: bool,
     confirm_waker: Option<Waker>,
     inbound_waker: Option<Waker>,
 }
@@ -64,6 +66,7 @@ impl Default for EarlyData {
             client_hold: false,
             hold_released: false,
             confirmed: false,
+            rejected: false,
             confirm_waker: None,
             inbound_waker: None,
         }
@@ -211,6 +214,16 @@ impl EarlyData {
         if let Some(waker) = self.confirm_waker.take() {
             waker.wake();
         }
+    }
+
+    /// The handshake finished and the peer did not accept early data.
+    pub fn reject(&mut self) {
+        self.rejected = true;
+        self.confirm();
+    }
+
+    pub fn was_rejected(&self) -> bool {
+        self.rejected
     }
 }
 

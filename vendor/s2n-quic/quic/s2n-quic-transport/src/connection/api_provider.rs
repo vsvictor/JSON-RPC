@@ -64,6 +64,8 @@ pub(crate) trait ConnectionApiProvider: Sync + Send {
 
     fn quic_version(&self) -> u32;
 
+    fn peer_offered_path_id(&self) -> bool;
+
     fn ping(&self) -> Result<(), connection::Error>;
 
     fn keep_alive(&self, enabled: bool) -> Result<(), connection::Error>;

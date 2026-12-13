@@ -7,6 +7,7 @@
 //! while a test has armed observation, and never across an `.await`.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -120,11 +121,85 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 
 std::thread_local! {
-    static STREAM_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STREAM_FRAME: Cell<bool> = const { Cell::new(false) };
     /// One-shot server version list. `true` offers version 2. `take` restores `true`.
-    static SERVER_OFFERS_V2: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static SERVER_OFFERS_V2: Cell<bool> = const { Cell::new(true) };
     /// One-shot ACK frequency. `true` advertises `min_ack_delay`. `take` restores `false`.
-    static ACK_FREQUENCY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACK_FREQUENCY: Cell<bool> = const { Cell::new(false) };
+    /// One-shot server `initial_max_path_id`. `true` sends parameter `0x3e`. `take` restores `true`.
+    static SERVER_MULTIPATH: Cell<bool> = const { Cell::new(true) };
+    /// The endpoint constructed on this thread copies path-test controls.
+    static ENGAGED: Cell<bool> = const { Cell::new(false) };
+    /// Receive on this thread may append to the shared datagram log.
+    static RECORD_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+static ISOLATE_HELD: Mutex<bool> = Mutex::new(false);
+static ISOLATE_CV: Condvar = Condvar::new();
+
+/// Holds the process-wide path witness for one test.
+///
+/// The guard is `Send`, so an async test can keep it across `.await`.
+/// A second test waits in [`isolate`] until this guard drops. The mutex
+/// itself is taken only while entering and leaving.
+pub struct Isolate;
+
+impl Isolate {
+    fn enter() -> Self {
+        let mut held = ISOLATE_HELD.lock().expect("isolate");
+        while *held {
+            held = ISOLATE_CV.wait(held).expect("isolate wait");
+        }
+        *held = true;
+        Self
+    }
+}
+
+impl Drop for Isolate {
+    fn drop(&mut self) {
+        let mut held = ISOLATE_HELD.lock().expect("isolate");
+        *held = false;
+        drop(held);
+        ISOLATE_CV.notify_one();
+    }
+}
+
+/// One path test at a time owns the shared status, clock, and hold.
+pub fn isolate() -> Isolate {
+    Isolate::enter()
+}
+
+/// Endpoints created on this thread while `on` is set copy the path-test controls.
+pub fn engage(on: bool) {
+    ENGAGED.with(|cell| cell.set(on));
+}
+
+pub fn engaged() -> bool {
+    ENGAGED.with(|cell| cell.get())
+}
+
+/// Marks receive on this thread as belonging to a path-test endpoint.
+pub fn set_record_scope(on: bool) {
+    RECORD_SCOPE.with(|cell| cell.set(on));
+}
+
+fn record_scope() -> bool {
+    RECORD_SCOPE.with(|cell| cell.get())
+}
+
+/// The next server endpoint on this thread sends `initial_max_path_id` when `on` is set.
+///
+/// `take_server_multipath` reads the flag once and restores the typical `true`.
+pub fn set_server_multipath(on: bool) {
+    SERVER_MULTIPATH.with(|cell| cell.set(on));
+}
+
+pub fn take_server_multipath() -> bool {
+    SERVER_MULTIPATH.with(|cell| {
+        let on = cell.get();
+        cell.set(true);
+        on
+    })
 }
 
 pub fn reset() {
@@ -155,6 +230,7 @@ pub fn reset() {
     STREAM_FRAME.with(|cell| cell.set(false));
     SERVER_OFFERS_V2.with(|cell| cell.set(true));
     ACK_FREQUENCY.with(|cell| cell.set(false));
+    SERVER_MULTIPATH.with(|cell| cell.set(true));
 }
 
 /// The next server endpoint on this thread offers `0x6b3343cf` when `on` is set.
@@ -332,6 +408,11 @@ fn take_stream_frame() -> bool {
     STREAM_FRAME.with(|cell| cell.replace(false))
 }
 
+/// Drops a stream mark that belongs to a connection outside the path test.
+pub fn discard_stream_mark() {
+    STREAM_FRAME.with(|cell| cell.set(false));
+}
+
 pub fn record_sent(path_id: u8, local: SocketAddr, remote: SocketAddr, dcid: &[u8], len: usize) {
     if !RECORD.load(Ordering::Relaxed) {
         return;
@@ -398,7 +479,7 @@ pub fn sent() -> Vec<Sent> {
 }
 
 pub fn record_received(remote: SocketAddr, payload: &[u8]) {
-    if !RECORD.load(Ordering::Relaxed) {
+    if !RECORD.load(Ordering::Relaxed) || !record_scope() {
         return;
     }
     let n = payload.len().min(64);

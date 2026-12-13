@@ -1267,6 +1267,26 @@ impl VersionInformation {
     pub fn chosen(self) -> u32 {
         self.chosen
     }
+
+    /// `chosen` stays the first-flight version. `offers_v2` selects the available list.
+    pub fn offer_list(chosen: u32, offers_v2: bool) -> Self {
+        if offers_v2 {
+            Self::offer(chosen)
+        } else {
+            Self {
+                chosen,
+                available: [0x0000_0001, 0],
+                count: 1,
+            }
+        }
+    }
+
+    pub fn offers(self, version: u32) -> bool {
+        self.available
+            .iter()
+            .take(self.count as usize)
+            .any(|offered| *offered == version)
+    }
 }
 
 impl TransportParameter for VersionInformation {

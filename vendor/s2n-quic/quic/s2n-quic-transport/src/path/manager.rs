@@ -89,6 +89,8 @@ pub struct Manager<Config: endpoint::Config> {
     local_ack_frequency: bool,
     peer_min_ack_delay: Option<u64>,
     ack_frequency_pending: bool,
+    /// This connection reads path-test controls.
+    witness: bool,
     /// Congestion controller as it was before any packet was sent.
     /// A newly opened path clones this instead of path 0's in-flight bytes.
     initial_controller:
@@ -97,13 +99,14 @@ pub struct Manager<Config: endpoint::Config> {
 
 impl<Config: endpoint::Config> Manager<Config> {
     pub fn new(initial_path: Path<Config>, peer_id_registry: PeerIdRegistry) -> Self {
-        Self::with_ack_frequency(initial_path, peer_id_registry, false)
+        Self::with_ack_frequency(initial_path, peer_id_registry, false, false)
     }
 
     pub fn with_ack_frequency(
         initial_path: Path<Config>,
         peer_id_registry: PeerIdRegistry,
         ack_frequency: bool,
+        witness: bool,
     ) -> Self {
         let initial_controller = initial_path.congestion_controller.clone();
         let mut manager = Manager {
@@ -128,6 +131,7 @@ impl<Config: endpoint::Config> Manager<Config> {
             local_ack_frequency: ack_frequency,
             peer_min_ack_delay: None,
             ack_frequency_pending: false,
+            witness,
             initial_controller,
         };
         manager.paths[0].activated = true;
@@ -729,15 +733,24 @@ impl<Config: endpoint::Config> Manager<Config> {
             return;
         };
         let sample = now.saturating_duration_since(sent);
-        if s2n_quic_core::witness::defer_extra_sample() {
+        if self.witness && s2n_quic_core::witness::defer_extra_sample() {
             self.pending_extra_rtt = Some(sample);
             return;
         }
         self.apply_extra_sample(sample, now);
     }
 
+    /// `true` when the peer sent `initial_max_path_id` (`0x3e`).
+    pub fn peer_offered_path_id(&self) -> bool {
+        self.peer_max_path_id > 0
+    }
+
+    pub fn uses_witness(&self) -> bool {
+        self.witness
+    }
+
     pub fn publish_witness(&self) {
-        if !Config::ENDPOINT_TYPE.is_client() {
+        if !self.witness || !Config::ENDPOINT_TYPE.is_client() {
             return;
         }
         let active = &self.paths[self.active as usize];
@@ -787,7 +800,7 @@ impl<Config: endpoint::Config> Manager<Config> {
     /// A test may pin path 0's latest RTT. Production leaves the pin unset,
     /// so a newer sample still replaces `latest_rtt`.
     fn apply_path0_pin(&mut self, now: Timestamp) {
-        if !Config::ENDPOINT_TYPE.is_client() {
+        if !self.witness || !Config::ENDPOINT_TYPE.is_client() {
             return;
         }
         let Some(micros) = s2n_quic_core::witness::pin_path0_rtt_us() else {
@@ -807,6 +820,16 @@ impl<Config: endpoint::Config> Manager<Config> {
             return;
         }
         let local = core::net::SocketAddr::from(self.active_path().local_address());
+        if !self.witness {
+            let known = !local.ip().is_unspecified();
+            self.local_known = known;
+            if !known {
+                return;
+            }
+            self.scanned = true;
+            self.chosen = s2n_quic_core::witness::second_from(local.ip());
+            return;
+        }
         let known = !s2n_quic_core::witness::withhold_local() && !local.ip().is_unspecified();
         self.local_known = known;
         if !known {
@@ -832,7 +855,7 @@ impl<Config: endpoint::Config> Manager<Config> {
     }
 
     fn consume_abandon(&mut self) {
-        if self.extra_abandoned || !s2n_quic_core::witness::abandon_requested() {
+        if !self.witness || self.extra_abandoned || !s2n_quic_core::witness::abandon_requested() {
             return;
         }
         self.extra_abandoned = true;
@@ -843,7 +866,7 @@ impl<Config: endpoint::Config> Manager<Config> {
     }
 
     fn apply_pending_sample(&mut self, now: Timestamp) {
-        if s2n_quic_core::witness::defer_extra_sample() {
+        if self.witness && s2n_quic_core::witness::defer_extra_sample() {
             return;
         }
         if let Some(sample) = self.pending_extra_rtt.take() {

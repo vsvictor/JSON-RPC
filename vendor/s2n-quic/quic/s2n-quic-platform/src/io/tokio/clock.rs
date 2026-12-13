@@ -28,11 +28,7 @@ impl Clock {
 impl time::Clock for Clock {
     #[inline]
     fn get_time(&self) -> time::Timestamp {
-        let mut duration = self.0.elapsed();
-        #[cfg(feature = "std")]
-        {
-            duration += s2n_quic_core::witness::clock_offset();
-        }
+        let duration = self.0.elapsed();
         unsafe {
             // Safety: time duration is only derived from a single `Instant`
             time::Timestamp::from_duration(duration)

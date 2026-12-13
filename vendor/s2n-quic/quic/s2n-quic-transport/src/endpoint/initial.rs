@@ -239,10 +239,13 @@ impl<Config: endpoint::Config> endpoint::Endpoint<Config> {
             transport_parameters.mtu_probing_complete_support = MtuProbingCompleteSupport::Enabled;
         }
 
-        if let Some(value) = InitialMaxPathId::new(1u64) {
-            transport_parameters.initial_max_path_id = value;
+        if self.multipath {
+            if let Some(value) = InitialMaxPathId::new(1u64) {
+                transport_parameters.initial_max_path_id = value;
+            }
         }
-        transport_parameters.version_information = VersionInformation::offer(wire_version);
+        transport_parameters.version_information =
+            VersionInformation::offer_list(wire_version, self.version_negotiator.offers_v2());
         if self.ack_frequency {
             transport_parameters.min_ack_delay = MinAckDelay::advertise();
         }
@@ -314,7 +317,7 @@ impl<Config: endpoint::Config> endpoint::Endpoint<Config> {
             .congestion_controller
             .new_congestion_controller(path_info);
 
-        let space_manager = PacketSpaceManager::new(
+        let mut space_manager = PacketSpaceManager::new(
             original_destination_connection_id,
             tls_session,
             initial_key,
@@ -322,6 +325,7 @@ impl<Config: endpoint::Config> endpoint::Endpoint<Config> {
             datagram.timestamp,
             &mut publisher,
         );
+        space_manager.note_offers_v2(self.version_negotiator.offers_v2());
 
         let connection_parameters = connection::Parameters {
             internal_connection_id,
@@ -351,6 +355,7 @@ impl<Config: endpoint::Config> endpoint::Endpoint<Config> {
             interceptor_endpoint: endpoint_context.packet_interceptor,
             connection_id_validator: endpoint_context.connection_id_format,
             ack_frequency: self.ack_frequency,
+            witness: self.witness,
         };
 
         let mut connection = <Config as endpoint::Config>::Connection::new(connection_parameters)?;

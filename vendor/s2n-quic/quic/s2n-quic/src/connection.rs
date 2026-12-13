@@ -54,10 +54,16 @@ impl Connection {
         Handle(self.0.clone())
     }
 
-    /// First-flight wire version. A compatible start that began on v1 stays v1.
+    /// Wire version in use. A version-2 handshake replaces the first flight.
     #[inline]
     pub fn quic_version(&self) -> u32 {
         self.0.quic_version()
+    }
+
+    /// `true` when the peer sent transport parameter `0x3e`.
+    #[inline]
+    pub fn peer_offered_path_id(&self) -> bool {
+        self.0.peer_offered_path_id()
     }
 
     /// Splits the connection into a  [`connection::Handle`](crate::connection::Handle) and

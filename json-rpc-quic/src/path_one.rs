@@ -21,6 +21,19 @@ mod tests {
         }
     }
 
+    struct EngageGuard;
+
+    impl Drop for EngageGuard {
+        fn drop(&mut self) {
+            path_witness::engage(false);
+        }
+    }
+
+    fn engage_endpoints() -> EngageGuard {
+        path_witness::engage(true);
+        EngageGuard
+    }
+
     fn certificate() -> (String, String) {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         (identity.cert.pem(), identity.key_pair.serialize_pem())
@@ -107,6 +120,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn short_document_stays_on_path_0_when_path_1_rtt_is_smaller() {
+        let _isolate = path_witness::isolate();
         let _release = ReleaseHold;
         let _ = std::fs::write("/tmp/path-progress.txt", "");
         let path0_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("path 0 socket");
@@ -136,6 +150,7 @@ mod tests {
         path_witness::set_caller(Some(SocketAddr::new(path1_addr.ip(), 0)));
 
         let (cert_pem, key_pem) = certificate();
+        let guard = engage_endpoints();
         let mut server = s2n_quic::Server::builder()
             .with_tls((cert_pem.as_str(), key_pem.as_str()))
             .expect("server tls")
@@ -158,6 +173,7 @@ mod tests {
             .expect("client socket")
             .start()
             .expect("client");
+        drop(guard);
         let mut connection = tokio::time::timeout(
             Duration::from_secs(3),
             client.connect(s2n_quic::client::Connect::new(server_addr).with_server_name("localhost")),
@@ -309,6 +325,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn validated_paths_share_one_document_by_capacity() {
+        let _isolate = path_witness::isolate();
         let _release = ReleaseHold;
         let _ = std::fs::write("/tmp/path-progress.txt", "");
         let path0_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("path 0 socket");
@@ -338,6 +355,7 @@ mod tests {
         path_witness::set_caller(Some(SocketAddr::new(path1_addr.ip(), 0)));
 
         let (cert_pem, key_pem) = certificate();
+        let guard = engage_endpoints();
         let mut server = s2n_quic::Server::builder()
             .with_tls((cert_pem.as_str(), key_pem.as_str()))
             .expect("server tls")
@@ -360,6 +378,7 @@ mod tests {
             .expect("client socket")
             .start()
             .expect("client");
+        drop(guard);
         let mut connection = tokio::time::timeout(
             Duration::from_secs(3),
             client.connect(s2n_quic::client::Connect::new(server_addr).with_server_name("localhost")),

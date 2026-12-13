@@ -15,7 +15,7 @@ use json_rpc::{
 };
 use json_rpc_iot::{
     AMQP_NOT_LINKED, AmqpClientTransport, AmqpConfig, MQTT_NOT_LINKED, MqttClientTransport,
-    MqttConfig, WebSocketAmqpClientTransport, WebSocketMqttClientTransport,
+    MqttConfig, WebSocketAmqpClientTransport, WebSocketMqttClientTransport, serve_amqp, serve_mqtt,
 };
 use json_rpc_quic::{H3_ALPN, QUIC_ALPN, QuicClientTransport, QuicProfile, WS_QUIC_ALPN};
 use json_rpc_tcp::{
@@ -402,6 +402,15 @@ async fn mqtt() {
         broker_url: url,
         ..MqttConfig::default()
     };
+    let running = match serve_mqtt(config.clone(), Arc::new(dialect_server())).await {
+        Ok(running) => running,
+        Err(error) if error.to_string() == MQTT_NOT_LINKED => {
+            skip("mqtt", MQTT_NOT_LINKED);
+            skip("ws-mqtt", MQTT_NOT_LINKED);
+            return;
+        }
+        Err(error) => panic!("mqtt: {error}"),
+    };
     match MqttClientTransport::connect_with_config(config.clone()).await {
         Ok(transport) => three_calls("mqtt", transport).await,
         Err(error) if error.to_string() == MQTT_NOT_LINKED => skip("mqtt", MQTT_NOT_LINKED),
@@ -412,6 +421,7 @@ async fn mqtt() {
         Err(error) if error.to_string() == MQTT_NOT_LINKED => skip("ws-mqtt", MQTT_NOT_LINKED),
         Err(error) => panic!("ws-mqtt: {error}"),
     }
+    drop(running);
 }
 
 async fn amqp() {
@@ -424,6 +434,15 @@ async fn amqp() {
         broker_url: url,
         ..AmqpConfig::default()
     };
+    let running = match serve_amqp(config.clone(), Arc::new(dialect_server())).await {
+        Ok(running) => running,
+        Err(error) if error.to_string() == AMQP_NOT_LINKED => {
+            skip("amqp", AMQP_NOT_LINKED);
+            skip("ws-amqp", AMQP_NOT_LINKED);
+            return;
+        }
+        Err(error) => panic!("amqp: {error}"),
+    };
     match AmqpClientTransport::connect_with_config(config.clone()).await {
         Ok(transport) => three_calls("amqp", transport).await,
         Err(error) if error.to_string() == AMQP_NOT_LINKED => skip("amqp", AMQP_NOT_LINKED),
@@ -434,6 +453,7 @@ async fn amqp() {
         Err(error) if error.to_string() == AMQP_NOT_LINKED => skip("ws-amqp", AMQP_NOT_LINKED),
         Err(error) => panic!("ws-amqp: {error}"),
     }
+    drop(running);
 }
 
 fn loopback() -> SocketAddr {

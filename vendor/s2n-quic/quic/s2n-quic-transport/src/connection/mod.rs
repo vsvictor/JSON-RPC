@@ -96,4 +96,6 @@ pub struct Parameters<'a, Cfg: endpoint::Config> {
     pub connection_id_validator: &'a Cfg::ConnectionIdFormat,
     /// `true` advertises `min_ack_delay` and may send one `ACK_FREQUENCY` frame.
     pub ack_frequency: bool,
+    /// This connection belongs to a path test and may read the shared witness.
+    pub witness: bool,
 }

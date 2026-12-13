@@ -85,6 +85,10 @@ pub struct PacketSpaceManager<Config: endpoint::Config> {
     handshake_status: HandshakeStatus,
     /// Server Name Indication
     pub server_name: Option<ServerName>,
+    /// Local endpoint offered `0x6b3343cf` in `version_information`.
+    offers_v2: bool,
+    /// Set to `0x6b3343cf` after a compatible handshake that both sides can use.
+    negotiated_version: u32,
     //= https://www.rfc-editor.org/rfc/rfc9000#section-7
     //# Endpoints MUST explicitly negotiate an application protocol.
 
@@ -156,7 +160,17 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
             handshake_status: HandshakeStatus::default(),
             server_name: None,
             application_protocol: Bytes::new(),
+            offers_v2: false,
+            negotiated_version: 0,
         }
+    }
+
+    pub fn note_offers_v2(&mut self, offers_v2: bool) {
+        self.offers_v2 = offers_v2;
+    }
+
+    pub fn negotiated_version(&self) -> u32 {
+        self.negotiated_version
     }
 
     packet_space_api!(InitialSpace<Config>, initial, initial_mut);
@@ -318,6 +332,8 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
                 dc,
                 limits_endpoint,
                 random_generator,
+                offers_v2: self.offers_v2,
+                negotiated_version: &mut self.negotiated_version,
             };
 
             match session_info.session.poll(&mut context)? {
@@ -371,6 +387,8 @@ impl<Config: endpoint::Config> PacketSpaceManager<Config> {
                 dc,
                 limits_endpoint,
                 random_generator,
+                offers_v2: self.offers_v2,
+                negotiated_version: &mut self.negotiated_version,
             };
 
             session_info

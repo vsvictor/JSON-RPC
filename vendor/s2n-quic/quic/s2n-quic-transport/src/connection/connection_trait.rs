@@ -236,6 +236,14 @@ pub trait ConnectionTrait: 'static + Send + Sized {
     /// Returns the QUIC version selected for the current connection
     fn quic_version(&self) -> u32;
 
+    /// `true` when the peer sent transport parameter `0x3e`.
+    fn peer_offered_path_id(&self) -> bool;
+
+    /// Long-header packets of the first flight and of the negotiated version.
+    fn accepts_packet_version(&self, version: u32) -> bool {
+        version == self.quic_version()
+    }
+
     /// Handles reception of a single QUIC packet
     fn handle_packet(
         &mut self,
@@ -270,7 +278,7 @@ pub trait ConnectionTrait: 'static + Send + Sized {
         //# If a client receives a packet that uses a different version than it
         //# initially selected, it MUST discard that packet.
         if let Some(version) = packet.version() {
-            if version != self.quic_version() {
+            if !self.accepts_packet_version(version) {
                 emit_drop_reason!(|path| event::builder::PacketDropReason::VersionMismatch {
                     version,
                     path: path_event!(path, path_id),

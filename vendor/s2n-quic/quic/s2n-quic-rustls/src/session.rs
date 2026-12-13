@@ -225,6 +225,11 @@ impl Session {
             // the handshake is complete!
             if !self.emitted_handshake_complete {
                 self.rx_phase.transition();
+                if let Connection::Client(client) = &self.connection {
+                    if self.emitted_zero_rtt_keys && !client.is_early_data_accepted() {
+                        context.on_early_data_rejected()?;
+                    }
+                }
                 context.on_handshake_complete()?;
                 context.on_tls_exporter_ready(self)?;
             }

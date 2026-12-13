@@ -134,6 +134,11 @@ pub trait Endpoint: 'static + Send + Sized {
 
     /// Returns the endpoint's event subscriber
     fn subscriber(&mut self) -> &mut Self::Subscriber;
+
+    /// This endpoint was built while a path test held the witness.
+    fn uses_witness(&self) -> bool {
+        false
+    }
 }
 
 /// A future which polls an endpoint for application-space wakeups

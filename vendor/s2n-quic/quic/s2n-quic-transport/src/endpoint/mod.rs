@@ -96,6 +96,10 @@ pub struct Endpoint<Cfg: Config> {
     close_packet_buffer: packet_buffer::Buffer,
     /// Taken once from the calling thread at `start`. Typical value is `false`.
     ack_frequency: bool,
+    /// Taken once from the calling thread at `start`. Typical value sends `0x3e`.
+    multipath: bool,
+    /// Copied from the calling thread when a path test is engaged.
+    witness: bool,
 }
 
 impl<Cfg: Config> s2n_quic_core::endpoint::Endpoint for Endpoint<Cfg> {
@@ -288,6 +292,10 @@ impl<Cfg: Config> s2n_quic_core::endpoint::Endpoint for Endpoint<Cfg> {
     fn subscriber(&mut self) -> &mut Self::Subscriber {
         self.config.context().event_subscriber
     }
+
+    fn uses_witness(&self) -> bool {
+        self.witness
+    }
 }
 
 impl<Cfg: Config> Endpoint<Cfg> {
@@ -321,6 +329,8 @@ impl<Cfg: Config> Endpoint<Cfg> {
             ConnectionIdMapper::new(config.context().random_generator, Cfg::ENDPOINT_TYPE);
 
         let ack_frequency = s2n_quic_core::witness::take_ack_frequency();
+        let multipath = s2n_quic_core::witness::take_server_multipath();
+        let witness = s2n_quic_core::witness::engaged();
         let endpoint = Self {
             config,
             connections: ConnectionContainer::new(acceptor_sender, connector_receiver),
@@ -338,6 +348,8 @@ impl<Cfg: Config> Endpoint<Cfg> {
             ),
             close_packet_buffer: Default::default(),
             ack_frequency,
+            multipath,
+            witness,
         };
 
         (endpoint, handle)
@@ -1286,7 +1298,8 @@ impl<Cfg: Config> Endpoint<Cfg> {
         }
 
         if send_version_information {
-            transport_parameters.version_information = VersionInformation::offer(quic_version);
+            transport_parameters.version_information =
+                VersionInformation::offer_list(quic_version, offers_v2);
         }
         if let Some(path_id) = initial_max_path_id {
             if let Some(value) = InitialMaxPathId::new(path_id) {
@@ -1318,7 +1331,7 @@ impl<Cfg: Config> Endpoint<Cfg> {
                 hostname.expect("application should provide a valid server name"),
                 quic_version,
             );
-        let space_manager = PacketSpaceManager::new(
+        let mut space_manager = PacketSpaceManager::new(
             original_destination_connection_id,
             tls_session,
             initial_key,
@@ -1326,6 +1339,7 @@ impl<Cfg: Config> Endpoint<Cfg> {
             timestamp,
             &mut publisher,
         );
+        space_manager.note_offers_v2(offers_v2);
 
         let wakeup_handle = self
             .wakeup_queue
@@ -1361,6 +1375,7 @@ impl<Cfg: Config> Endpoint<Cfg> {
             interceptor_endpoint: endpoint_context.packet_interceptor,
             connection_id_validator: endpoint_context.connection_id_format,
             ack_frequency: self.ack_frequency,
+            witness: self.witness,
         };
         let connection = <Cfg as crate::endpoint::Config>::Connection::new(connection_parameters)?;
         self.connections

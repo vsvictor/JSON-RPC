@@ -178,6 +178,8 @@ pub struct ConnectionImpl<Config: endpoint::Config> {
     accept_state: AcceptState,
     /// The current state of the connection
     state: ConnectionState,
+    /// Long-header version of the first flight. Compatible negotiation keeps it.
+    flight_version: u32,
     /// Manage the paths that the connection could use
     path_manager: path::Manager<Config>,
     /// The limits applied to the current connection
@@ -275,7 +277,7 @@ macro_rules! transmission_context {
             .ecn($transmission_mode, $timestamp);
 
         ConnectionTransmissionContext {
-            quic_version: $self.event_context.quic_version,
+            quic_version: $self.flight_version,
             timestamp: $timestamp,
             path_id: $path_id,
             path_manager: &mut $self.path_manager,
@@ -519,7 +521,21 @@ impl<Config: endpoint::Config> ConnectionImpl<Config> {
         if self.space_manager.is_handshake_confirmed() {
             self.space_manager.early.confirm();
         }
+        self.sync_negotiated_version();
         Ok(())
+    }
+
+    /// A compatible first flight stays on version 1 until the handshake is
+    /// complete and both peers offered `0x6b3343cf`. Zero means the peer list
+    /// has not been adopted yet. Long headers keep [`Self::flight_version`].
+    fn sync_negotiated_version(&mut self) {
+        if !self.space_manager.is_handshake_complete() {
+            return;
+        }
+        let negotiated = self.space_manager.negotiated_version();
+        if negotiated != 0 {
+            self.event_context.quic_version = negotiated;
+        }
     }
 
     /// Inject one received 0-RTT STREAM into the application space, once.
@@ -669,7 +685,7 @@ impl<Config: endpoint::Config> ConnectionImpl<Config> {
             if queue
                 .push(ConnectionTransmission {
                     context: ConnectionTransmissionContext {
-                        quic_version: self.event_context.quic_version,
+                        quic_version: self.flight_version,
                         timestamp,
                         path_id,
                         path_manager,
@@ -822,6 +838,7 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
             initial_path,
             parameters.peer_id_registry,
             parameters.ack_frequency,
+            parameters.witness,
         );
 
         let mut publisher =
@@ -859,6 +876,7 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
             timers: Default::default(),
             accept_state: AcceptState::Handshaking,
             state: ConnectionState::Handshaking,
+            flight_version: parameters.quic_version,
             path_manager,
             limits: parameters.limits,
             error: Ok(()),
@@ -929,9 +947,20 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
         self.event_context.internal_connection_id
     }
 
-    /// Returns the QUIC version selected for the current connection
+    /// Returns the QUIC version selected for the current connection.
+    ///
+    /// A version-2 handshake replaces the first-flight version.
     fn quic_version(&self) -> u32 {
         self.event_context.quic_version
+    }
+
+    /// `true` when the peer sent transport parameter `0x3e`.
+    fn peer_offered_path_id(&self) -> bool {
+        self.path_manager.peer_offered_path_id()
+    }
+
+    fn accepts_packet_version(&self, version: u32) -> bool {
+        version == self.flight_version || version == self.quic_version()
     }
 
     /// Initiates closing the connection as described in
@@ -2032,6 +2061,7 @@ impl<Config: endpoint::Config> connection::Trait for ConnectionImpl<Config> {
                     random_generator,
                 )?;
             }
+            self.sync_negotiated_version();
             // notify the connection a packet was processed
             self.on_processed_packet(&processed_packet, subscriber)?;
             // HANDSHAKE_DONE confirms the client's early data. The server

@@ -68,6 +68,10 @@ impl<Config: endpoint::Config> Negotiator<Config> {
         &self.versions[..usize::from(self.version_len)]
     }
 
+    pub fn offers_v2(&self) -> bool {
+        self.offered().contains(&0x6b33_43cf)
+    }
+
     fn supports<Pub: event::EndpointPublisher>(
         &self,
         packet_version: u32,

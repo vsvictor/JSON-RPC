@@ -423,7 +423,16 @@ async fn unary_exchange(
 enum WriteFail {
     Rejected,
     Cancelled,
+    /// Stream 0 was already finished by the 0-RTT flight. The next open is 1-RTT.
+    ClosedEarly,
     Other(TransportError),
+}
+
+enum Written {
+    /// Queued on the 0-RTT buffer. Rejection writes the same bytes once more.
+    Early(SendStream, RecvStream),
+    /// Written on a 1-RTT stream. A rejected 0-RTT flight does not write again.
+    Live(SendStream, RecvStream),
 }
 
 async fn open_documented_stream(
@@ -434,28 +443,34 @@ async fn open_documented_stream(
 ) -> Result<(SendStream, RecvStream), TransportError> {
     if early.already_rejected().await || !crate::profile::early_document_allowed(message) {
         let _ = early.rejected_after_write().await;
-        return write_bi(connection, message, cancel)
-            .await
-            .map_err(fail_into_transport);
+        return take_streams(write_bi(connection, message, cancel).await);
     }
     match write_bi(connection, message, cancel).await {
-        Ok(streams) => {
+        Ok(Written::Live(send, recv)) => {
+            let _ = early.rejected_after_write().await;
+            Ok((send, recv))
+        }
+        Ok(Written::Early(send, recv)) => {
             if early.rejected_after_write().await {
-                write_bi(connection, message, None)
-                    .await
-                    .map_err(fail_into_transport)
+                take_streams(write_bi(connection, message, None).await)
             } else {
-                Ok(streams)
+                Ok((send, recv))
             }
         }
         Err(WriteFail::Rejected) => {
             let _ = early.rejected_after_write().await;
-            write_bi(connection, message, None)
-                .await
-                .map_err(fail_into_transport)
+            take_streams(write_bi(connection, message, None).await)
         }
-        Err(WriteFail::Cancelled) => Err(TransportError::new("QUIC request cancelled")),
-        Err(WriteFail::Other(error)) => Err(error),
+        Err(error) => Err(fail_into_transport(error)),
+    }
+}
+
+fn take_streams(
+    result: Result<Written, WriteFail>,
+) -> Result<(SendStream, RecvStream), TransportError> {
+    match result {
+        Ok(Written::Early(send, recv) | Written::Live(send, recv)) => Ok((send, recv)),
+        Err(error) => Err(fail_into_transport(error)),
     }
 }
 
@@ -464,6 +479,9 @@ fn fail_into_transport(error: WriteFail) -> TransportError {
         WriteFail::Other(error) => error,
         WriteFail::Rejected => TransportError::new("QUIC early data was rejected"),
         WriteFail::Cancelled => TransportError::new("QUIC request cancelled"),
+        WriteFail::ClosedEarly => TransportError::new(
+            "A send attempt had been performed on a Stream after it was closed",
+        ),
     }
 }
 
@@ -471,15 +489,28 @@ async fn write_bi(
     connection: &Connection,
     message: &[u8],
     cancel: Option<&CancellationToken>,
-) -> Result<(SendStream, RecvStream), WriteFail> {
+) -> Result<Written, WriteFail> {
+    match write_one(connection, message, cancel).await {
+        Err(WriteFail::ClosedEarly) => write_one(connection, message, cancel).await,
+        other => other,
+    }
+}
+
+async fn write_one(
+    connection: &Connection,
+    message: &[u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<Written, WriteFail> {
     let (mut send, recv) = connection
         .open_bi()
         .await
         .map_err(|error| WriteFail::Other(failed(error)))?;
+    let early = send.is_early_buffer();
     let write = async {
         if let Err(error) = send.write_all(message).await {
             return Err(match error {
                 WriteError::ZeroRttRejected => WriteFail::Rejected,
+                other if !early && send_after_finish(&other) => WriteFail::ClosedEarly,
                 other => WriteFail::Other(failed(other)),
             });
         }
@@ -498,7 +529,17 @@ async fn write_bi(
     } else {
         write.await
     };
-    finished.map(|()| (send, recv))
+    finished.map(|()| {
+        if early {
+            Written::Early(send, recv)
+        } else {
+            Written::Live(send, recv)
+        }
+    })
+}
+
+fn send_after_finish(error: &WriteError) -> bool {
+    matches!(error, WriteError::Closed(message) if message.contains("after it was closed"))
 }
 
 async fn finish_or_cancel(mut send: SendStream, cancel: CancellationToken) {

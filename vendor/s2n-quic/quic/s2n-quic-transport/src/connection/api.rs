@@ -197,10 +197,16 @@ impl Connection {
         self.api.id()
     }
 
-    /// First-flight wire version stored on the connection.
+    /// Wire version in use. A version-2 handshake replaces the first flight.
     #[inline]
     pub fn quic_version(&self) -> u32 {
         self.api.quic_version()
+    }
+
+    /// `true` when the peer sent transport parameter `0x3e`.
+    #[inline]
+    pub fn peer_offered_path_id(&self) -> bool {
+        self.api.peer_offered_path_id()
     }
 
     #[inline]

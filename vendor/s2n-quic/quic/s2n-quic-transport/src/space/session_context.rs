@@ -87,6 +87,8 @@ pub struct SessionContext<'a, Config: endpoint::Config, Pub: event::ConnectionPu
     pub limits_endpoint: &'a mut Config::ConnectionLimits,
     pub tls_context: &'a mut Option<Box<dyn Any + Send>>,
     pub random_generator: &'a mut Config::RandomGenerator,
+    pub offers_v2: bool,
+    pub negotiated_version: &'a mut u32,
 }
 
 impl<Config: endpoint::Config, Pub: event::ConnectionPublisher> SessionContext<'_, Config, Pub> {
@@ -210,6 +212,7 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher> SessionContext<'
             self.path_manager
                 .note_peer_min_ack_delay(peer_parameters.min_ack_delay.micros());
         }
+        self.adopt_peer_version(peer_parameters.version_information);
 
         let initial_flow_control_limits = peer_parameters.flow_control_limits();
         let active_connection_id_limit = peer_parameters.active_connection_id_limit;
@@ -284,6 +287,7 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher> SessionContext<'
             self.path_manager
                 .note_peer_min_ack_delay(peer_parameters.min_ack_delay.micros());
         }
+        self.adopt_peer_version(peer_parameters.version_information);
 
         let initial_flow_control_limits = peer_parameters.flow_control_limits();
         let active_connection_id_limit = peer_parameters.active_connection_id_limit;
@@ -314,6 +318,17 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher> SessionContext<'
     //
     // When the endpoint is a Client, this is the randomly generated
     // initial_connection_id which is locally generated for the first Initial packet.
+    /// A compatible offer keeps the first flight on version 1.
+    /// When both sides list `0x6b3343cf`, the connection uses that version.
+    fn adopt_peer_version(
+        &mut self,
+        info: s2n_quic_core::transport::parameters::VersionInformation,
+    ) {
+        if self.offers_v2 && info.offers(0x6b33_43cf) {
+            *self.negotiated_version = 0x6b33_43cf;
+        }
+    }
+
     fn validate_initial_source_connection_id(
         &self,
         peer_value: &Option<InitialSourceConnectionId>,
@@ -648,6 +663,11 @@ impl<Config: endpoint::Config, Pub: event::ConnectionPublisher>
                 session: s2n_quic_core::event::TlsSession::new(session),
                 error: &*e,
             });
+        Ok(())
+    }
+
+    fn on_early_data_rejected(&mut self) -> Result<(), transport::Error> {
+        self.early.reject();
         Ok(())
     }
 

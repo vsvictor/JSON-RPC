@@ -287,6 +287,10 @@ impl connection::Trait for TestConnection {
         123
     }
 
+    fn peer_offered_path_id(&self) -> bool {
+        false
+    }
+
     fn poll_stream_request(
         &mut self,
         _stream_id: stream::StreamId,

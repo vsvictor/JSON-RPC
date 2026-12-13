@@ -336,7 +336,15 @@ impl Future for ZeroRttAccepted {
                 early.release_hold();
                 early.poll_confirmed(cx)
             }) {
-            Ok(Poll::Ready(())) => Poll::Ready(true),
+            Ok(Poll::Ready(())) => {
+                let rejected = this
+                    .handle
+                    .early_data_mut(|early: &mut s2n_quic::connection::EarlyData| {
+                        early.was_rejected()
+                    })
+                    .unwrap_or(false);
+                Poll::Ready(!rejected)
+            }
             Ok(Poll::Pending) => Poll::Pending,
             Err(_) => Poll::Ready(false),
         }
@@ -371,6 +379,7 @@ impl Connection {
             .early_data_mut(|early: &mut s2n_quic::connection::EarlyData| early.keys_ready())
             .unwrap_or(false);
         let version = connection.quic_version();
+        let peer_path = connection.peer_offered_path_id();
         let (handle, acceptor) = connection.split();
         Self {
             handle,
@@ -378,7 +387,7 @@ impl Connection {
             id: next_connection_id(),
             version,
             datagrams: profile.datagrams,
-            peer_path: profile.multipath,
+            peer_path,
             early,
             early_open: Arc::new(AtomicBool::new(false)),
             inbound_done: Arc::new(AtomicBool::new(false)),
@@ -712,6 +721,11 @@ impl SendStream {
             .send(payload)
             .await
             .map_err(|error| WriteError::Closed(error.to_string()))
+    }
+
+    /// `true` while these bytes are still the 0-RTT buffer, not a live stream.
+    pub(crate) fn is_early_buffer(&self) -> bool {
+        matches!(self.kind, SendKind::Buffer { .. })
     }
 
     pub fn finish(&mut self) -> Result<(), WriteError> {
@@ -1197,13 +1211,31 @@ mod tests {
         println!("witness peer close completed closed(); stop code 0x10c");
     }
 
+    struct EngageGuard;
+
+    impl Drop for EngageGuard {
+        fn drop(&mut self) {
+            s2n_quic::path_witness::engage(false);
+        }
+    }
+
+    fn engage_for(witness: bool) -> Option<EngageGuard> {
+        if witness {
+            s2n_quic::path_witness::engage(true);
+            Some(EngageGuard)
+        } else {
+            None
+        }
+    }
+
     async fn connected_pair(profile: QuicProfile) -> (super::Connection, super::Connection) {
-        connected_ends(&profile, &profile).await
+        connected_ends(&profile, &profile, false).await
     }
 
     async fn connected_ends(
         client_profile: &QuicProfile,
         server_profile: &QuicProfile,
+        witness: bool,
     ) -> (super::Connection, super::Connection) {
         let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
         let identity = quic_identity_from_pem(
@@ -1211,13 +1243,16 @@ mod tests {
             issued.key_pair.serialize_pem().as_bytes(),
         )
         .expect("identity");
-        let server = crate::identity::quic_endpoint_with_profile(
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            identity,
-            QUIC_ALPN,
-            server_profile,
-        )
-        .expect("server");
+        let server = {
+            let _guard = engage_for(witness);
+            crate::identity::quic_endpoint_with_profile(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                identity,
+                QUIC_ALPN,
+                server_profile,
+            )
+            .expect("server")
+        };
         let server_addr = server.clone();
         let address = tokio::task::spawn_blocking(move || server_addr.local_addr())
             .await
@@ -1227,7 +1262,10 @@ mod tests {
         trust
             .replace_roots(issued.cert.pem().as_bytes())
             .expect("roots");
-        let (client, _report) = trust.endpoint(QUIC_ALPN, client_profile).expect("client");
+        let (client, _report) = {
+            let _guard = engage_for(witness);
+            trust.endpoint(QUIC_ALPN, client_profile).expect("client")
+        };
         let accepted = tokio::spawn(async move {
             let incoming = tokio::time::timeout(Duration::from_secs(5), server.accept())
                 .await
@@ -1319,6 +1357,8 @@ mod tests {
         }
 
         assert!(!QuicProfile::default().ack_frequency);
+        let _isolate = s2n_quic::path_witness::isolate();
+        s2n_quic::path_witness::reset();
         s2n_quic::path_witness::record(true);
         s2n_quic::path_witness::clear_sent();
 
@@ -1326,7 +1366,7 @@ mod tests {
             ack_frequency: true,
             ..QuicProfile::default()
         };
-        let (connection, peer) = connected_ends(&on, &on).await;
+        let (connection, peer) = connected_ends(&on, &on, true).await;
         exchange(&connection, &peer).await;
         let sent = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1343,7 +1383,8 @@ mod tests {
         assert!(has(&sent, &FRAME));
 
         s2n_quic::path_witness::clear_sent();
-        let (connection, peer) = connected_pair(QuicProfile::default()).await;
+        let (connection, peer) =
+            connected_ends(&QuicProfile::default(), &QuicProfile::default(), true).await;
         exchange(&connection, &peer).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let typical = s2n_quic::path_witness::ack_frequency_wire();
@@ -1351,7 +1392,7 @@ mod tests {
         assert!(!has(&typical, &FRAME));
 
         s2n_quic::path_witness::clear_sent();
-        let (connection, peer) = connected_ends(&on, &QuicProfile::default()).await;
+        let (connection, peer) = connected_ends(&on, &QuicProfile::default(), true).await;
         exchange(&connection, &peer).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let peer_silent = s2n_quic::path_witness::ack_frequency_wire();

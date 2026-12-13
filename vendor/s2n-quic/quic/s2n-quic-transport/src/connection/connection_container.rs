@@ -324,6 +324,11 @@ impl<C: connection::Trait, L: connection::Lock<C>> ConnectionApiProvider for Con
             .unwrap_or(0)
     }
 
+    fn peer_offered_path_id(&self) -> bool {
+        self.api_read_call(|conn| Ok::<bool, connection::Error>(conn.peer_offered_path_id()))
+            .unwrap_or(false)
+    }
+
     fn ping(&self) -> Result<(), connection::Error> {
         self.api_write_call(|conn| conn.ping())
     }

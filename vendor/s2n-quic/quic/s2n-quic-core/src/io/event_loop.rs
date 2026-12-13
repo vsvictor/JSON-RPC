@@ -7,7 +7,10 @@ use crate::{
     inet::SocketAddress,
     io::{rx::Rx, tx::Tx},
     task::cooldown::Cooldown,
-    time::clock::{ClockWithTimer, Timer},
+    time::{
+        clock::{ClockWithTimer, Timer},
+        Clock, Timestamp,
+    },
 };
 use core::pin::Pin;
 
@@ -37,6 +40,7 @@ where
 {
     /// Starts running the endpoint event loop in an async task
     pub async fn start(self, local_addr: SocketAddress) {
+        let witness = self.endpoint.uses_witness();
         let Self {
             mut endpoint,
             clock,
@@ -45,6 +49,10 @@ where
             mut cooldown,
             mut stats,
         } = self;
+        let clock = WitnessClock {
+            inner: clock,
+            witness,
+        };
 
         /// Creates a event publisher with the endpoint's subscriber
         macro_rules! publisher {
@@ -126,19 +134,21 @@ where
 
             match rx_result {
                 Some(Ok(())) => {
-                    // A test hold delays the server's packet processing so an
-                    // RTT sample can include a clock offset. The wait yields
-                    // this task, so receive and the client transmit keep
-                    // running and the path-1 probe is recorded at recvmsg.
-                    // Production is one atomic load.
-                    #[cfg(feature = "std")]
-                    if E::ENDPOINT_TYPE.is_server() {
-                        core::future::poll_fn(crate::witness::poll_server_hold).await;
-                    }
                     // we received some packets. give them to the endpoint.
+                    // The scope is set only around this synchronous receive.
+                    #[cfg(feature = "std")]
+                    crate::witness::set_record_scope(witness);
                     rx.queue(|queue| {
                         endpoint.receive(queue, &clock);
                     });
+                    #[cfg(feature = "std")]
+                    crate::witness::set_record_scope(false);
+                    // The datagram is already recorded. Pausing here keeps the
+                    // response off the wire until the path test moves the clock.
+                    #[cfg(feature = "std")]
+                    if witness && E::ENDPOINT_TYPE.is_server() {
+                        core::future::poll_fn(crate::witness::poll_server_hold).await;
+                    }
                 }
                 Some(Err(error)) => {
                     // The RX provider has encountered an error. shut down the event loop
@@ -194,5 +204,34 @@ where
                 },
             );
         }
+    }
+}
+
+/// Adds the path-test clock offset only for an endpoint that opted in.
+struct WitnessClock<C> {
+    inner: C,
+    witness: bool,
+}
+
+impl<C: Clock> Clock for WitnessClock<C> {
+    #[inline]
+    fn get_time(&self) -> Timestamp {
+        let now = self.inner.get_time();
+        #[cfg(feature = "std")]
+        if self.witness {
+            return now + crate::witness::clock_offset();
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = self.witness;
+        now
+    }
+}
+
+impl<C: ClockWithTimer> ClockWithTimer for WitnessClock<C> {
+    type Timer = C::Timer;
+
+    #[inline]
+    fn timer(&self) -> Self::Timer {
+        self.inner.timer()
     }
 }

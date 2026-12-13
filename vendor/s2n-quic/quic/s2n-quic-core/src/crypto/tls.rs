@@ -284,6 +284,11 @@ pub trait Context<Crypto: crate::crypto::CryptoSuite> {
     //# peer's Finished message.
     fn on_handshake_complete(&mut self) -> Result<(), crate::transport::Error>;
 
+    /// The peer completed the handshake and refused 0-RTT.
+    fn on_early_data_rejected(&mut self) -> Result<(), crate::transport::Error> {
+        Ok(())
+    }
+
     /// Set TLS context and transfer from TLS provider to application layer.
     #[cfg(feature = "alloc")]
     fn on_tls_context(&mut self, _context: alloc::boxed::Box<dyn Any + Send>);

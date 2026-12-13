@@ -32,11 +32,7 @@ impl StdClock {
 
 impl Clock for StdClock {
     fn get_time(&self) -> Timestamp {
-        let mut duration = self.epoch.elapsed();
-        #[cfg(feature = "std")]
-        {
-            duration += crate::witness::clock_offset();
-        }
+        let duration = self.epoch.elapsed();
         unsafe { Timestamp::from_duration(duration) }
     }
 }
