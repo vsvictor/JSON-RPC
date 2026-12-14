@@ -33,11 +33,11 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/src/coap_udp.rs",
-        "f1b34acba8e01af26ba39f6be29ef3599c502c12ceb3181bf7b47434e6f2cbdf",
+        "ad9f026015358364c770ebc9465eba9ce2c76ddc83c9fd28a6b9813018ea548d",
     ),
     (
         "json-rpc-iot/src/coap_ws.rs",
-        "1424538bc808efba20c9f8403c76d20ddafb7dcee52cb476c0a66bc58f5599d1",
+        "882537c6826e0f6a6356340a29a2d45154b77057c8db8c95e02f6d5c449c00be",
     ),
     (
         "json-rpc-iot/src/broker_server.rs",

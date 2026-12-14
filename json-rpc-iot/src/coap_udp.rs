@@ -67,7 +67,7 @@ use crate::coap::{
     AssemblyKey, Block, BlockAssembly, CODE_CHANGED, CODE_CONTENT, CODE_EMPTY, CODE_POST,
     ECHO_MAX_LEN, ECHO_MIN_LEN, MAX_PACKET, OscoreOption, OscoreRequest, Packet, TYPE_ACK, TYPE_CON,
     TYPE_NON, TYPE_RST, WireOptions, assembly_key, class_e_plaintext, decode, decode_plaintext,
-    encode, encode_with, split_body,
+    encode, encode_with, set_response_size, size1_matches, split_body,
 };
 pub use crate::oscore::OscoreContext;
 use crate::wsu2::{self, Frame};
@@ -969,6 +969,8 @@ fn absorb(guard: &mut DemuxState, packet: Packet) -> Option<Packet> {
         content_format: packet.content_format,
         block1: None,
         block2: None,
+        size1: packet.size1,
+        size2: packet.size2,
         echo: None,
         request_tag: None,
         oscore: None,
@@ -1080,6 +1082,8 @@ fn empty_ping_reply(packet: &Packet) -> bool {
         && packet.content_format.is_none()
         && packet.block1.is_none()
         && packet.block2.is_none()
+        && packet.size1.is_none()
+        && packet.size2.is_none()
         && packet.echo.is_none()
         && packet.request_tag.is_none()
         && packet.oscore.is_none()
@@ -1764,6 +1768,9 @@ pub(crate) fn take_request(
         if packet.payload.len() > MAX_MESSAGE_BYTES {
             return RequestBody::Drop;
         }
+        if !size1_matches(packet.size1, packet.payload.len()) {
+            return RequestBody::Drop;
+        }
         return RequestBody::Ready(packet.payload.clone());
     };
     let key = assembly_key(&packet.token, &packet.request_tag);
@@ -1776,19 +1783,41 @@ pub(crate) fn take_request(
             inbox.remove(&old);
         }
     }
-    let joined = {
+    let step = {
         let assembly = inbox.entry(key.clone()).or_default();
         assembly.remember_tag(&packet.request_tag);
-        assembly.push(&block, packet.payload.clone())
+        assembly.note_size1(packet.size1);
+        if assembly.size1_conflicts() {
+            Assembled::Conflict
+        } else {
+            match assembly.push(&block, packet.payload.clone()) {
+                Some(body) if assembly.size1_accepts(body.len()) => Assembled::Ready(body),
+                Some(_) => Assembled::Conflict,
+                None => Assembled::Wait,
+            }
+        }
     };
-    let Some(joined) = joined else {
-        return RequestBody::Incomplete;
-    };
-    inbox.remove(&key);
-    if joined.len() > MAX_MESSAGE_BYTES {
-        return RequestBody::Drop;
+    match step {
+        Assembled::Wait => RequestBody::Incomplete,
+        Assembled::Conflict => {
+            inbox.remove(&key);
+            RequestBody::Drop
+        }
+        Assembled::Ready(body) => {
+            inbox.remove(&key);
+            if body.len() > MAX_MESSAGE_BYTES {
+                RequestBody::Drop
+            } else {
+                RequestBody::Ready(body)
+            }
+        }
     }
-    RequestBody::Ready(joined)
+}
+
+enum Assembled {
+    Wait,
+    Conflict,
+    Ready(Vec<u8>),
 }
 
 struct HeldPeer {
@@ -2028,6 +2057,7 @@ async fn send_notify(
         let mut options = document_options(document);
         options.observe = *observe_value;
         options.echo = echo_bytes.clone();
+        set_response_size(&mut options, &payload);
         let Ok(mut pieces) = split_body(token.len(), options, &payload, false) else {
             return NotifyStep::Stop;
         };
@@ -2329,6 +2359,7 @@ async fn send_frame(
         }
         return true;
     }
+    set_response_size(&mut options, &payload);
     let Ok(mut pieces) = split_body(token.len(), options.clone(), &payload, false) else {
         return false;
     };
@@ -2490,6 +2521,7 @@ where
             false,
         );
     }
+    set_response_size(&mut options, &payload);
     let mut pieces = split_body(packet.token.len(), options, &payload, false).ok()?;
     echo_on_first_frame_only(&mut pieces);
     let mut out = Vec::with_capacity(pieces.len());
@@ -2939,6 +2971,79 @@ mod tests {
         assert_eq!(reply.payload, negotiate);
         assert_eq!(hits.load(Ordering::Relaxed), 4);
         assert_eq!(exchange_lifetime(), Duration::from_secs(247));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn size1_matches_the_assembled_body_and_size2_is_the_response() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"echo","params":["payload"]}"#;
+        let length = u32::try_from(body.len()).unwrap();
+        let matched = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[0x01, 0x01],
+            &WireOptions {
+                size1: Some(length),
+                ..WireOptions::default()
+            },
+            body,
+        )
+        .unwrap();
+        let sent = decode(&matched).unwrap();
+        assert_eq!(sent.size1, Some(length));
+        assert!(sent.size2.is_none());
+        socket.send_to(&matched, server.local_addr()).await.unwrap();
+        let reply = recv_packet(&socket).await;
+        assert_eq!(reply.code, CODE_CONTENT);
+        assert_eq!(reply.payload, body);
+        assert_eq!(reply.size2, Some(length));
+        assert!(reply.size1.is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let mismatched = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            2,
+            &[0x02, 0x02],
+            &WireOptions {
+                size1: Some(length + 1),
+                ..WireOptions::default()
+            },
+            body,
+        )
+        .unwrap();
+        assert!(decode(&mismatched).is_ok());
+        socket
+            .send_to(&mismatched, server.local_addr())
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; MAX_PACKET];
+        let silent = timeout(Duration::from_millis(400), socket.recv_from(&mut buffer)).await;
+        assert!(silent.is_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let echo = encode(TYPE_CON, CODE_POST, 3, &[0x03, 0x03], body).unwrap();
+        let plain = decode(&echo).unwrap();
+        assert!(plain.size1.is_none());
+        assert!(plain.size2.is_none());
+        socket.send_to(&echo, server.local_addr()).await.unwrap();
+        let echoed = recv_packet(&socket).await;
+        assert_eq!(echoed.code, CODE_CONTENT);
+        assert_eq!(echoed.payload, body);
+        assert_eq!(echoed.size2, Some(u32::try_from(echoed.payload.len()).unwrap()));
+        assert!(echoed.size1.is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
         server.shutdown().await;
     }
 
@@ -5439,11 +5544,13 @@ mod tests {
         let raw = recv_bytes(&socket).await;
         assert_eq!(
             raw,
-            [0x61, 0x45, 0x00, 0x10, 0xab, 0xc1, 0x32, 0xff, b'{', b'}']
+            [0x61, 0x45, 0x00, 0x10, 0xab, 0xc1, 0x32, 0xd1, 0x03, 0x02, 0xff, b'{', b'}']
         );
         let today_packet = decode(&raw).unwrap();
         assert!(today_packet.oscore.is_none());
         assert_eq!(today_packet.payload, b"{}");
+        assert_eq!(today_packet.size2, Some(2));
+        assert!(today_packet.size1.is_none());
         assert_eq!(plain_hits.load(Ordering::Relaxed), 1);
 
         let option9 = oscore_con(
@@ -5525,6 +5632,8 @@ mod tests {
         assert_eq!(ws_reply.code, CODE_CONTENT);
         assert!(ws_reply.oscore.is_none());
         assert_eq!(ws_reply.payload, b"{}");
+        assert_eq!(ws_reply.size2, Some(2));
+        assert!(ws_reply.size1.is_none());
         assert!(!ws_reply.payload.starts_with(b"WSU2"));
         assert_eq!(ws_raw[0] >> 4, 0);
         assert_eq!(ws_hits.load(Ordering::Relaxed), 1);
@@ -5615,11 +5724,15 @@ mod tests {
         let reply5 = exchange(&armed, dest, &good5).await;
         assert_reused_nonce(&reply5, &[0xa1], 0x0105);
         assert!(reply5.echo.is_none());
+        assert!(reply5.size1.is_none());
+        assert!(reply5.size2.is_none());
         let (plain5, inner5) = opened_plaintext(&client, &request5, &reply5);
         assert_eq!(inner5.payload, PING_DOC);
         assert_eq!(inner5.payload, unprotected_reply.payload);
         assert!(inner5.oscore.is_none());
         assert!(inner5.echo.is_none());
+        assert!(inner5.size1.is_none());
+        assert!(inner5.size2.is_none());
         assert!(!plain5.windows(OSCORE_SECRET.len()).any(|window| window == OSCORE_SECRET));
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 

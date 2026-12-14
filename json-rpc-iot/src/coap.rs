@@ -1,11 +1,13 @@
 //! CoAP header subset. Version 1, a token, options, and an optional payload marker.
 //!
 //! Known options are OSCORE, Observe, Uri-Path, Content-Format, Block1,
-//! Block2, Echo, and Request-Tag.
+//! Block2, Size2, Size1, Echo, and Request-Tag.
 //! OSCORE is option 9. A second option 9, a reserved flag, a Partial IV
 //! longer than 5 bytes, a kid context whose length byte is missing or zero,
 //! a truncated value, or option 9 without a payload rejects the packet. An empty value is the response
 //! that reuses the request nonce.
+//! Size1 is option 60 and Size2 is option 28. Both are even. A missing value
+//! stays a packet. Each value is an unsigned integer of 0 to 4 bytes.
 //! An even unknown option is skipped. An odd unknown option is rejected.
 //! Echo is option 252 and is 1 to 40 bytes. Request-Tag is option 292 and
 //! is 0 to 8 bytes. A length outside that bound rejects the packet. A repeated
@@ -39,6 +41,8 @@ const URI_PATH: u16 = 11;
 const CONTENT_FORMAT: u16 = 12;
 const BLOCK2: u16 = 23;
 const BLOCK1: u16 = 27;
+const SIZE2: u16 = 28;
+const SIZE1: u16 = 60;
 const ECHO: u16 = 252;
 const REQUEST_TAG: u16 = 292;
 pub(crate) const ECHO_MIN_LEN: usize = 1;
@@ -176,6 +180,10 @@ pub(crate) struct WireOptions {
     pub content_format_json: bool,
     pub block1: Option<Block>,
     pub block2: Option<Block>,
+    /// RFC 7959 Size1. `None` is absence. A present value is the full body.
+    pub size1: Option<u32>,
+    /// RFC 7959 Size2. `None` is absence. A present value is the full body.
+    pub size2: Option<u32>,
     /// Opaque Echo. `None` is absence. A set value is 1 to 40 bytes.
     pub echo: Option<Vec<u8>>,
     /// Opaque Request-Tag. `None` is absence. `Some` of an empty vector is
@@ -199,6 +207,8 @@ pub(crate) struct Packet {
     pub content_format: Option<u32>,
     pub block1: Option<Block>,
     pub block2: Option<Block>,
+    pub size1: Option<u32>,
+    pub size2: Option<u32>,
     pub echo: Option<Vec<u8>>,
     pub request_tag: Option<Vec<u8>>,
     pub oscore: Option<OscoreOption>,
@@ -233,6 +243,10 @@ pub(crate) struct BlockAssembly {
     /// Request-Tag of the first Block1. Outer `None` means not recorded yet.
     /// Inner `None` is a recorded absence, which is not an empty tag.
     opened_tag: Option<Option<Vec<u8>>>,
+    /// First present Size1 in this Block1 series.
+    noted_size1: Option<u32>,
+    /// A later Size1 differed from `noted_size1`.
+    size1_conflict: bool,
 }
 
 impl BlockAssembly {
@@ -288,6 +302,29 @@ impl BlockAssembly {
             Some(opened) => opened == tag,
             None => true,
         }
+    }
+
+    /// Keeps the first present Size1. A different later value is a conflict.
+    /// Absence on another block does not erase the first value.
+    pub(crate) fn note_size1(&mut self, size1: Option<u32>) {
+        let Some(value) = size1 else {
+            return;
+        };
+        match self.noted_size1 {
+            None => self.noted_size1 = Some(value),
+            Some(opened) if opened != value => self.size1_conflict = true,
+            Some(_) => {}
+        }
+    }
+
+    pub(crate) fn size1_conflicts(&self) -> bool {
+        self.size1_conflict
+    }
+
+    /// `None` was never present, so any assembled length is accepted.
+    /// A conflict accepts nothing. A noted value must equal `body_len`.
+    pub(crate) fn size1_accepts(&self, body_len: usize) -> bool {
+        !self.size1_conflict && size1_matches(self.noted_size1, body_len)
     }
 }
 
@@ -415,6 +452,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
     let mut echo = None;
     let mut request_tag = None;
     let mut oscore = None;
+    let mut size1 = None;
+    let mut size2 = None;
     let mut payload = Vec::new();
     while !rest.is_empty() {
         if rest[0] == MARKER {
@@ -447,6 +486,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
             }
             BLOCK2 if block2.is_none() => block2 = Some(parse_block(value)?),
             BLOCK1 if block1.is_none() => block1 = Some(parse_block(value)?),
+            SIZE2 if size2.is_none() => size2 = Some(read_uint(value)?),
+            SIZE1 if size1.is_none() => size1 = Some(read_uint(value)?),
             ECHO if echo.is_none() => {
                 if !(ECHO_MIN_LEN..=ECHO_MAX_LEN).contains(&length) {
                     return Err(TransportError::new("CoAP option truncated"));
@@ -465,7 +506,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
                 }
                 oscore = Some(OscoreOption::parse(value)?);
             }
-            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | ECHO | REQUEST_TAG => {}
+            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | SIZE2 | SIZE1 | ECHO
+            | REQUEST_TAG => {}
             _ if number % 2 == 1 => {
                 return Err(TransportError::new(format!(
                     "CoAP critical option {number}"
@@ -489,6 +531,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
         content_format,
         block1,
         block2,
+        size1,
+        size2,
         echo,
         request_tag,
         oscore,
@@ -510,6 +554,8 @@ pub(crate) fn class_e_plaintext(
         content_format_json: options.content_format_json,
         block1: options.block1.clone(),
         block2: options.block2.clone(),
+        size1: None,
+        size2: None,
         echo: options.echo.clone(),
         request_tag: None,
         oscore: None,
@@ -591,6 +637,12 @@ fn write_options(out: &mut Vec<u8>, options: &WireOptions) -> Result<(), Transpo
     if let Some(block) = &options.block1 {
         previous = write_option(out, previous, BLOCK1, &block_bytes(block))?;
     }
+    if let Some(size) = options.size2 {
+        previous = write_option(out, previous, SIZE2, &uint_bytes(size))?;
+    }
+    if let Some(size) = options.size1 {
+        previous = write_option(out, previous, SIZE1, &uint_bytes(size))?;
+    }
     if let Some(echo) = &options.echo {
         if !(ECHO_MIN_LEN..=ECHO_MAX_LEN).contains(&echo.len()) {
             return Err(TransportError::new("CoAP option truncated"));
@@ -664,6 +716,27 @@ fn uint_bytes(value: u32) -> Vec<u8> {
     let bytes = value.to_be_bytes();
     let start = bytes.iter().position(|byte| *byte != 0).unwrap_or(0);
     bytes[start..].to_vec()
+}
+
+/// Size1 matches the assembled body. Absence matches any length.
+pub(crate) fn size1_matches(size1: Option<u32>, body_len: usize) -> bool {
+    match size1 {
+        None => true,
+        Some(size) => match usize::try_from(size) {
+            Ok(len) => len == body_len,
+            Err(_) => false,
+        },
+    }
+}
+
+/// Size2 of an unprotected response. An empty body stays without the option.
+/// The integer is the full body, including when Block2 later splits it.
+pub(crate) fn set_response_size(options: &mut WireOptions, body: &[u8]) {
+    options.size2 = if body.is_empty() {
+        None
+    } else {
+        u32::try_from(body.len()).ok()
+    };
 }
 
 fn read_uint(bytes: &[u8]) -> Result<u32, TransportError> {
@@ -920,6 +993,45 @@ mod tests {
             decode(&critical).unwrap_err().to_string(),
             "CoAP critical option 1"
         );
+    }
+
+    #[test]
+    fn size1_and_size2_round_trip_in_number_order() {
+        let options = WireOptions {
+            block1: Some(Block {
+                num: 0,
+                more: false,
+                szx: 0,
+            }),
+            size2: Some(2),
+            size1: Some(2),
+            echo: Some(vec![0xab]),
+            ..WireOptions::default()
+        };
+        let bytes = encode_with(TYPE_CON, CODE_POST, 1, &[], &options, b"{}").unwrap();
+        assert_eq!(
+            option_numbers(&bytes),
+            vec![super::BLOCK1, super::SIZE2, super::SIZE1, super::ECHO]
+        );
+        let packet = decode(&bytes).unwrap();
+        assert_eq!(packet.size1, Some(2));
+        assert_eq!(packet.size2, Some(2));
+        assert_eq!(decode(&post_with(&[0xd0, 0x2f])).unwrap().size1, Some(0));
+        assert_eq!(decode(&post_with(&[0xd0, 0x0f])).unwrap().size2, Some(0));
+        assert_eq!(
+            decode(&post_with(&[0xd5, 0x2f, 1, 2, 3, 4, 5]))
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+        let plain = super::class_e_plaintext(CODE_POST, &options, b"{}").unwrap();
+        let mut synthetic = vec![0x40, plain[0], 0x00, 0x01];
+        synthetic.extend_from_slice(&plain[1..]);
+        let inner = decode(&synthetic).unwrap();
+        assert!(inner.size1.is_none());
+        assert!(inner.size2.is_none());
+        assert!(inner.block1.is_some());
+        assert_eq!(inner.echo.as_deref(), Some(&[0xab][..]));
     }
 
     #[test]

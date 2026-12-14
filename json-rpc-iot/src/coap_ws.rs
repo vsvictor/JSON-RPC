@@ -45,7 +45,7 @@ use tokio_tungstenite::{
 };
 use crate::coap::{
     Block, BlockAssembly, CODE_CONTENT, CODE_EMPTY, CODE_POST, MAX_PACKET, Packet, WireOptions,
-    decode as decode_udp, encode_with, split_body, TYPE_CON,
+    decode as decode_udp, encode_with, set_response_size, split_body, TYPE_CON,
 };
 use crate::coap_udp::{
     EchoSlot, RequestBody, RunningCoap, document_options, echo_on_first_frame_only,
@@ -955,6 +955,7 @@ where
     let mut options = document_options(frame);
     options.observe = observe;
     options.echo = issued_echo(echo);
+    set_response_size(&mut options, frame);
     let Ok(mut pieces) = split_body(token.len(), options, frame, false) else {
         return false;
     };
@@ -987,6 +988,7 @@ where
         let mut options = document_options(document);
         options.observe = *observe;
         options.echo = echo_bytes.clone();
+        set_response_size(&mut options, document);
         let Ok(mut pieces) = split_body(token.len(), options, document, false) else {
             return false;
         };
