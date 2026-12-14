@@ -1,13 +1,16 @@
 //! CoAP header subset. Version 1, a token, options, and an optional payload marker.
 //!
 //! Known options are OSCORE, Observe, Uri-Path, Content-Format, Block1,
-//! Block2, Size2, Size1, Echo, and Request-Tag.
+//! Block2, Size2, Proxy-Uri, Proxy-Scheme, Size1, Echo, and Request-Tag.
 //! OSCORE is option 9. A second option 9, a reserved flag, a Partial IV
 //! longer than 5 bytes, a kid context whose length byte is missing or zero,
 //! a truncated value, or option 9 without a payload rejects the packet. An empty value is the response
 //! that reuses the request nonce.
 //! Size1 is option 60 and Size2 is option 28. Both are even. A missing value
 //! stays a packet. Each value is an unsigned integer of 0 to 4 bytes.
+//! Proxy-Uri is option 35 and Proxy-Scheme is option 39. Both are odd.
+//! A value of length 0 is `CoAP option truncated`. Any other odd unknown
+//! option is rejected.
 //! An even unknown option is skipped. An odd unknown option is rejected.
 //! Echo is option 252 and is 1 to 40 bytes. Request-Tag is option 292 and
 //! is 0 to 8 bytes. A length outside that bound rejects the packet. A repeated
@@ -42,6 +45,8 @@ const CONTENT_FORMAT: u16 = 12;
 const BLOCK2: u16 = 23;
 const BLOCK1: u16 = 27;
 const SIZE2: u16 = 28;
+const PROXY_URI: u16 = 35;
+const PROXY_SCHEME: u16 = 39;
 const SIZE1: u16 = 60;
 const ECHO: u16 = 252;
 const REQUEST_TAG: u16 = 292;
@@ -184,6 +189,10 @@ pub(crate) struct WireOptions {
     pub size1: Option<u32>,
     /// RFC 7959 Size2. `None` is absence. A present value is the full body.
     pub size2: Option<u32>,
+    /// RFC 7252 Proxy-Uri. `None` is absence. An empty value is rejected.
+    pub proxy_uri: Option<Vec<u8>>,
+    /// RFC 7252 Proxy-Scheme. `None` is absence. An empty value is rejected.
+    pub proxy_scheme: Option<Vec<u8>>,
     /// Opaque Echo. `None` is absence. A set value is 1 to 40 bytes.
     pub echo: Option<Vec<u8>>,
     /// Opaque Request-Tag. `None` is absence. `Some` of an empty vector is
@@ -209,6 +218,8 @@ pub(crate) struct Packet {
     pub block2: Option<Block>,
     pub size1: Option<u32>,
     pub size2: Option<u32>,
+    pub proxy_uri: Option<Vec<u8>>,
+    pub proxy_scheme: Option<Vec<u8>>,
     pub echo: Option<Vec<u8>>,
     pub request_tag: Option<Vec<u8>>,
     pub oscore: Option<OscoreOption>,
@@ -454,6 +465,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
     let mut oscore = None;
     let mut size1 = None;
     let mut size2 = None;
+    let mut proxy_uri = None;
+    let mut proxy_scheme = None;
     let mut payload = Vec::new();
     while !rest.is_empty() {
         if rest[0] == MARKER {
@@ -487,6 +500,18 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
             BLOCK2 if block2.is_none() => block2 = Some(parse_block(value)?),
             BLOCK1 if block1.is_none() => block1 = Some(parse_block(value)?),
             SIZE2 if size2.is_none() => size2 = Some(read_uint(value)?),
+            PROXY_URI if proxy_uri.is_none() => {
+                if value.is_empty() {
+                    return Err(TransportError::new("CoAP option truncated"));
+                }
+                proxy_uri = Some(value.to_vec());
+            }
+            PROXY_SCHEME if proxy_scheme.is_none() => {
+                if value.is_empty() {
+                    return Err(TransportError::new("CoAP option truncated"));
+                }
+                proxy_scheme = Some(value.to_vec());
+            }
             SIZE1 if size1.is_none() => size1 = Some(read_uint(value)?),
             ECHO if echo.is_none() => {
                 if !(ECHO_MIN_LEN..=ECHO_MAX_LEN).contains(&length) {
@@ -506,8 +531,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
                 }
                 oscore = Some(OscoreOption::parse(value)?);
             }
-            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | SIZE2 | SIZE1 | ECHO
-            | REQUEST_TAG => {}
+            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | SIZE2 | SIZE1
+            | PROXY_URI | PROXY_SCHEME | ECHO | REQUEST_TAG => {}
             _ if number % 2 == 1 => {
                 return Err(TransportError::new(format!(
                     "CoAP critical option {number}"
@@ -533,6 +558,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
         block2,
         size1,
         size2,
+        proxy_uri,
+        proxy_scheme,
         echo,
         request_tag,
         oscore,
@@ -556,6 +583,8 @@ pub(crate) fn class_e_plaintext(
         block2: options.block2.clone(),
         size1: None,
         size2: None,
+        proxy_uri: None,
+        proxy_scheme: None,
         echo: options.echo.clone(),
         request_tag: None,
         oscore: None,
@@ -639,6 +668,18 @@ fn write_options(out: &mut Vec<u8>, options: &WireOptions) -> Result<(), Transpo
     }
     if let Some(size) = options.size2 {
         previous = write_option(out, previous, SIZE2, &uint_bytes(size))?;
+    }
+    if let Some(uri) = &options.proxy_uri {
+        if uri.is_empty() {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        previous = write_option(out, previous, PROXY_URI, uri)?;
+    }
+    if let Some(scheme) = &options.proxy_scheme {
+        if scheme.is_empty() {
+            return Err(TransportError::new("CoAP option truncated"));
+        }
+        previous = write_option(out, previous, PROXY_SCHEME, scheme)?;
     }
     if let Some(size) = options.size1 {
         previous = write_option(out, previous, SIZE1, &uint_bytes(size))?;
@@ -1032,6 +1073,65 @@ mod tests {
         assert!(inner.size2.is_none());
         assert!(inner.block1.is_some());
         assert_eq!(inner.echo.as_deref(), Some(&[0xab][..]));
+    }
+
+    #[test]
+    fn proxy_uri_is_after_size2_and_an_empty_value_is_truncated() {
+        let options = WireOptions {
+            size2: Some(2),
+            proxy_uri: Some(b"coap://127.0.0.1/echo".to_vec()),
+            proxy_scheme: Some(b"coap".to_vec()),
+            size1: Some(2),
+            ..WireOptions::default()
+        };
+        let bytes = encode_with(TYPE_CON, CODE_POST, 1, &[], &options, b"{}").unwrap();
+        assert_eq!(
+            option_numbers(&bytes),
+            vec![
+                super::SIZE2,
+                super::PROXY_URI,
+                super::PROXY_SCHEME,
+                super::SIZE1
+            ]
+        );
+        let packet = decode(&bytes).unwrap();
+        assert_eq!(
+            packet.proxy_uri.as_deref(),
+            Some(b"coap://127.0.0.1/echo".as_slice())
+        );
+        assert_eq!(packet.proxy_scheme.as_deref(), Some(b"coap".as_slice()));
+        let repeated = post_with(&[0xd2, 0x16, b'a', b'b', 0x02, b'c', b'd']);
+        assert_eq!(decode(&repeated).unwrap().proxy_uri.as_deref(), Some(b"ab".as_slice()));
+        assert_eq!(
+            decode(&post_with(&[0xd0, 0x16])).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            decode(&post_with(&[0xd0, 0x1a])).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            decode(&post_with(&[0xd0, 0x18])).unwrap_err().to_string(),
+            "CoAP critical option 37"
+        );
+        let empty = WireOptions {
+            proxy_uri: Some(Vec::new()),
+            ..WireOptions::default()
+        };
+        assert_eq!(
+            encode_with(TYPE_CON, CODE_POST, 1, &[], &empty, b"{}")
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+        let plain = super::class_e_plaintext(CODE_POST, &options, b"{}").unwrap();
+        let mut synthetic = vec![0x40, plain[0], 0x00, 0x01];
+        synthetic.extend_from_slice(&plain[1..]);
+        let inner = decode(&synthetic).unwrap();
+        assert!(inner.proxy_uri.is_none());
+        assert!(inner.proxy_scheme.is_none());
+        assert!(inner.size1.is_none());
+        assert!(inner.size2.is_none());
     }
 
     #[test]

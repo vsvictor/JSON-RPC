@@ -37,6 +37,14 @@
 //! on those constants) and does not call the dispatcher again. Another peer
 //! with that message id is a new exchange. An empty ping accepts an empty
 //! acknowledgement or an empty Reset. The listener does not send Reset.
+//! Proxy-Uri is option 35 and Proxy-Scheme is option 39. A value of length 0
+//! stays `CoAP option truncated` and is not code 5.05. Without one
+//! `127.0.0.1` upstream, a confirmable packet that carries either option is
+//! an acknowledgement `0xA5` with the same message id and token and an empty
+//! body. The handler is not called. One upstream is one POST that carries
+//! neither option, and that response is returned. A packet without those
+//! options stays on the local handler. The OSCORE listener does not read
+//! `JSON_RPC_COAP_PROXY_UPSTREAM` and does not forward.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -73,6 +81,8 @@ pub use crate::oscore::OscoreContext;
 use crate::wsu2::{self, Frame};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// RFC 7252 5.05 Proxying Not Supported.
+const CODE_PROXYING_NOT_SUPPORTED: u8 = 0xA5;
 const MAX_RETRANSMIT: u32 = 4;
 const MAX_LATENCY: Duration = Duration::from_secs(100);
 const DRAW_SCALE: u16 = 1000;
@@ -971,6 +981,8 @@ fn absorb(guard: &mut DemuxState, packet: Packet) -> Option<Packet> {
         block2: None,
         size1: packet.size1,
         size2: packet.size2,
+        proxy_uri: packet.proxy_uri,
+        proxy_scheme: packet.proxy_scheme,
         echo: None,
         request_tag: None,
         oscore: None,
@@ -1084,6 +1096,8 @@ fn empty_ping_reply(packet: &Packet) -> bool {
         && packet.block2.is_none()
         && packet.size1.is_none()
         && packet.size2.is_none()
+        && packet.proxy_uri.is_none()
+        && packet.proxy_scheme.is_none()
         && packet.echo.is_none()
         && packet.request_tag.is_none()
         && packet.oscore.is_none()
@@ -1139,7 +1153,7 @@ pub async fn serve_coap<P>(
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
-    listen(address, protocol, false, None).await
+    listen(address, protocol, false, None, proxy_upstream_from_env()).await
 }
 
 /// Accept `ws-coap` on UDP until [`RunningCoap::shutdown`].
@@ -1158,7 +1172,7 @@ pub async fn serve_ws_coap_udp<P>(
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
-    listen(address, protocol, true, None).await
+    listen(address, protocol, true, None, proxy_upstream_from_env()).await
 }
 
 /// Accept OSCORE CoAP until [`RunningCoap::shutdown`].
@@ -1178,7 +1192,91 @@ pub async fn serve_coap_oscore<P>(
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
-    listen(address, protocol, false, Some(context)).await
+    listen(address, protocol, false, Some(context), None).await
+}
+
+/// One `127.0.0.1:port`. Any other text, including empty, is not an upstream.
+fn proxy_upstream(text: &str) -> Option<SocketAddr> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let Ok(addr) = text.parse::<SocketAddr>() else {
+        return None;
+    };
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip == std::net::Ipv4Addr::LOCALHOST => Some(addr),
+        _ => None,
+    }
+}
+
+fn proxy_upstream_from_env() -> Option<SocketAddr> {
+    let Ok(text) = std::env::var("JSON_RPC_COAP_PROXY_UPSTREAM") else {
+        return None;
+    };
+    proxy_upstream(&text)
+}
+
+/// One confirmable packet that carries option 35 or 39.
+///
+/// No upstream is an empty ACK `0xA5`. One upstream is one POST without
+/// those options. The client reply is cached. An empty slot is cached when
+/// the upstream does not answer, so a repeat does not POST again.
+async fn answer_proxy(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    cache: &mut Cache,
+    packet: &Packet,
+    upstream: Option<SocketAddr>,
+) {
+    let reply = match upstream {
+        Some(addr) => match forward_one(addr, &packet.payload).await {
+            Some((code, body)) => proxy_ack(code, packet.message_id, &packet.token, &body),
+            None => None,
+        },
+        None => proxy_ack(
+            CODE_PROXYING_NOT_SUPPORTED,
+            packet.message_id,
+            &packet.token,
+            b"",
+        ),
+    };
+    match reply {
+        Some(bytes) => {
+            cache.store(peer, packet.message_id, bytes.clone());
+            let _ = socket.send_to(&bytes, peer).await;
+        }
+        None => cache.store_all(peer, packet.message_id, Vec::new()),
+    }
+}
+
+async fn forward_one(upstream: SocketAddr, payload: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .ok()?;
+    let token = [0xD1_u8, 0x01];
+    let bytes = encode(TYPE_CON, CODE_POST, 1, &token, payload).ok()?;
+    socket.send_to(&bytes, upstream).await.ok()?;
+    let mut buffer = vec![0_u8; MAX_PACKET];
+    let (size, _) = timeout(ACK_TIMEOUT, socket.recv_from(&mut buffer))
+        .await
+        .ok()?
+        .ok()?;
+    let packet = decode(&buffer[..size]).ok()?;
+    if packet.token.as_slice() != token {
+        return None;
+    }
+    Some((packet.code, packet.payload))
+}
+
+fn proxy_ack(code: u8, message_id: u16, token: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let mut options = WireOptions::default();
+    set_response_size(&mut options, body);
+    encode_with(TYPE_ACK, code, message_id, token, &options, body).ok()
+}
+
+fn carries_proxy(packet: &Packet) -> bool {
+    packet.proxy_uri.is_some() || packet.proxy_scheme.is_some()
 }
 
 async fn listen<P>(
@@ -1186,6 +1284,7 @@ async fn listen<P>(
     protocol: Arc<P>,
     wsu2: bool,
     oscore: Option<OscoreContext>,
+    proxy: Option<SocketAddr>,
 ) -> Result<RunningCoap, TransportError>
 where
     P: JsonRpcProtocol + SessionProtocol + 'static,
@@ -1203,7 +1302,16 @@ where
     let task_echo = Arc::clone(&echo);
     let task_oscore = oscore.map(|context| Arc::new(Mutex::new(context)));
     let task = tokio::spawn(async move {
-        run(socket, protocol, task_stop, wsu2, task_echo, task_oscore).await;
+        run(
+            socket,
+            protocol,
+            task_stop,
+            wsu2,
+            task_echo,
+            task_oscore,
+            proxy,
+        )
+        .await;
     });
     Ok(RunningCoap {
         local_addr,
@@ -1222,6 +1330,7 @@ async fn run<P>(
     wsu2: bool,
     echo: Arc<Mutex<EchoSlot>>,
     oscore: Option<Arc<Mutex<OscoreContext>>>,
+    proxy: Option<SocketAddr>,
 )
 where
     P: JsonRpcProtocol + SessionProtocol,
@@ -1260,6 +1369,12 @@ where
             }
             continue;
         }
+        if carries_proxy(&packet) {
+            if oscore.is_none() {
+                answer_proxy(socket.as_ref(), peer, &mut cache, &packet, proxy).await;
+            }
+            continue;
+        }
         if packet.code == CODE_EMPTY && packet.payload.is_empty() && packet.oscore.is_none() {
             if let Ok(reply) = encode(TYPE_ACK, CODE_EMPTY, packet.message_id, &packet.token, b"") {
                 cache.store(peer, packet.message_id, reply.clone());
@@ -1284,6 +1399,9 @@ where
             };
             packet = opened;
         } else if packet.oscore.is_some() {
+            continue;
+        }
+        if oscore.is_some() && carries_proxy(&packet) {
             continue;
         }
         if packet.code != CODE_POST {
@@ -3045,6 +3163,165 @@ mod tests {
         assert!(echoed.size1.is_none());
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         server.shutdown().await;
+    }
+
+    fn proxy_request(message_id: u16, token: &[u8], body: &[u8], uri: bool, scheme: bool) -> Vec<u8> {
+        encode_with(
+            TYPE_CON,
+            CODE_POST,
+            message_id,
+            token,
+            &WireOptions {
+                proxy_uri: uri.then(|| b"coap://127.0.0.1/echo".to_vec()),
+                proxy_scheme: scheme.then(|| b"coap".to_vec()),
+                ..WireOptions::default()
+            },
+            body,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn proxy_uri_without_upstream_is_5_05_and_one_post_returns() {
+        assert!(super::proxy_upstream("").is_none());
+        assert!(super::proxy_upstream("   ").is_none());
+        assert!(super::proxy_upstream("10.0.0.1:9").is_none());
+        assert!(super::proxy_upstream("[::1]:9").is_none());
+        assert_eq!(
+            super::proxy_upstream("127.0.0.1:9").unwrap(),
+            "127.0.0.1:9".parse::<std::net::SocketAddr>().unwrap()
+        );
+
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"echo","params":["payload"]}"#;
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy = super::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&proxy_hits),
+            }),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let uri = proxy_request(1, &[0x11, 0x11], body, true, false);
+        socket.send_to(&uri, proxy.local_addr()).await.unwrap();
+        let reply = recv_packet(&socket).await;
+        assert_eq!(reply.ty, TYPE_ACK);
+        assert_eq!(reply.code, 0xA5);
+        assert_eq!(reply.message_id, 1);
+        assert_eq!(reply.token, [0x11, 0x11]);
+        assert!(reply.payload.is_empty());
+        assert!(reply.size2.is_none());
+        assert!(reply.proxy_uri.is_none());
+        assert!(reply.proxy_scheme.is_none());
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 0);
+
+        let scheme = proxy_request(2, &[0x22, 0x22], body, false, true);
+        socket.send_to(&scheme, proxy.local_addr()).await.unwrap();
+        let reply = recv_packet(&socket).await;
+        assert_eq!(reply.code, 0xA5);
+        assert_eq!(reply.message_id, 2);
+        assert_eq!(reply.token, [0x22, 0x22]);
+        assert!(reply.payload.is_empty());
+        assert!(reply.size2.is_none());
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 0);
+
+        let truncated = [0x42, 0x02, 0x00, 0x21, 0xaa, 0xbb, 0xd0, 0x16, 0xff, b'{', b'}'];
+        assert_eq!(
+            decode(&truncated).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        socket.send_to(&truncated, proxy.local_addr()).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 0);
+
+        let critical = [0x42, 0x02, 0x00, 0x31, 0x31, 0x31, 0x10];
+        assert_eq!(
+            decode(&critical).unwrap_err().to_string(),
+            "CoAP critical option 1"
+        );
+        socket.send_to(&critical, proxy.local_addr()).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 0);
+
+        let echo = encode(TYPE_CON, CODE_POST, 3, &[0x33, 0x33], body).unwrap();
+        socket.send_to(&echo, proxy.local_addr()).await.unwrap();
+        let echoed = recv_packet(&socket).await;
+        assert_eq!(echoed.code, CODE_CONTENT);
+        assert_eq!(echoed.payload, body);
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 1);
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream = super::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&upstream_hits),
+            }),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let forward_hits = Arc::new(AtomicUsize::new(0));
+        let forward = super::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&forward_hits),
+            }),
+            false,
+            None,
+            Some(upstream.local_addr()),
+        )
+        .await
+        .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let once = proxy_request(4, &[0x44, 0x44], body, true, false);
+        client.send_to(&once, forward.local_addr()).await.unwrap();
+        let returned = recv_packet(&client).await;
+        assert_eq!(returned.ty, TYPE_ACK);
+        assert_eq!(returned.code, CODE_CONTENT);
+        assert_eq!(returned.message_id, 4);
+        assert_eq!(returned.token, [0x44, 0x44]);
+        assert_eq!(returned.payload, body);
+        assert_eq!(returned.size2, Some(u32::try_from(body.len()).unwrap()));
+        assert!(returned.proxy_uri.is_none());
+        assert!(returned.proxy_scheme.is_none());
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(forward_hits.load(Ordering::Relaxed), 0);
+
+        let both = proxy_request(5, &[0x55, 0x55], body, true, true);
+        client.send_to(&both, forward.local_addr()).await.unwrap();
+        let returned = recv_packet(&client).await;
+        assert_eq!(returned.code, CODE_CONTENT);
+        assert_eq!(returned.payload, body);
+        assert_eq!(returned.message_id, 5);
+        assert_eq!(returned.token, [0x55, 0x55]);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(forward_hits.load(Ordering::Relaxed), 0);
+
+        client.send_to(&once, forward.local_addr()).await.unwrap();
+        let replay = recv_packet(&client).await;
+        assert_eq!(replay.message_id, 4);
+        assert_eq!(replay.payload, body);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(forward_hits.load(Ordering::Relaxed), 0);
+
+        let plain = encode(TYPE_CON, CODE_POST, 6, &[0x66, 0x66], body).unwrap();
+        client.send_to(&plain, forward.local_addr()).await.unwrap();
+        let local = recv_packet(&client).await;
+        assert_eq!(local.code, CODE_CONTENT);
+        assert_eq!(local.payload, body);
+        assert_eq!(forward_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
+
+        proxy.shutdown().await;
+        upstream.shutdown().await;
+        forward.shutdown().await;
     }
 
     #[tokio::test]
