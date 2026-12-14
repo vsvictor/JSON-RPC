@@ -2867,6 +2867,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn later_peers_keep_their_own_body() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let token = 1_u16.to_be_bytes();
+        let bodies: [&[u8]; 3] = [b"lap-1", b"mac-1", b"tab-1"];
+        let mut sockets = Vec::new();
+        for _ in 0..3 {
+            sockets.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let mut ports = Vec::new();
+        for socket in &sockets {
+            ports.push(socket.local_addr().unwrap().port());
+        }
+        assert_eq!(ports.len(), 3);
+        assert_ne!(ports[0], ports[1]);
+        assert_ne!(ports[0], ports[2]);
+        assert_ne!(ports[1], ports[2]);
+        for (socket, body) in sockets.iter().zip(bodies) {
+            let packet = encode(TYPE_CON, CODE_POST, 1, &token, body).unwrap();
+            socket.send_to(&packet, server.local_addr()).await.unwrap();
+            let reply = recv_packet(socket).await;
+            assert_eq!(reply.payload, body);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        let fourth = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let negotiate = br#"{"jsonrpc":"2.0","id":1,"method":"rpc.negotiate","params":{"dialects":["2.0","4.0"]}}"#;
+        let packet = encode(TYPE_CON, CODE_POST, 1, &token, negotiate).unwrap();
+        fourth.send_to(&packet, server.local_addr()).await.unwrap();
+        let reply = recv_packet(&fourth).await;
+        assert_eq!(reply.payload, negotiate);
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert_eq!(exchange_lifetime(), Duration::from_secs(247));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn stream_keeps_one_token_and_raises_the_message_id() {
         let server = serve_coap("127.0.0.1:0".parse().unwrap(), Arc::new(TwoFrames))
             .await
