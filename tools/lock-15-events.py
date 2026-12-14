@@ -33,7 +33,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/src/coap_udp.rs",
-        "d9621d9d0930c48e8e3368ea5bc613fcfac8d4580c6b2f0cc4ac00f79a957191",
+        "40b78cbf266789bce31bf604668515332f650c2e8dc187b9dabcec094831c547",
     ),
     (
         "json-rpc-iot/src/coap_ws.rs",

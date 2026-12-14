@@ -979,6 +979,7 @@ fn absorb(guard: &mut DemuxState, packet: Packet) -> Option<Packet> {
         observe: packet.observe,
         uri_path: packet.uri_path,
         content_format: packet.content_format,
+        max_age: packet.max_age,
         block1: None,
         block2: None,
         size1: packet.size1,
@@ -1094,6 +1095,7 @@ fn empty_ping_reply(packet: &Packet) -> bool {
         && packet.observe.is_none()
         && packet.uri_path.is_none()
         && packet.content_format.is_none()
+        && packet.max_age.is_none()
         && packet.block1.is_none()
         && packet.block2.is_none()
         && packet.size1.is_none()
@@ -2825,6 +2827,35 @@ mod tests {
         }
     }
 
+    /// Each entry returns its own body. The request document is not copied out.
+    struct DistinctBodies {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl JsonRpcProtocol for DistinctBodies {
+        fn handle_message<'a>(&'a self, _input: &'a [u8]) -> ProtocolFuture<'a> {
+            let n = self.hits.fetch_add(1, Ordering::Relaxed);
+            let body: &'static [u8] = match n {
+                0 => b"first-body",
+                1 => b"second-body",
+                _ => b"plain-body",
+            };
+            Box::pin(async move { Some(Bytes::from_static(body)) })
+        }
+    }
+
+    impl SessionProtocol for DistinctBodies {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let echoed = Bytes::from(input.to_vec());
+            Box::pin(async move { Ok(Some(echoed)) })
+        }
+    }
+
     struct ObserveProbe {
         tx: std::sync::Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     }
@@ -3013,6 +3044,155 @@ mod tests {
         assert_eq!(first, buffer[..second]);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         server.shutdown().await;
+    }
+
+    fn max_age_post(
+        message_id: u16,
+        token: &[u8],
+        document: &[u8],
+        max_age: Option<u32>,
+        wsu2: bool,
+    ) -> Vec<u8> {
+        let payload = if wsu2 {
+            wsu2::encode_document(document).unwrap()
+        } else {
+            document.to_vec()
+        };
+        encode_with(
+            TYPE_CON,
+            CODE_POST,
+            message_id,
+            token,
+            &WireOptions {
+                max_age,
+                ..WireOptions::default()
+            },
+            &payload,
+        )
+        .unwrap()
+    }
+
+    fn truncated_max_age(message_id: u16, token: &[u8], document: &[u8], wsu2: bool) -> Vec<u8> {
+        let payload = if wsu2 {
+            wsu2::encode_document(document).unwrap()
+        } else {
+            document.to_vec()
+        };
+        let mut bytes = vec![0x40 | u8::try_from(token.len()).unwrap(), CODE_POST];
+        bytes.extend_from_slice(&message_id.to_be_bytes());
+        bytes.extend_from_slice(token);
+        bytes.extend_from_slice(&[0xd5, 0x01, 1, 2, 3, 4, 5]);
+        bytes.push(0xff);
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    fn own_body(packet: &Packet, expected: &[u8], wsu2: bool) {
+        assert_eq!(packet.ty, TYPE_ACK);
+        assert_eq!(packet.code, CODE_CONTENT);
+        assert!(packet.max_age.is_none());
+        assert_eq!(
+            packet.size2,
+            Some(u32::try_from(packet.payload.len()).unwrap())
+        );
+        if wsu2 {
+            assert!(packet.payload.starts_with(b"WSU2"));
+            assert_eq!(packet.payload[4], 1);
+            match wsu2::decode_frame(&packet.payload).unwrap() {
+                wsu2::Frame::Document(document) => assert_eq!(document, expected),
+                other => panic!("ws-coap document {other:?}"),
+            }
+        } else {
+            assert_eq!(packet.payload, expected);
+        }
+    }
+
+    async fn max_age_on(wsu2: bool) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = super::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(DistinctBodies {
+                hits: Arc::clone(&hits),
+            }),
+            wsu2,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let document = br#"{"jsonrpc":"2.0","id":1,"method":"echo","params":["payload"]}"#;
+        let token = if wsu2 { [0x21_u8, 0x01] } else { [0x11, 0x01] };
+        let base = if wsu2 { 21 } else { 11 };
+
+        let first = max_age_post(base, &token, document, Some(0), wsu2);
+        let opened = decode(&first).unwrap();
+        assert_eq!(opened.max_age, Some(0));
+        socket.send_to(&first, server.local_addr()).await.unwrap();
+        let first_ack = recv_bytes(&socket).await;
+        let first_packet = decode(&first_ack).unwrap();
+        assert_eq!(first_packet.message_id, base);
+        assert_eq!(first_packet.token, token);
+        own_body(&first_packet, b"first-body", wsu2);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        socket.send_to(&first, server.local_addr()).await.unwrap();
+        let replay = recv_bytes(&socket).await;
+        assert_eq!(replay, first_ack);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let reused = max_age_post(base + 1, &token, document, Some(0), wsu2);
+        socket.send_to(&reused, server.local_addr()).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let second_token = [token[0], 0x02];
+        let second = max_age_post(base + 2, &second_token, document, Some(60), wsu2);
+        let opened = decode(&second).unwrap();
+        assert_eq!(opened.max_age, Some(60));
+        if wsu2 {
+            match wsu2::decode_frame(&opened.payload).unwrap() {
+                wsu2::Frame::Document(body) => assert_eq!(body, document),
+                other => panic!("ws-coap request {other:?}"),
+            }
+        } else {
+            assert_eq!(opened.payload, document);
+        }
+        socket.send_to(&second, server.local_addr()).await.unwrap();
+        let second_packet = decode(&recv_bytes(&socket).await).unwrap();
+        assert_eq!(second_packet.message_id, base + 2);
+        assert_eq!(second_packet.token, second_token);
+        own_body(&second_packet, b"second-body", wsu2);
+        assert_ne!(second_packet.payload, first_packet.payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let long_token = [token[0], 0x03];
+        let long = truncated_max_age(base + 3, &long_token, document, wsu2);
+        assert_eq!(
+            decode(&long).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        socket.send_to(&long, server.local_addr()).await.unwrap();
+        assert!(silence(&socket).await.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let plain_token = [token[0], 0x04];
+        let plain = max_age_post(base + 4, &plain_token, document, None, wsu2);
+        assert!(decode(&plain).unwrap().max_age.is_none());
+        socket.send_to(&plain, server.local_addr()).await.unwrap();
+        let plain_packet = decode(&recv_bytes(&socket).await).unwrap();
+        assert_eq!(plain_packet.message_id, base + 4);
+        assert_eq!(plain_packet.token, plain_token);
+        own_body(&plain_packet, b"plain-body", wsu2);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        assert_eq!(exchange_lifetime(), Duration::from_secs(247));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn max_age_does_not_reuse_the_first_post_body() {
+        max_age_on(false).await;
+        max_age_on(true).await;
     }
 
     #[tokio::test]

@@ -1,13 +1,16 @@
 //! CoAP header subset. Version 1, a token, options, and an optional payload marker.
 //!
-//! Known options are OSCORE, Observe, Uri-Path, Content-Format, Block1,
-//! Block2, Size2, Proxy-Uri, Proxy-Scheme, Size1, Echo, and Request-Tag.
+//! Known options are OSCORE, Observe, Uri-Path, Content-Format, Max-Age,
+//! Block1, Block2, Size2, Proxy-Uri, Proxy-Scheme, Size1, Echo, and Request-Tag.
 //! OSCORE is option 9. A second option 9, a reserved flag, a Partial IV
 //! longer than 5 bytes, a kid context whose length byte is missing or zero,
 //! a truncated value, or option 9 without a payload rejects the packet. An empty value is the response
 //! that reuses the request nonce.
 //! Size1 is option 60 and Size2 is option 28. Both are even. A missing value
 //! stays a packet. Each value is an unsigned integer of 0 to 4 bytes.
+//! Max-Age is option 14 and stays even. A value is an unsigned integer of
+//! 0 to 4 bytes. Length 0 is 0. A longer value is `CoAP option truncated`.
+//! A repeated option 14 keeps the first value. A response does not set it.
 //! Proxy-Uri is option 35 and Proxy-Scheme is option 39. Both are odd.
 //! A value of length 0 is `CoAP option truncated`. Any other odd unknown
 //! option is rejected.
@@ -42,6 +45,7 @@ const OSCORE: u16 = 9;
 const OBSERVE: u16 = 6;
 const URI_PATH: u16 = 11;
 const CONTENT_FORMAT: u16 = 12;
+const MAX_AGE: u16 = 14;
 const BLOCK2: u16 = 23;
 const BLOCK1: u16 = 27;
 const SIZE2: u16 = 28;
@@ -183,6 +187,8 @@ pub(crate) struct WireOptions {
     pub observe: Option<u32>,
     pub uri_path: Option<Vec<u8>>,
     pub content_format_json: bool,
+    /// RFC 7252 Max-Age. `None` is absence. `Some(0)` is a present zero.
+    pub max_age: Option<u32>,
     pub block1: Option<Block>,
     pub block2: Option<Block>,
     /// RFC 7959 Size1. `None` is absence. A present value is the full body.
@@ -214,6 +220,7 @@ pub(crate) struct Packet {
     pub observe: Option<u32>,
     pub uri_path: Option<Vec<u8>>,
     pub content_format: Option<u32>,
+    pub max_age: Option<u32>,
     pub block1: Option<Block>,
     pub block2: Option<Block>,
     pub size1: Option<u32>,
@@ -458,6 +465,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
     let mut observe = None;
     let mut uri_path = None;
     let mut content_format = None;
+    let mut max_age = None;
     let mut block1 = None;
     let mut block2 = None;
     let mut echo = None;
@@ -497,6 +505,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
             CONTENT_FORMAT if content_format.is_none() => {
                 content_format = Some(read_uint(value)?);
             }
+            MAX_AGE if max_age.is_none() => max_age = Some(read_uint(value)?),
             BLOCK2 if block2.is_none() => block2 = Some(parse_block(value)?),
             BLOCK1 if block1.is_none() => block1 = Some(parse_block(value)?),
             SIZE2 if size2.is_none() => size2 = Some(read_uint(value)?),
@@ -531,7 +540,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
                 }
                 oscore = Some(OscoreOption::parse(value)?);
             }
-            OBSERVE | URI_PATH | CONTENT_FORMAT | BLOCK2 | BLOCK1 | SIZE2 | SIZE1
+            OBSERVE | URI_PATH | CONTENT_FORMAT | MAX_AGE | BLOCK2 | BLOCK1 | SIZE2 | SIZE1
             | PROXY_URI | PROXY_SCHEME | ECHO | REQUEST_TAG => {}
             _ if number % 2 == 1 => {
                 return Err(TransportError::new(format!(
@@ -554,6 +563,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Packet, TransportError> {
         observe,
         uri_path,
         content_format,
+        max_age,
         block1,
         block2,
         size1,
@@ -579,6 +589,7 @@ pub(crate) fn class_e_plaintext(
         observe: options.observe,
         uri_path: options.uri_path.clone(),
         content_format_json: options.content_format_json,
+        max_age: None,
         block1: options.block1.clone(),
         block2: options.block2.clone(),
         size1: None,
@@ -659,6 +670,9 @@ fn write_options(out: &mut Vec<u8>, options: &WireOptions) -> Result<(), Transpo
     }
     if options.content_format_json {
         previous = write_option(out, previous, CONTENT_FORMAT, &uint_bytes(JSON_FORMAT))?;
+    }
+    if let Some(value) = options.max_age {
+        previous = write_option(out, previous, MAX_AGE, &uint_bytes(value))?;
     }
     if let Some(block) = &options.block2 {
         previous = write_option(out, previous, BLOCK2, &block_bytes(block))?;
@@ -1132,6 +1146,103 @@ mod tests {
         assert!(inner.proxy_scheme.is_none());
         assert!(inner.size1.is_none());
         assert!(inner.size2.is_none());
+    }
+
+    #[test]
+    fn max_age_keeps_the_first_uint_and_class_e_drops_it() {
+        let options = WireOptions {
+            content_format_json: true,
+            max_age: Some(60),
+            block2: Some(Block {
+                num: 0,
+                more: false,
+                szx: 0,
+            }),
+            ..WireOptions::default()
+        };
+        let bytes = encode_with(TYPE_CON, CODE_POST, 1, &[], &options, b"{}").unwrap();
+        assert_eq!(
+            option_numbers(&bytes),
+            vec![super::CONTENT_FORMAT, super::MAX_AGE, super::BLOCK2]
+        );
+        let packet = decode(&bytes).unwrap();
+        assert_eq!(packet.content_format, Some(50));
+        assert_eq!(packet.max_age, Some(60));
+        assert!(packet.block2.is_some());
+
+        let zero = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[0xaa, 0xbb],
+            &WireOptions {
+                max_age: Some(0),
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(zero, post_with(&[0xd0, 0x01]));
+        assert_eq!(decode(&zero).unwrap().max_age, Some(0));
+        assert_eq!(
+            decode(&post_with(&[0xd4, 0x01, 1, 2, 3, 4])).unwrap().max_age,
+            Some(0x0102_0304)
+        );
+        assert_eq!(
+            decode(&post_with(&[0xd5, 0x01, 1, 2, 3, 4, 5]))
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+
+        let alone = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            1,
+            &[],
+            &WireOptions {
+                max_age: Some(60),
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        let marker = alone.iter().position(|byte| *byte == 0xff).unwrap();
+        let mut repeated = alone[..marker].to_vec();
+        repeated.extend_from_slice(&[0x01, 0x07]);
+        repeated.extend_from_slice(&alone[marker..]);
+        assert_eq!(decode(&repeated).unwrap().max_age, Some(60));
+
+        let skipped = decode(&post_with(&[0x40])).unwrap();
+        assert!(skipped.max_age.is_none());
+        assert_eq!(skipped.payload, b"{}");
+        assert_eq!(
+            decode(&post_with(&[0x10])).unwrap_err().to_string(),
+            "CoAP critical option 1"
+        );
+        assert!(decode(&post_with(&[])).unwrap().max_age.is_none());
+
+        let plain = super::class_e_plaintext(CODE_POST, &options, b"{}").unwrap();
+        let mut synthetic = vec![0x40, plain[0], 0x00, 0x01];
+        synthetic.extend_from_slice(&plain[1..]);
+        let inner = decode(&synthetic).unwrap();
+        assert!(inner.max_age.is_none());
+        assert_eq!(inner.content_format, Some(50));
+        assert!(inner.block2.is_some());
+
+        let response = encode_with(
+            TYPE_ACK,
+            CODE_CONTENT,
+            4,
+            &[0x01],
+            &WireOptions {
+                content_format_json: true,
+                ..WireOptions::default()
+            },
+            b"{}",
+        )
+        .unwrap();
+        assert!(!option_numbers(&response).contains(&super::MAX_AGE));
     }
 
     #[test]
