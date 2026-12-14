@@ -1501,8 +1501,10 @@ export GREETING_TEXT=\"hello\"
             .await;
         match json_rpc_tcp::sctp_unavailable() {
             Some(reason) => {
-                let error = built.expect_err("SCTP is not available");
-                assert!(error.to_string().contains(reason), "{error}");
+                assert_eq!(reason, "SCTP is not available");
+                let backend = built.expect("userspace SCTP listener");
+                assert!(backend.listener_addr(TransportKind::Sctp).is_some());
+                backend.run_until(std::future::ready(())).await;
             }
             None => {
                 let backend = built.expect("SCTP listener");

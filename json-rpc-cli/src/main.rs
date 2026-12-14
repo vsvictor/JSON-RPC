@@ -379,7 +379,8 @@ fn refuse_before_socket(kind: TransportKind) -> Result<(), String> {
             Some(reason) => Err(reason),
             None => Ok(()),
         },
-        TransportKind::Sctp | TransportKind::WebSocketSctp => match json_rpc::sctp_unavailable() {
+        TransportKind::Sctp => Ok(()),
+        TransportKind::WebSocketSctp => match json_rpc::sctp_unavailable() {
             Some(reason) => Err(reason.to_owned()),
             None => Ok(()),
         },
@@ -849,12 +850,21 @@ async fn connect_transport(
             observe(transport, method, params, config).await
         }
         TransportKind::Sctp => {
-            let transport = connect_sctp(
-                config.request_timeout,
-                json_rpc::SctpClientTransport::connect(address),
-            )
-            .await?;
-            observe(transport, method, params, config).await
+            if json_rpc::sctp_unavailable().is_some() {
+                let transport = connect_sctp(
+                    config.request_timeout,
+                    json_rpc::UdpSctpClientTransport::connect(address),
+                )
+                .await?;
+                observe(transport, method, params, config).await
+            } else {
+                let transport = connect_sctp(
+                    config.request_timeout,
+                    json_rpc::SctpClientTransport::connect(address),
+                )
+                .await?;
+                observe(transport, method, params, config).await
+            }
         }
         TransportKind::WebSocketSctp => {
             let transport = connect_sctp(

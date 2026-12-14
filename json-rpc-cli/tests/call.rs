@@ -259,15 +259,19 @@ fn feature_gates_fail_before_a_socket() {
     let output = run(&["client", "sctp", "127.0.0.1:9", "echo"]);
     assert_eq!(output.status.code(), Some(1), "sctp {output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
-    if stderr.contains("SCTP is not available") {
+    if stderr.contains("Connection refused") {
         assert!(
-            !stderr.contains("Connection refused"),
-            "a kernel without SCTP refuses before the socket: {stderr}"
+            !stderr.contains("SCTP is not available"),
+            "a kernel with SCTP opens the socket: {stderr}"
         );
     } else {
         assert!(
-            stderr.contains("Connection refused"),
-            "a kernel with SCTP opens the socket: {stderr}"
+            !stderr.contains("SCTP is not available"),
+            "userspace sctp does not refuse before the socket: {stderr}"
+        );
+        assert!(
+            !stderr.contains("SCTP connect timed out"),
+            "userspace handshake returns before the CLI deadline: {stderr}"
         );
     }
     let output = run(&["server", "mqtt"]);

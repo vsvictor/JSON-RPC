@@ -18,7 +18,8 @@
 //! [`DtlsSctpSession`] stays off that path. RFC 6083 puts records from the
 //! `dtls` crate into one user message. RFC 8261 carries opaque bytes inside
 //! DTLS over UDP. This crate does not parse DTLS records and does not build
-//! SCTP chunks for that UDP path.
+//! SCTP chunks for that UDP path. RFC 6951 lives in [`sctp_udp`] and the
+//! catalog turns it on only when [`sctp_unavailable`] is `Some`.
 //!
 //! [`IpfixExporter`] writes one RFC 7011 message for a separate export
 //! association. The `sctp` reader and writer do not call it.
@@ -32,6 +33,7 @@ mod profile;
 mod sctp;
 mod sctp_account;
 mod sctp_profile;
+mod sctp_udp;
 mod server;
 
 /// ALPN for JSON-RPC over TLS. Callers put this on their `rustls` config.
@@ -52,6 +54,7 @@ pub use profile::{
     encode_tcp_option, refuse_linger_zero, refuse_md5_signature,
 };
 pub use sctp::{SctpListener, SctpRead, SctpSendFlags, SctpStream, SctpWrite, sctp_unavailable};
+pub use sctp_udp::{UdpSctpListener, UdpSctpRead, UdpSctpStream, UdpSctpWrite, udp_path_allowed};
 pub use sctp_account::{
     SCTP_MIB_COUNTERS, SCTP_MIB_PROC_PATH, SctpMibSnapshot, parse_sctp_mib, read_sctp_mib,
     refuse_ipfix_export,

@@ -5,8 +5,9 @@
 //! socket. RFC 8261 carries opaque bytes over DTLS on UDP. Those bytes are
 //! not built here: the caller supplies an SCTP packet, and this crate does
 //! not write INIT, DATA, or SACK. Both modes stay off `SctpListener::bind`
-//! and `SctpStream::connect`. A name leaves the report only after
-//! `DTLSConn::new` returns.
+//! and `SctpStream::connect`. RFC 6951 is a separate module (`sctp_udp`) and
+//! runs only when `sctp_unavailable` is `Some`. A name leaves the report only
+//! after `DTLSConn::new` returns.
 
 use std::{
     any::Any,

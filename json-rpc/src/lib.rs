@@ -37,8 +37,8 @@ pub use json_rpc_transport::{
     SessionProtocol, TransportContext, TransportError,
 };
 pub use json_rpc_websockets::{
-    SctpClientTransport, WsHttp1ClientTransport, WsHttp3ClientTransport, WsQuicClientTransport,
-    WsSctpClientTransport, WsTcpClientTransport, WsTlsClientTransport,
+    SctpClientTransport, UdpSctpClientTransport, WsHttp1ClientTransport, WsHttp3ClientTransport,
+    WsQuicClientTransport, WsSctpClientTransport, WsTcpClientTransport, WsTlsClientTransport,
 };
 #[cfg(feature = "srt")]
 pub use json_rpc_websockets::{SrtClientTransport, WsSrtClientTransport};

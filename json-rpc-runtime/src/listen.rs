@@ -574,12 +574,19 @@ async fn start_extra(
             datagram(json_rpc_datagram::serve_ws_rudp(addr, Arc::clone(server)).await)
         }
         TransportKind::Sctp => {
-            let listener = json_rpc_tcp::SctpListener::bind(addr)
-                .map_err(|error| ListenError::new(error.to_string()))?;
-            Ok(ExtraListener::Sctp(json_rpc_websockets::serve_sctp(
-                listener,
-                Arc::clone(server),
-            )))
+            if json_rpc_tcp::sctp_unavailable().is_some() {
+                let running = json_rpc_websockets::serve_sctp_udp(addr, Arc::clone(server))
+                    .await
+                    .map_err(|error| ListenError::new(error.to_string()))?;
+                Ok(ExtraListener::SctpUdp(running))
+            } else {
+                let listener = json_rpc_tcp::SctpListener::bind(addr)
+                    .map_err(|error| ListenError::new(error.to_string()))?;
+                Ok(ExtraListener::Sctp(json_rpc_websockets::serve_sctp(
+                    listener,
+                    Arc::clone(server),
+                )))
+            }
         }
         TransportKind::WebSocketSctp => {
             let listener = json_rpc_tcp::SctpListener::bind(addr)
@@ -700,6 +707,7 @@ enum ExtraListener {
     WsHttp3(json_rpc_websockets::RunningWsHttp3),
     Datagram(DatagramServer),
     Sctp(json_rpc_websockets::RunningSctp),
+    SctpUdp(json_rpc_websockets::RunningSctpUdp),
     WsSctp(json_rpc_websockets::RunningWsSctp),
     Coap(json_rpc_iot::RunningCoap),
     #[cfg(feature = "srt")]
@@ -718,6 +726,7 @@ impl ExtraListener {
             Self::WsHttp3(running) => running.local_addr(),
             Self::Datagram(running) => running.local_addr(),
             Self::Sctp(running) => running.local_addr(),
+            Self::SctpUdp(running) => running.local_addr(),
             Self::WsSctp(running) => running.local_addr(),
             Self::Coap(running) => running.local_addr(),
             #[cfg(feature = "srt")]
@@ -736,6 +745,7 @@ impl ExtraListener {
             Self::WsHttp3(running) => running.set_shutdown_deadline(deadline),
             Self::Datagram(running) => running.set_shutdown_deadline(deadline),
             Self::Sctp(running) => running.set_shutdown_deadline(deadline),
+            Self::SctpUdp(running) => running.set_shutdown_deadline(deadline),
             Self::WsSctp(running) => running.set_shutdown_deadline(deadline),
             Self::Coap(running) => running.set_shutdown_deadline(deadline),
             #[cfg(feature = "srt")]
@@ -754,6 +764,7 @@ impl ExtraListener {
             Self::WsHttp3(running) => running.shutdown().await,
             Self::Datagram(running) => running.shutdown().await,
             Self::Sctp(running) => running.shutdown().await,
+            Self::SctpUdp(running) => running.shutdown().await,
             Self::WsSctp(running) => running.shutdown().await,
             Self::Coap(running) => running.shutdown().await,
             #[cfg(feature = "srt")]
