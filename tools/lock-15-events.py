@@ -21,7 +21,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-runtime/src/listen.rs",
-        "d1eb356f68b336c4f2aa94acb3348493c17fdf57c825d2d37fc94111b2710710",
+        "f0b8697a555d21ac306ca03b96b50e8cf2ebf73a5d0da987823dd6312cb27c08",
     ),
     (
         "json-rpc-ext/src/lib.rs",

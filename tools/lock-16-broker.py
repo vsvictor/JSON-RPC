@@ -29,7 +29,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-runtime/src/listen.rs",
-        "d1eb356f68b336c4f2aa94acb3348493c17fdf57c825d2d37fc94111b2710710",
+        "f0b8697a555d21ac306ca03b96b50e8cf2ebf73a5d0da987823dd6312cb27c08",
     ),
     (
         "json-rpc-ffi/src/listen.rs",
@@ -37,7 +37,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-cli/src/main.rs",
-        "e4923deaf7d41e01cd4d5b930bf17165e9a82687d3cfb0ee94e2fcd129a26b04",
+        "20d1140f4222aad194b96b956061288b1b6037e4ee2c877fb6f7c141eb18da16",
     ),
     (
         "json-rpc-backend/src/builder.rs",

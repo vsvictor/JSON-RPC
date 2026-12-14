@@ -498,6 +498,20 @@ macro_rules! quic_family {
     }};
 }
 
+fn sctp_userspace() -> bool {
+    json_rpc_tcp::sctp_bind_rejected() || json_rpc_tcp::sctp_unavailable().is_some()
+}
+
+async fn listen_sctp_udp(
+    addr: SocketAddr,
+    server: &Arc<RpcServer>,
+) -> Result<ExtraListener, ListenError> {
+    let running = json_rpc_websockets::serve_sctp_udp(addr, Arc::clone(server))
+        .await
+        .map_err(|error| ListenError::new(error.to_string()))?;
+    Ok(ExtraListener::SctpUdp(running))
+}
+
 async fn start_extra(
     kind: TransportKind,
     addr: SocketAddr,
@@ -574,18 +588,17 @@ async fn start_extra(
             datagram(json_rpc_datagram::serve_ws_rudp(addr, Arc::clone(server)).await)
         }
         TransportKind::Sctp => {
-            if json_rpc_tcp::sctp_unavailable().is_some() {
-                let running = json_rpc_websockets::serve_sctp_udp(addr, Arc::clone(server))
-                    .await
-                    .map_err(|error| ListenError::new(error.to_string()))?;
-                Ok(ExtraListener::SctpUdp(running))
+            if sctp_userspace() {
+                listen_sctp_udp(addr, server).await
             } else {
-                let listener = json_rpc_tcp::SctpListener::bind(addr)
-                    .map_err(|error| ListenError::new(error.to_string()))?;
-                Ok(ExtraListener::Sctp(json_rpc_websockets::serve_sctp(
-                    listener,
-                    Arc::clone(server),
-                )))
+                match json_rpc_tcp::SctpListener::bind(addr) {
+                    Ok(listener) => Ok(ExtraListener::Sctp(json_rpc_websockets::serve_sctp(
+                        listener,
+                        Arc::clone(server),
+                    ))),
+                    // The kernel socket did not bind. The same association is the step-1 path.
+                    Err(_) => listen_sctp_udp(addr, server).await,
+                }
             }
         }
         TransportKind::WebSocketSctp => {

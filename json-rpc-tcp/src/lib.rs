@@ -18,8 +18,10 @@
 //! [`DtlsSctpSession`] stays off that path. RFC 6083 puts records from the
 //! `dtls` crate into one user message. RFC 8261 carries opaque bytes inside
 //! DTLS over UDP. This crate does not parse DTLS records and does not build
-//! SCTP chunks for that UDP path. RFC 6951 lives in [`sctp_udp`] and the
-//! catalog turns it on only when [`sctp_unavailable`] is `Some`.
+//! SCTP chunks for that UDP path. RFC 6951 lives in [`sctp_udp`]. The catalog
+//! turns it on when [`sctp_unavailable`] is `Some`, when `IPPROTO_SCTP` `bind`
+//! fails, or when [`sctp_bind_rejected`] is set. A successful bind stays on the
+//! kernel socket.
 //! [`UdpSctpStream::connect_ip`] speaks `IPPROTO_SCTP` and is not the catalog path.
 //!
 //! [`IpfixExporter`] writes one RFC 7011 message for a separate export
@@ -57,7 +59,9 @@ pub use profile::{
     encode_tcp_option, refuse_linger_zero, refuse_md5_signature,
 };
 pub use sctp::{SctpListener, SctpRead, SctpSendFlags, SctpStream, SctpWrite, sctp_unavailable};
-pub use sctp_udp::{UdpSctpListener, UdpSctpRead, UdpSctpStream, UdpSctpWrite, udp_path_allowed};
+pub use sctp_udp::{
+    UdpSctpListener, UdpSctpRead, UdpSctpStream, UdpSctpWrite, sctp_bind_rejected, udp_path_allowed,
+};
 pub use sctp_account::{
     SCTP_MIB_COUNTERS, SCTP_MIB_PROC_PATH, SctpMibSnapshot, parse_sctp_mib, read_sctp_mib,
     refuse_ipfix_export,

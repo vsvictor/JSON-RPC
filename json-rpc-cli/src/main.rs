@@ -857,7 +857,7 @@ async fn connect_transport(
                 )
                 .await?;
                 observe(transport, method, params, config).await
-            } else if json_rpc::sctp_unavailable().is_some() {
+            } else if json_rpc::sctp_bind_rejected() || json_rpc::sctp_unavailable().is_some() {
                 let transport = connect_sctp(
                     config.request_timeout,
                     json_rpc::UdpSctpClientTransport::connect(address),

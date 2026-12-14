@@ -1,11 +1,12 @@
 //! Userspace SCTP for the catalog name `sctp` when the kernel refuses it.
 //!
-//! [`crate::sctp`] stays the kernel association. This module runs only when
-//! [`udp_path_allowed`] is true, which is [`crate::sctp_unavailable`] returning
-//! `Some`. `ws-sctp` does not call it. One association is one-to-one. The UDP
-//! body is one RFC 9260 packet (common header, CRC32c, chunks) as RFC 6951
-//! describes, and the SCTP ports are the UDP ports. Stream 0 and PPID 0 carry
-//! one user record. The 4-byte length on [`UdpSctpRead`] stays local.
+//! [`crate::sctp`] stays the kernel association. The catalog starts this module
+//! when [`udp_path_allowed`] is true, when `IPPROTO_SCTP` `bind` fails, or when
+//! [`sctp_bind_rejected`] is set. A successful kernel bind does not start it.
+//! `ws-sctp` does not call it. One association is one-to-one. The UDP body is
+//! one RFC 9260 packet (common header, CRC32c, chunks) as RFC 6951 describes,
+//! and the SCTP ports are the UDP ports. Stream 0 and PPID 0 carry one user
+//! record. The 4-byte length on [`UdpSctpRead`] stays local.
 //! [`UdpSctpStream::connect_ip`] is the same association on `IPPROTO_SCTP`.
 //! The catalog does not call it.
 
@@ -56,6 +57,13 @@ const DATA_BEGIN_END: u8 = 0x03;
 /// socket. That call does not replace the kernel path.
 pub fn udp_path_allowed() -> bool {
     crate::sctp_unavailable().is_some()
+}
+
+/// Witness seam. Presence of `JSON_RPC_SCTP_BIND_REJECT` forces catalog `sctp`
+/// onto this module. Unset, a successful kernel bind stays on the kernel socket.
+/// This is not [`crate::sctp_unavailable`] and not the `IPPROTO_SCTP` client seam.
+pub fn sctp_bind_rejected() -> bool {
+    std::env::var_os("JSON_RPC_SCTP_BIND_REJECT").is_some()
 }
 
 /// One packet in, one packet out. UDP and `IPPROTO_SCTP` both use it.
@@ -1451,6 +1459,7 @@ mod tests {
     #[test]
     fn udp_path_follows_the_probe() {
         assert_eq!(udp_path_allowed(), crate::sctp_unavailable().is_some());
+        assert!(!sctp_bind_rejected());
     }
 
     #[tokio::test]

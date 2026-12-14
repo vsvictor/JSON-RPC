@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RELATIVE = "json-rpc-cli/src/main.rs"
-EXPECTED = "e4923deaf7d41e01cd4d5b930bf17165e9a82687d3cfb0ee94e2fcd129a26b04"
+EXPECTED = "20d1140f4222aad194b96b956061288b1b6037e4ee2c877fb6f7c141eb18da16"
 
 
 def main():

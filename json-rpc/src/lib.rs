@@ -29,7 +29,7 @@ pub use json_rpc_server::{
 };
 pub use json_rpc_tcp::{
     Http1ClientTransport, TLS_ALPN, TcpClientTransport, TcpCongestion, TcpProfile,
-    TlsClientTransport, sctp_unavailable,
+    TlsClientTransport, sctp_bind_rejected, sctp_unavailable,
 };
 pub use json_rpc_transport::{
     CancellationToken, Egress, EgressClosed, InboundFuture, JsonRpcProtocol, MessageFlow,
