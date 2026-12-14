@@ -12,7 +12,9 @@ use json_rpc::{
     Message, MessageFlow, Options, RpcClient, RpcClientConfig, RpcClientTransport, RpcId,
     RpcServer, decode_message,
 };
-use json_rpc_iot::{CoapClientTransport, WebSocketCoapClientTransport, serve_coap, serve_ws_coap};
+use json_rpc_iot::{
+    CoapClientTransport, WebSocketCoapClientTransport, serve_coap, serve_ws_coap_udp,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -88,7 +90,7 @@ async fn coap() {
 }
 
 async fn ws_coap() {
-    let server = serve_ws_coap("127.0.0.1:0".parse().unwrap(), Arc::new(dialect_server()))
+    let server = serve_ws_coap_udp("127.0.0.1:0".parse().unwrap(), Arc::new(dialect_server()))
         .await
         .unwrap();
     let transport = WebSocketCoapClientTransport::connect(server.local_addr())

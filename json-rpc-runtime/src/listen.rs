@@ -596,7 +596,7 @@ async fn start_extra(
             Ok(ExtraListener::Coap(running))
         }
         TransportKind::WebSocketCoap => {
-            let running = json_rpc_iot::serve_ws_coap(addr, Arc::clone(server))
+            let running = json_rpc_iot::serve_ws_coap_udp(addr, Arc::clone(server))
                 .await
                 .map_err(|error| ListenError::new(error.to_string()))?;
             Ok(ExtraListener::Coap(running))

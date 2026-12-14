@@ -218,6 +218,19 @@ impl CoapClientTransport {
         })
     }
 
+    /// Bind an ephemeral UDP socket whose CoAP payload is one `WSU2` frame.
+    ///
+    /// This is the client of the name `ws-coap`. It does not open a WebSocket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the bind or connect error.
+    pub async fn connect_wsu2(address: SocketAddr) -> Result<Self, TransportError> {
+        Ok(Self {
+            inner: Inner::connect(address, true).await?,
+        })
+    }
+
     /// Empty confirmable ping. The dispatcher does not see it.
     ///
     /// # Errors
@@ -1123,6 +1136,25 @@ where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
     listen(address, protocol, false, None).await
+}
+
+/// Accept `ws-coap` on UDP until [`RunningCoap::shutdown`].
+///
+/// The POST payload is one `WSU2` frame. A payload without that magic does
+/// not reach the handler and is not a successful body. `serve_coap` stays
+/// raw JSON and does not add the frame.
+///
+/// # Errors
+///
+/// Returns the bind error.
+pub async fn serve_ws_coap_udp<P>(
+    address: SocketAddr,
+    protocol: Arc<P>,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    listen(address, protocol, true, None).await
 }
 
 /// Accept OSCORE CoAP until [`RunningCoap::shutdown`].
@@ -2593,7 +2625,7 @@ mod tests {
 
     use super::{
         ACK_TIMEOUT, CoapClientTransport, DRAW_SCALE, MAX_LATENCY, MAX_RETRANSMIT, OscoreContext,
-        exchange_lifetime, retransmit_delay, serve_coap, serve_coap_oscore,
+        exchange_lifetime, retransmit_delay, serve_coap, serve_coap_oscore, serve_ws_coap_udp,
     };
     use crate::coap_ws::{decode_message, encode_message, read_frame, write_frame, ws_config};
     use crate::serve_ws_coap;
@@ -2908,6 +2940,67 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 4);
         assert_eq!(exchange_lifetime(), Duration::from_secs(247));
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_coap_payload_is_one_wsu2_frame() {
+        let json = br#"{"jsonrpc":"2.0","id":1,"method":"echo","params":["own"]}"#;
+        let ws = serve_ws_coap_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .await
+        .unwrap();
+        let plain = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .await
+        .unwrap();
+        let client = crate::coap_ws::WebSocketCoapClientTransport::connect(ws.local_addr())
+            .await
+            .unwrap();
+        let echoed = client
+            .send(Bytes::from_static(json))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed.as_ref(), json);
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let framed = wsu2::encode_document(json).unwrap();
+        assert!(framed.starts_with(b"WSU2"));
+        assert_eq!(framed[4], 1);
+        let packet = encode(TYPE_CON, CODE_POST, 1, &[0x11], &framed).unwrap();
+        socket.send_to(&packet, ws.local_addr()).await.unwrap();
+        let reply = recv_packet(&socket).await;
+        assert_eq!(reply.code, CODE_CONTENT);
+        assert!(reply.payload.starts_with(b"WSU2"));
+        match wsu2::decode_frame(&reply.payload).unwrap() {
+            wsu2::Frame::Document(document) => assert_eq!(document, json),
+            other => panic!("ws-coap document {other:?}"),
+        }
+
+        let bare = encode(TYPE_CON, CODE_POST, 2, &[0x22], json).unwrap();
+        socket.send_to(&bare, ws.local_addr()).await.unwrap();
+        let silent = silence(&socket).await;
+        assert!(silent.iter().all(|packet| packet.payload != json));
+
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = encode(TYPE_CON, CODE_POST, 1, &[0x33], json).unwrap();
+        other.send_to(&raw, plain.local_addr()).await.unwrap();
+        let plain_reply = recv_packet(&other).await;
+        assert_eq!(plain_reply.payload, json);
+        assert!(!plain_reply.payload.starts_with(b"WSU2"));
+
+        assert!(TcpStream::connect(ws.local_addr()).await.is_err());
+        assert_eq!(exchange_lifetime(), Duration::from_secs(247));
+        ws.shutdown().await;
+        plain.shutdown().await;
     }
 
     #[tokio::test]

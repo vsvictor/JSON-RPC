@@ -72,6 +72,7 @@ pub use coap_dtls::CoapDtlsSession;
 pub use coap_tcp::{serve_coap_tcp, serve_coaps_tcp};
 pub use coap_udp::{
     CoapClientTransport, OscoreContext, RunningCoap, serve_coap, serve_coap_oscore,
+    serve_ws_coap_udp,
 };
 pub use coap_ws::{WebSocketCoapClientTransport, serve_coaps_ws, serve_ws_coap};
 pub use mqtt::{

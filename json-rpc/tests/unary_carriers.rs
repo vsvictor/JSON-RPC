@@ -16,7 +16,9 @@ use std::{
 use json_rpc::{
     DialectPreference, MessageFlow, RpcClient, RpcClientConfig, RpcClientTransport, RpcServer,
 };
-use json_rpc_iot::{CoapClientTransport, WebSocketCoapClientTransport, serve_coap, serve_ws_coap};
+use json_rpc_iot::{
+    CoapClientTransport, WebSocketCoapClientTransport, serve_coap, serve_ws_coap_udp,
+};
 use json_rpc_quic::{H3_ALPN, Http3ClientTransport, QuicProfile, serve_http3};
 use json_rpc_tcp::{Http1ClientTransport, serve_http1};
 use json_rpc_transport::{
@@ -185,7 +187,7 @@ async fn ordered_carriers_echo_2_0_and_a_ping_skips_the_dispatcher() {
         server.shutdown().await;
 
         let (protocol, hits) = counted();
-        let server = serve_ws_coap("127.0.0.1:0".parse().unwrap(), protocol)
+        let server = serve_ws_coap_udp("127.0.0.1:0".parse().unwrap(), protocol)
             .await
             .unwrap();
         let transport = WebSocketCoapClientTransport::connect(server.local_addr())

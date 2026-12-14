@@ -21,7 +21,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-runtime/src/listen.rs",
-        "eb53cb74fba8886087f0b1b56e04ca177d951285842f872cd17cbeb4c190c5ab",
+        "04e7b17ef6bc42f2501ccf30a33cab337e020d686591028f4dc54f2572db1d89",
     ),
     (
         "json-rpc-ext/src/lib.rs",
@@ -33,11 +33,11 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/src/coap_udp.rs",
-        "d40e029ebe3adad42c293b45d4c66cddaa0b91b92c5924828ef7e35701b2f00c",
+        "f1b34acba8e01af26ba39f6be29ef3599c502c12ceb3181bf7b47434e6f2cbdf",
     ),
     (
         "json-rpc-iot/src/coap_ws.rs",
-        "7703b2438551c563b43690b0ed28628c851765c1f4ec7783a21819d7b51389cb",
+        "1424538bc808efba20c9f8403c76d20ddafb7dcee52cb476c0a66bc58f5599d1",
     ),
     (
         "json-rpc-iot/src/broker_server.rs",

@@ -1,11 +1,13 @@
-//! CoAP over WebSocket (RFC 8323) for `ws-coap`.
+//! TCP CoAP WebSocket for `serve_ws_coap` and `serve_coaps_ws`.
 //!
-//! One TCP connection is one JSON-RPC session. The handshake offers
-//! subprotocol `coap` on `/.well-known/coap`. Each side then sends CSM
-//! `00 e1` before any document. A binary frame is one CoAP message with
-//! Len = 0: no version, type, or message id. The JSON document is the CoAP
-//! payload. `WSU2` is rejected. Option 9 has no context on this socket.
-//! `coaps+ws` is this listener on TLS. The first CSM stays `00 e1`.
+//! The name `ws-coap` is not this TCP listener. That name is UDP:
+//! `serve_ws_coap_udp` and `WebSocketCoapClientTransport` put one `WSU2`
+//! frame in the CoAP payload and do not open a WebSocket.
+//!
+//! `serve_ws_coap` remains the TCP handshake on `/.well-known/coap` with
+//! subprotocol `coap` and CSM `00 e1`. `serve_coaps_ws` is that handshake
+//! on TLS. Their first CSM stays `00 e1`. A binary frame there is one CoAP
+//! message with Len = 0. `WSU2` on that TCP socket is rejected.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,14 +31,12 @@ use json_rpc_transport::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
+    sync::mpsc,
 };
 use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async_with_config, client_async_with_config,
+    WebSocketStream, accept_hdr_async_with_config,
     tungstenite::{
         self,
-        client::ClientRequestBuilder,
         handshake::server::{ErrorResponse, Request, Response},
         http::{StatusCode, header},
         protocol::WebSocketConfig,
@@ -48,12 +48,11 @@ use crate::coap::{
     decode as decode_udp, encode_with, split_body, TYPE_CON,
 };
 use crate::coap_udp::{
-    EchoSlot, ObserveReorder, RequestBody, RunningCoap, document_options, echo_on_first_frame_only,
-    issued_echo, note_post_echo, reorder_observe, request_is_stream, take_request,
+    EchoSlot, RequestBody, RunningCoap, document_options, echo_on_first_frame_only,
+    issued_echo, note_post_echo, request_is_stream, take_request,
 };
 
 const CSM: &[u8] = &[0x00, 0xE1];
-const EMPTY_PING: &[u8] = &[0x00, 0x00];
 const CODE_CSM: u8 = 0xE1;
 const CODE_PING_SIGNAL: u8 = 0xE2;
 const CODE_PONG_SIGNAL: u8 = 0xE3;
@@ -124,14 +123,6 @@ fn accept_coap(request: &Request, mut response: Response) -> Result<Response, Er
         header::HeaderValue::from_static("coap"),
     );
     Ok(response)
-}
-
-fn selected_coap(response: &tungstenite::http::Response<Option<Vec<u8>>>) -> bool {
-    response
-        .headers()
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|text| text.trim() == "coap")
 }
 
 /// Len = 0 CoAP message. The UDP encoder writes the options; the 4-byte
@@ -505,15 +496,6 @@ fn decode_signal(bytes: &[u8]) -> Result<(u8, Vec<u8>), TransportError> {
     Ok((code, bytes[2..].to_vec()))
 }
 
-fn json_lacks_id(document: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(document) else {
-        return false;
-    };
-    value
-        .as_object()
-        .is_some_and(|object| !object.contains_key("id"))
-}
-
 fn alloc_token(ids: &AtomicU16) -> Vec<u8> {
     loop {
         let id = ids.fetch_add(1, Ordering::Relaxed);
@@ -523,112 +505,41 @@ fn alloc_token(ids: &AtomicU16) -> Vec<u8> {
     }
 }
 
-/// CoAP client on one WebSocket. A stream keeps one token.
+/// UDP client of the name `ws-coap`. A stream keeps one token.
+///
+/// `connect` binds a UDP socket. The CoAP payload is one `WSU2` frame.
+/// It does not open a WebSocket, `/.well-known/coap`, subprotocol `coap`,
+/// or CSM `00 e1`.
 pub struct WebSocketCoapClientTransport {
-    cmds: mpsc::Sender<Cmd>,
-    task: JoinHandle<()>,
-    observer: Arc<Mutex<Option<SessionObserver>>>,
-}
-
-enum Cmd {
-    Unary {
-        message: Bytes,
-        done: oneshot::Sender<Result<Option<Bytes>, TransportError>>,
-    },
-    Stream {
-        message: Bytes,
-        frames: mpsc::Sender<Result<Bytes, TransportError>>,
-        wrote: oneshot::Sender<Result<(), TransportError>>,
-    },
-    Ping {
-        done: oneshot::Sender<Result<(), TransportError>>,
-    },
-}
-
-impl Drop for WebSocketCoapClientTransport {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    inner: crate::CoapClientTransport,
 }
 
 impl WebSocketCoapClientTransport {
-    /// Open `ws://{address}/.well-known/coap` and exchange CSM `00 e1`.
-    ///
-    /// The client writes its CSM before it reads the server CSM.
+    /// Bind UDP and connect it to `address`.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError`] when the TCP connection, the handshake,
-    /// the subprotocol, or the CSM exchange fails.
+    /// Returns the bind or connect error.
     pub async fn connect(address: SocketAddr) -> Result<Self, TransportError> {
-        let stream = TcpStream::connect(address).await.map_err(failed)?;
-        let uri = format!("ws://{address}/.well-known/coap")
-            .parse()
-            .map_err(failed)?;
-        let request = ClientRequestBuilder::new(uri).with_sub_protocol("coap");
-        let (mut ws, response) =
-            client_async_with_config(request, stream, Some(ws_config()))
-                .await
-                .map_err(failed)?;
-        if !selected_coap(&response) {
-            return Err(TransportError::new("ws-coap subprotocol"));
-        }
-        write_frame(&mut ws, csm_message()).await.map_err(failed)?;
-        loop {
-            match read_frame(&mut ws).await {
-                Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == CSM => break,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                _ => return Err(TransportError::new("ws-coap CSM missing")),
-            }
-        }
-        let observer = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::channel(8);
-        let task_observer = Arc::clone(&observer);
-        let task = tokio::spawn(async move {
-            client_loop(ws, rx, task_observer).await;
-        });
         Ok(Self {
-            cmds: tx,
-            task,
-            observer,
+            inner: crate::CoapClientTransport::connect_wsu2(address).await?,
         })
     }
 
-    /// One binary frame with code 0.00. The handler is not called.
+    /// Empty confirmable ping. The dispatcher does not see it.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError`] when the write is not accepted.
+    /// Returns [`TransportError`] when the reply is not an empty acknowledgement
+    /// or an empty Reset.
     pub async fn ping(&self) -> Result<(), TransportError> {
-        let (done, rx) = oneshot::channel();
-        self.cmds
-            .send(Cmd::Ping { done })
-            .await
-            .map_err(|_| TransportError::new("ws-coap closed"))?;
-        rx.await
-            .map_err(|_| TransportError::new("ws-coap closed"))?
-    }
-
-    fn set_observer(&self, observer: SessionObserver) {
-        let mut slot = self
-            .observer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *slot = Some(observer);
+        self.inner.ping().await
     }
 }
 
 impl RpcClientTransport for WebSocketCoapClientTransport {
     fn send<'a>(&'a self, message: Bytes) -> ClientTransportFuture<'a> {
-        Box::pin(async move {
-            let (done, rx) = oneshot::channel();
-            self.cmds
-                .send(Cmd::Unary { message, done })
-                .await
-                .map_err(|_| TransportError::new("ws-coap closed"))?;
-            rx.await
-                .map_err(|_| TransportError::new("ws-coap closed"))?
-        })
+        self.inner.send(message)
     }
 
     fn message_flow(&self) -> MessageFlow {
@@ -649,273 +560,18 @@ impl RpcClientTransport for WebSocketCoapClientTransport {
         cancel: CancellationToken,
         buffer: usize,
     ) -> ExchangeFuture<'a> {
-        let _ = cancel;
-        Box::pin(async move {
-            if message.len() > MAX_MESSAGE_BYTES {
-                return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
-            }
-            let (tx, rx) = mpsc::channel(buffer.max(1));
-            if request_is_stream(&message) {
-                let (wrote, wrote_rx) = oneshot::channel();
-                self.cmds
-                    .send(Cmd::Stream {
-                        message,
-                        frames: tx,
-                        wrote,
-                    })
-                    .await
-                    .map_err(|_| TransportError::new("ws-coap closed"))?;
-                wrote_rx
-                    .await
-                    .map_err(|_| TransportError::new("ws-coap closed"))??;
-            } else {
-                match self.send(message).await {
-                    Ok(Some(body)) => {
-                        let _ = tx.send(Ok(body)).await;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = tx.send(Err(error)).await;
-                    }
-                }
-            }
-            Ok(rx)
-        })
+        self.inner.open_exchange(message, cancel, buffer)
     }
 
     fn set_session_observer(&self, observer: SessionObserver) {
-        self.set_observer(observer);
+        self.inner.set_session_observer(observer);
     }
 }
 
-struct ClientState {
-    ids: AtomicU16,
-    unary: HashMap<Vec<u8>, oneshot::Sender<Result<Option<Bytes>, TransportError>>>,
-    streams: HashMap<Vec<u8>, mpsc::Sender<Result<Bytes, TransportError>>>,
-    blocks: HashMap<Vec<u8>, BlockAssembly>,
-    observe: HashMap<Vec<u8>, ObserveReorder>,
-}
-
-impl ClientState {
-    fn fail_all(&mut self) {
-        for (_, done) in self.unary.drain() {
-            let _ = done.send(Err(TransportError::new("ws-coap closed")));
-        }
-        self.streams.clear();
-    }
-}
-
-async fn client_loop(
-    mut ws: Ws,
-    mut cmds: mpsc::Receiver<Cmd>,
-    observer: Arc<Mutex<Option<SessionObserver>>>,
-) {
-    let mut state = ClientState {
-        ids: AtomicU16::new(1),
-        unary: HashMap::new(),
-        streams: HashMap::new(),
-        blocks: HashMap::new(),
-        observe: HashMap::new(),
-    };
-    loop {
-        enum Tick {
-            Socket(Option<Result<Message, tungstenite::Error>>),
-            Command(Option<Cmd>),
-        }
-        let tick = tokio::select! {
-            biased;
-            msg = read_frame(&mut ws) => Tick::Socket(msg),
-            cmd = cmds.recv() => Tick::Command(cmd),
-        };
-        match tick {
-            Tick::Command(None) | Tick::Socket(None) | Tick::Socket(Some(Err(_))) => {
-                state.fail_all();
-                break;
-            }
-            Tick::Command(Some(cmd)) => {
-                if handle_cmd(&mut ws, &mut state, cmd).await.is_err() {
-                    state.fail_all();
-                    break;
-                }
-            }
-            Tick::Socket(Some(Ok(message))) => match handle_client_message(&mut state, &observer, message).await
-            {
-                ClientAction::Close => {
-                    state.fail_all();
-                    break;
-                }
-                ClientAction::Stay => {}
-                ClientAction::Pong(token) => {
-                    let Ok(pong) = encode_signal(CODE_PONG_SIGNAL, &token) else {
-                        state.fail_all();
-                        break;
-                    };
-                    if write_frame(&mut ws, Message::binary(pong)).await.is_err() {
-                        state.fail_all();
-                        break;
-                    }
-                }
-            },
-        }
-    }
-}
-
-async fn handle_cmd(
-    ws: &mut Ws,
-    state: &mut ClientState,
-    cmd: Cmd,
-) -> Result<(), TransportError> {
-    match cmd {
-        Cmd::Ping { done } => {
-            let result = write_frame(ws, Message::binary(Bytes::from_static(EMPTY_PING)))
-                .await
-                .map_err(failed);
-            let _ = done.send(result);
-            Ok(())
-        }
-        Cmd::Unary { message, done } => match write_request(ws, state, &message, false).await {
-            Ok(token) => {
-                state.unary.insert(token, done);
-                Ok(())
-            }
-            Err(error) => {
-                let _ = done.send(Err(error));
-                Ok(())
-            }
-        },
-        Cmd::Stream {
-            message,
-            frames,
-            wrote,
-        } => match write_request(ws, state, &message, true).await {
-            Ok(token) => {
-                state.streams.insert(token, frames);
-                let _ = wrote.send(Ok(()));
-                Ok(())
-            }
-            Err(error) => {
-                let _ = wrote.send(Err(error));
-                Ok(())
-            }
-        },
-    }
-}
-
-async fn write_request(
-    ws: &mut Ws,
-    state: &mut ClientState,
-    message: &[u8],
-    _stream: bool,
-) -> Result<Vec<u8>, TransportError> {
-    if message.len() > MAX_MESSAGE_BYTES {
-        return Err(TransportError::new("document exceeds MAX_MESSAGE_BYTES"));
-    }
-    let token = alloc_token(&state.ids);
-    let options = document_options(message);
-    let pieces = split_body(token.len(), options, message, true)?;
-    for (opts, chunk) in &pieces {
-        let bytes = encode_message(CODE_POST, &token, opts, chunk)?;
-        write_frame(ws, Message::binary(bytes)).await.map_err(failed)?;
-    }
-    Ok(token)
-}
-
-enum ClientAction {
-    Stay,
-    Close,
-    Pong(Vec<u8>),
-}
-
-/// `Close` ends the socket. A CoAP Ping asks the caller to write a Pong.
-async fn handle_client_message(
-    state: &mut ClientState,
-    observer: &Mutex<Option<SessionObserver>>,
-    message: Message,
-) -> ClientAction {
-    let bytes = match message {
-        Message::Ping(_) | Message::Pong(_) => return ClientAction::Stay,
-        Message::Binary(bytes) => bytes,
-        Message::Text(_) | Message::Close(_) | Message::Frame(_) => return ClientAction::Close,
-    };
-    if len_rejected(&bytes) {
-        return ClientAction::Close;
-    }
-    if let Some(token) = coap_ping_token(&bytes) {
-        return ClientAction::Pong(token);
-    }
-    let Ok(mut packet) = decode_message(&bytes) else {
-        return ClientAction::Stay;
-    };
-    if signal_closes(packet.code) {
-        return ClientAction::Close;
-    }
-    if packet.code == CODE_EMPTY {
-        if let Some(done) = state.unary.remove(&packet.token) {
-            let _ = done.send(Ok(None));
-        }
-        return ClientAction::Stay;
-    }
-    if let Some(block) = packet.block2.clone() {
-        let token = packet.token.clone();
-        let joined = {
-            let assembly = state.blocks.entry(token.clone()).or_default();
-            assembly.push(&block, packet.payload.clone())
-        };
-        let Some(joined) = joined else {
-            return ClientAction::Stay;
-        };
-        state.blocks.remove(&token);
-        packet.payload = joined;
-        packet.block2 = None;
-    }
-    if packet.payload.starts_with(b"WSU2") {
-        return ClientAction::Stay;
-    }
-    if let Some(done) = state.unary.remove(&packet.token) {
-        if packet.code != CODE_CONTENT {
-            let _ = done.send(Err(TransportError::new(format!(
-                "CoAP response code {}",
-                packet.code
-            ))));
-        } else if packet.payload.len() > MAX_MESSAGE_BYTES {
-            let _ = done.send(Err(TransportError::new(
-                "document exceeds MAX_MESSAGE_BYTES",
-            )));
-        } else {
-            let _ = done.send(Ok(Some(Bytes::from(packet.payload))));
-        }
-        return ClientAction::Stay;
-    }
-    if packet.code == CODE_CONTENT
-        && let Some(tx) = state.streams.get(&packet.token).cloned()
-    {
-        if tx.send(Ok(Bytes::from(packet.payload))).await.is_err() {
-            state.streams.remove(&packet.token);
-        }
-        return ClientAction::Stay;
-    }
-    if packet.code == CODE_CONTENT && json_lacks_id(&packet.payload) {
-        let document = Bytes::from(packet.payload);
-        let ready = match packet.observe {
-            Some(number) => {
-                reorder_observe(&mut state.observe, &packet.token, number, document)
-            }
-            None => vec![document],
-        };
-        let call = observer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(call) = call {
-            for document in ready {
-                call.observe(document).await;
-            }
-        }
-    }
-    ClientAction::Stay
-}
-
-/// Accept `ws-coap` until [`RunningCoap::shutdown`].
+/// Accept the TCP CoAP WebSocket until [`RunningCoap::shutdown`].
+///
+/// This is not the listener of the name `ws-coap`. That name calls
+/// [`crate::serve_ws_coap_udp`].
 ///
 /// # Errors
 ///
@@ -1484,7 +1140,7 @@ mod tests {
     };
     use tokio::{
         io::{AsyncRead, AsyncWrite},
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         sync::mpsc,
         time::timeout,
     };
@@ -1493,7 +1149,7 @@ mod tests {
         tungstenite::{client::ClientRequestBuilder, http::header, Message},
     };
 
-    use super::{accept_coap, csm_message, CSM, *};
+    use super::{csm_message, CSM, *};
     use crate::coap::{Block, CODE_CONTENT, CODE_POST, MAX_PACKET, WireOptions};
     use crate::coap_udp::document_options;
 
@@ -1729,41 +1385,15 @@ mod tests {
         assert!(packet.block2.is_none());
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = listener.local_addr().unwrap();
-        let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket =
-                accept_hdr_async_with_config(stream, accept_coap, Some(ws_config()))
-                    .await
-                    .unwrap();
-            write_frame(&mut socket, csm_message()).await.unwrap();
-            loop {
-                match read_frame(&mut socket).await {
-                    Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == CSM => {}
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let request = decode_message(&bytes).unwrap();
-                        assert_eq!(request.uri_path.as_deref(), Some(b"rpc".as_slice()));
-                        assert_eq!(request.content_format, Some(50));
-                        assert!(!request.payload.starts_with(b"WSU2"));
-                        assert_eq!(request.payload, br#"{"method":"rpc"}"#);
-                        assert_eq!(bytes[0] >> 4, 0);
-                        let reply = encode_message(
-                            CODE_CONTENT,
-                            &request.token,
-                            &document_options(&request.payload),
-                            &request.payload,
-                        )
-                        .unwrap();
-                        write_frame(&mut socket, Message::binary(reply)).await.unwrap();
-                        break;
-                    }
-                    other => panic!("peer frame {other:?}"),
-                }
-            }
-        });
-        let client = WebSocketCoapClientTransport::connect(peer_addr)
+        let framed = crate::serve_ws_coap_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .await
+        .unwrap();
+        let client = WebSocketCoapClientTransport::connect(framed.local_addr())
             .await
             .unwrap();
         let response = client
@@ -1772,7 +1402,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(response.as_ref(), br#"{"method":"rpc"}"#);
-        peer.await.unwrap();
+        framed.shutdown().await;
         server.shutdown().await;
     }
 
