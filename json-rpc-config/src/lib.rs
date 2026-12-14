@@ -42,6 +42,11 @@ pub struct ProcessConfig {
     pub server_name: Option<String>,
     /// Missed pongs from `JSON_RPC_MAX_MISSED_PONGS`. The default is 3.
     pub max_missed_pongs: u32,
+    /// Ping interval from `JSON_RPC_PING_FREQUENCY_MS`.
+    ///
+    /// A missing or empty variable stays `None`. A positive number of
+    /// milliseconds becomes `Some`. Zero is rejected.
+    pub ping_frequency: Option<Duration>,
     /// Reconnect pause from `JSON_RPC_RECONNECT_COOLDOWN_MS`. The default is zero.
     pub reconnect_pause: Duration,
     /// `JSON_RPC_TCP_NODELAY`. The default is `true`.
@@ -78,6 +83,7 @@ impl Default for ProcessConfig {
             ca_path: None,
             server_name: None,
             max_missed_pongs: 3,
+            ping_frequency: None,
             reconnect_pause: Duration::ZERO,
             tcp_no_delay: true,
             tcp_congestion: TcpCongestion::Cubic,
@@ -127,6 +133,8 @@ impl ProcessConfig {
     /// with no sign and no spaces inside the digits:
     /// `JSON_RPC_REQUEST_TIMEOUT_MS`, `JSON_RPC_OUTBOUND_QUEUE`,
     /// `JSON_RPC_MAX_IN_FLIGHT`, and `JSON_RPC_STREAM_BUFFER`.
+    /// `JSON_RPC_PING_FREQUENCY_MS` is the same kind of positive integer.
+    /// It sets [`Self::ping_frequency`]. A missing or empty value stays `None`.
     ///
     /// # Errors
     ///
@@ -217,10 +225,15 @@ impl ProcessConfig {
         Self::from_lookup(|name| Ok(values.get(name).cloned()))
     }
 
-    /// Client liveness. `ping_frequency` stays `None`, so the ping loop does not start.
+    /// Client liveness from this process.
+    ///
+    /// `ping_frequency` is `JSON_RPC_PING_FREQUENCY_MS` when that variable is
+    /// a positive number of milliseconds. A missing or empty variable stays
+    /// `None`, and the ping loop does not start. `max_missed_pongs` is the
+    /// stored limit.
     pub fn liveness(&self) -> ClientLivenessConfig {
         ClientLivenessConfig {
-            ping_frequency: None,
+            ping_frequency: self.ping_frequency,
             max_missed_pongs: self.max_missed_pongs,
         }
     }
@@ -358,6 +371,10 @@ impl ProcessConfig {
             let value = positive_u64("JSON_RPC_MAX_MISSED_PONGS", &text)?;
             config.max_missed_pongs = u32::try_from(value)
                 .map_err(|_| ConfigError::new("JSON_RPC_MAX_MISSED_PONGS does not fit in u32"))?;
+        }
+        if let Some(text) = present(&mut lookup, "JSON_RPC_PING_FREQUENCY_MS")? {
+            let millis = positive_u64("JSON_RPC_PING_FREQUENCY_MS", &text)?;
+            config.ping_frequency = Some(Duration::from_millis(millis));
         }
         if let Some(text) = present(&mut lookup, "JSON_RPC_RECONNECT_COOLDOWN_MS")? {
             let millis = nonnegative_u64("JSON_RPC_RECONNECT_COOLDOWN_MS", &text)?;
@@ -558,6 +575,7 @@ fn known_key(name: &str) -> bool {
             | "JSON_RPC_CA"
             | "JSON_RPC_SERVER_NAME"
             | "JSON_RPC_MAX_MISSED_PONGS"
+            | "JSON_RPC_PING_FREQUENCY_MS"
             | "JSON_RPC_RECONNECT_COOLDOWN_MS"
             | "JSON_RPC_TCP_NODELAY"
             | "JSON_RPC_TCP_CONGESTION"
@@ -1061,6 +1079,7 @@ mod tests {
                 ("JSON_RPC_HOST", " "),
                 ("JSON_RPC_CERT", ""),
                 ("JSON_RPC_MAX_MISSED_PONGS", " "),
+                ("JSON_RPC_PING_FREQUENCY_MS", ""),
                 ("JSON_RPC_RECONNECT_COOLDOWN_MS", ""),
                 ("JSON_RPC_TCP_NODELAY", " "),
                 ("JSON_RPC_TCP_CONGESTION", ""),
@@ -1280,5 +1299,128 @@ mod tests {
         assert_eq!(seen.len(), kinds.len());
         assert!(ProcessConfig::transport_by_name("").is_none());
         assert!(ProcessConfig::transport_by_name("not-a-transport").is_none());
+    }
+
+    struct PingCarrier {
+        pings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        documents: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ping: bool,
+    }
+
+    impl PingCarrier {
+        fn new(ping: bool) -> Self {
+            Self {
+                pings: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                documents: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                ping,
+            }
+        }
+    }
+
+    impl json_rpc::RpcClientTransport for PingCarrier {
+        fn send<'a>(
+            &'a self,
+            _message: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Option<bytes::Bytes>, json_rpc::TransportError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let documents = std::sync::Arc::clone(&self.documents);
+            Box::pin(async move {
+                documents.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            })
+        }
+
+        fn supports_transport_ping(&self) -> bool {
+            self.ping
+        }
+
+        fn transport_ping<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), json_rpc::TransportError>> + Send + 'a,
+            >,
+        > {
+            let pings = std::sync::Arc::clone(&self.pings);
+            Box::pin(async move {
+                pings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    fn client_from(process: &ProcessConfig) -> json_rpc::RpcClientConfig {
+        json_rpc::RpcClientConfig {
+            liveness: process.liveness(),
+            ..json_rpc::RpcClientConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_frequency_reaches_the_client_only_from_the_caller() {
+        let missing = load(&[]).expect("missing");
+        assert_eq!(missing.liveness().ping_frequency, None);
+        assert_eq!(missing.liveness().max_missed_pongs, 3);
+
+        let second = load(&[("JSON_RPC_PING_FREQUENCY_MS", "1000")]).expect("1000");
+        assert_eq!(
+            second.liveness().ping_frequency,
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(second.liveness().max_missed_pongs, 3);
+
+        let empty = load(&[("JSON_RPC_PING_FREQUENCY_MS", "")]).expect("empty");
+        assert_eq!(empty.liveness().ping_frequency, None);
+
+        let zero = load(&[("JSON_RPC_PING_FREQUENCY_MS", "0")]).expect_err("zero");
+        assert_eq!(
+            zero.to_string(),
+            "JSON_RPC_PING_FREQUENCY_MS is not a positive integer"
+        );
+
+        let period = Duration::from_millis(40);
+        let frequent = load(&[("JSON_RPC_PING_FREQUENCY_MS", "40")]).expect("40");
+        let carrier = PingCarrier::new(true);
+        let pings = std::sync::Arc::clone(&carrier.pings);
+        let documents = std::sync::Arc::clone(&carrier.documents);
+        let client = json_rpc::RpcClient::new_with_config(carrier, client_from(&frequent))
+            .expect("ping client");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pings.load(std::sync::atomic::Ordering::Relaxed) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "transport_ping was not called"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(documents.load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(client);
+
+        let quiet = load(&[]).expect("quiet");
+        let carrier = PingCarrier::new(true);
+        let pings = std::sync::Arc::clone(&carrier.pings);
+        let client =
+            json_rpc::RpcClient::new_with_config(carrier, client_from(&quiet)).expect("quiet");
+        tokio::time::sleep(period).await;
+        assert_eq!(pings.load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(client);
+
+        let carrier = PingCarrier::new(false);
+        let pings = std::sync::Arc::clone(&carrier.pings);
+        let error = match json_rpc::RpcClient::new_with_config(carrier, client_from(&frequent)) {
+            Ok(_client) => panic!("a transport without ping must not start"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("transport ping is not available"),
+            "{error}"
+        );
+        assert_eq!(pings.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

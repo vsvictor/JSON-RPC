@@ -2308,7 +2308,9 @@ dependencies = [
 name = "json-rpc-config"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "json-rpc",
+ "tokio",
 ]
 
 [[package]]
