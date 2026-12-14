@@ -21,7 +21,8 @@
 //! `sctp` uses a kernel SCTP association from `json-rpc-tcp` when
 //! `IPPROTO_SCTP` opens. When that probe fails, `sctp` uses the userspace
 //! association in `json-rpc-tcp`: RFC 9260 chunks in a UDP body (RFC 6951).
-//! `ws-sctp` stays on the kernel association and returns
+//! [`IpSctpClientTransport`] is that association on `IPPROTO_SCTP`. The catalog
+//! does not call it. `ws-sctp` stays on the kernel association and returns
 //! `SCTP is not available` when the probe fails. One user record is one JSON
 //! document on `sctp`, or one `WSU2` frame on `ws-sctp`. That frame is the
 //! project envelope, not RFC 6455.
@@ -39,6 +40,7 @@ pub use client::transports::http1::WsHttp1ClientTransport;
 pub use client::transports::http3::WsHttp3ClientTransport;
 pub use client::transports::quic::WsQuicClientTransport;
 pub use client::transports::sctp::{SctpClientTransport, WsSctpClientTransport};
+pub use client::transports::sctp_ip::IpSctpClientTransport;
 pub use client::transports::sctp_udp::UdpSctpClientTransport;
 #[cfg(feature = "srt")]
 pub use client::transports::srt::{SrtClientTransport, WsSrtClientTransport};

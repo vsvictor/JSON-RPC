@@ -6,6 +6,8 @@
 //! body is one RFC 9260 packet (common header, CRC32c, chunks) as RFC 6951
 //! describes, and the SCTP ports are the UDP ports. Stream 0 and PPID 0 carry
 //! one user record. The 4-byte length on [`UdpSctpRead`] stays local.
+//! [`UdpSctpStream::connect_ip`] is the same association on `IPPROTO_SCTP`.
+//! The catalog does not call it.
 
 use std::{
     io,
@@ -36,6 +38,7 @@ const CHUNK_INIT_ACK: u8 = 2;
 const CHUNK_SACK: u8 = 3;
 const CHUNK_HEARTBEAT: u8 = 4;
 const CHUNK_HEARTBEAT_ACK: u8 = 5;
+const CHUNK_ABORT: u8 = 6;
 const CHUNK_SHUTDOWN: u8 = 7;
 const CHUNK_SHUTDOWN_ACK: u8 = 8;
 const CHUNK_COOKIE_ECHO: u8 = 10;
@@ -53,6 +56,58 @@ const DATA_BEGIN_END: u8 = 0x03;
 /// socket. That call does not replace the kernel path.
 pub fn udp_path_allowed() -> bool {
     crate::sctp_unavailable().is_some()
+}
+
+/// One packet in, one packet out. UDP and `IPPROTO_SCTP` both use it.
+pub(crate) trait PacketPipe: Send + Sync {
+    fn push<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        dest: Option<SocketAddr>,
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'a;
+
+    fn pull<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+        dest: Option<SocketAddr>,
+    ) -> impl std::future::Future<Output = io::Result<Option<usize>>> + Send + 'a;
+}
+
+impl PacketPipe for UdpSocket {
+    async fn push(&self, bytes: &[u8], dest: Option<SocketAddr>) -> io::Result<()> {
+        let n = if let Some(dest) = dest {
+            self.send_to(bytes, dest).await?
+        } else {
+            self.send(bytes).await?
+        };
+        if n != bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short SCTP datagram",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn pull(&self, buf: &mut [u8], dest: Option<SocketAddr>) -> io::Result<Option<usize>> {
+        if let Some(peer) = dest {
+            let (n, from) = match self.recv_from(buf).await {
+                Ok(pair) => pair,
+                Err(error) if ignored_udp(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if from != peer {
+                return Ok(None);
+            }
+            Ok(Some(n))
+        } else {
+            match self.recv(buf).await {
+                Ok(n) => Ok(Some(n)),
+                Err(error) if ignored_udp(&error) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
 }
 
 /// Listener for one userspace association at a time.
@@ -136,7 +191,7 @@ impl UdpSctpStream {
         let socket = UdpSocket::bind(unspecified(addr)).await?;
         socket.connect(addr).await?;
         let local_port = socket.local_addr()?.port();
-        let keys = handshake_client(&socket, local_port, addr.port()).await?;
+        let keys = handshake_client(&socket, local_port, addr.port(), true).await?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let live = Live::open(1, keys, None, inbound_tx);
@@ -146,6 +201,42 @@ impl UdpSctpStream {
             drive_client(socket, live, cmd_rx).await;
         });
         Ok(Self::from_ends(inbound_rx, cmd_tx, 1))
+    }
+
+    /// Handshake with a kernel listener on `IPPROTO_SCTP`.
+    ///
+    /// The State Cookie from INIT-ACK is copied into COOKIE-ECHO. This is
+    /// not the catalog path. `ws-sctp` does not call it. A host without this
+    /// socket returns `SCTP IPPROTO_SCTP crate path is not open`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when the raw socket is refused or the association does
+    /// not finish.
+    pub async fn connect_ip(addr: SocketAddr) -> io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = addr;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SCTP IPPROTO_SCTP crate path is not open",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pipe = crate::sctp_ip::KernelPipe::open(addr).await?;
+            let local_port = pipe.local_port();
+            let keys = handshake_client(&pipe, local_port, addr.port(), false).await?;
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let live = Live::open(1, keys, None, inbound_tx);
+            let hold = cmd_tx.clone();
+            tokio::spawn(async move {
+                let _hold = hold;
+                drive_client(pipe, live, cmd_rx).await;
+            });
+            Ok(Self::from_ends(inbound_rx, cmd_tx, 1))
+        }
     }
 
     /// Split the association into the local reader and the record writer.
@@ -340,6 +431,7 @@ impl Live {
 
 enum Step {
     Stop,
+    Idle,
     Tick,
     Cmd(Cmd),
     Datagram { from: SocketAddr, bytes: Vec<u8> },
@@ -384,6 +476,7 @@ async fn server_loop(
         };
         match step {
             Step::Stop => break,
+            Step::Idle => {}
             Step::Tick => {
                 if let Some(current) = live.as_mut()
                     && !retransmit(current, &socket).await
@@ -423,7 +516,7 @@ async fn server_loop(
 }
 
 async fn drive_client(
-    socket: UdpSocket,
+    socket: impl PacketPipe,
     mut live: Live,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
 ) {
@@ -441,16 +534,18 @@ async fn drive_client(
                 Some(cmd) => Step::Cmd(cmd),
                 None => Step::Stop,
             },
-            rec = socket.recv(&mut buf) => match rec {
-                Ok(n) => Step::Datagram {
+            rec = socket.pull(&mut buf, None) => match rec {
+                Ok(Some(n)) => Step::Datagram {
                     from: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
                     bytes: buf[..n].to_vec(),
                 },
+                Ok(None) => Step::Idle,
                 Err(_) => Step::Stop,
             },
         };
         let keep = match step {
             Step::Stop => false,
+            Step::Idle => true,
             Step::Tick => retransmit(&mut live, &socket).await,
             Step::Cmd(cmd) => on_cmd(&mut live, &socket, cmd).await,
             Step::Datagram { bytes, .. } => on_packet(&mut live, &socket, &bytes).await,
@@ -490,7 +585,12 @@ fn is_fresh_init(bytes: &[u8], local_port: u16, from: SocketAddr, live: Option<&
     true
 }
 
-async fn handshake_client(socket: &UdpSocket, local_port: u16, peer_port: u16) -> io::Result<Keys> {
+async fn handshake_client(
+    socket: &impl PacketPipe,
+    local_port: u16,
+    peer_port: u16,
+    heartbeat: bool,
+) -> io::Result<Keys> {
     let local_tag = fresh_tag();
     let local_tsn = fresh_tag();
     let init = Init {
@@ -519,19 +619,21 @@ async fn handshake_client(socket: &UdpSocket, local_port: u16, peer_port: u16) -
         chunk_of(bytes, local_port, peer_port, local_tag, CHUNK_COOKIE_ACK).is_some()
     })
     .await?;
-    let mut info = [0_u8; 8];
-    info[..4].copy_from_slice(&local_tag.to_be_bytes());
-    info[4..].copy_from_slice(&local_tsn.to_be_bytes());
-    let heartbeat = packet(local_port, peer_port, peer.tag, &chunk_heartbeat(&info));
-    let ack = resend_until(socket, None, &heartbeat, |bytes| {
-        let Some(chunk) = chunk_of(bytes, local_port, peer_port, local_tag, CHUNK_HEARTBEAT_ACK)
-        else {
-            return false;
-        };
-        find_param(chunk.body, PARAM_HEARTBEAT) == Some(info.as_slice())
-    })
-    .await?;
-    let _ = ack;
+    if heartbeat {
+        let mut info = [0_u8; 8];
+        info[..4].copy_from_slice(&local_tag.to_be_bytes());
+        info[4..].copy_from_slice(&local_tsn.to_be_bytes());
+        let heartbeat = packet(local_port, peer_port, peer.tag, &chunk_heartbeat(&info));
+        let ack = resend_until(socket, None, &heartbeat, |bytes| {
+            let Some(chunk) = chunk_of(bytes, local_port, peer_port, local_tag, CHUNK_HEARTBEAT_ACK)
+            else {
+                return false;
+            };
+            find_param(chunk.body, PARAM_HEARTBEAT) == Some(info.as_slice())
+        })
+        .await?;
+        let _ = ack;
+    }
     Ok(Keys {
         local_tag,
         peer_tag: peer.tag,
@@ -543,7 +645,7 @@ async fn handshake_client(socket: &UdpSocket, local_port: u16, peer_port: u16) -
 }
 
 async fn handshake_server(
-    socket: &UdpSocket,
+    socket: &impl PacketPipe,
     local_port: u16,
     peer: SocketAddr,
     init_packet: &[u8],
@@ -625,7 +727,7 @@ fn is_same_init(bytes: &[u8], local_port: u16, peer: SocketAddr, tag: u32) -> bo
 }
 
 async fn resend_until<F>(
-    socket: &UdpSocket,
+    socket: &impl PacketPipe,
     peer: Option<SocketAddr>,
     packet: &[u8],
     mut accept: F,
@@ -655,27 +757,11 @@ where
 }
 
 async fn recv_packet(
-    socket: &UdpSocket,
+    socket: &impl PacketPipe,
     peer: Option<SocketAddr>,
     buf: &mut [u8],
 ) -> io::Result<Option<usize>> {
-    if let Some(peer) = peer {
-        let (n, from) = match socket.recv_from(buf).await {
-            Ok(pair) => pair,
-            Err(error) if ignored_udp(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if from != peer {
-            return Ok(None);
-        }
-        Ok(Some(n))
-    } else {
-        match socket.recv(buf).await {
-            Ok(n) => Ok(Some(n)),
-            Err(error) if ignored_udp(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
+    socket.pull(buf, peer).await
 }
 
 fn ignored_udp(error: &io::Error) -> bool {
@@ -685,7 +771,7 @@ fn ignored_udp(error: &io::Error) -> bool {
     )
 }
 
-async fn on_cmd(live: &mut Live, socket: &UdpSocket, cmd: Cmd) -> bool {
+async fn on_cmd(live: &mut Live, socket: &impl PacketPipe, cmd: Cmd) -> bool {
     let id = match &cmd {
         Cmd::Record { id, .. } | Cmd::Closed { id } => *id,
     };
@@ -720,7 +806,7 @@ async fn on_cmd(live: &mut Live, socket: &UdpSocket, cmd: Cmd) -> bool {
     }
 }
 
-async fn on_packet(live: &mut Live, socket: &UdpSocket, bytes: &[u8]) -> bool {
+async fn on_packet(live: &mut Live, socket: &impl PacketPipe, bytes: &[u8]) -> bool {
     let Some(parsed) = parse(bytes) else {
         return true;
     };
@@ -730,60 +816,79 @@ async fn on_packet(live: &mut Live, socket: &UdpSocket, bytes: &[u8]) -> bool {
     {
         return true;
     }
-    let Some(chunk) = parsed.chunks.first() else {
-        return true;
-    };
-    match chunk.kind {
-        CHUNK_DATA => on_data(live, socket, chunk).await,
-        CHUNK_SACK => {
-            if let Some(cum) = sack_cum(chunk.body) {
-                ack_through(live, cum);
+    let chunks: Vec<(u8, u8, Vec<u8>)> = parsed
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.kind, chunk.flags, chunk.body.to_vec()))
+        .collect();
+    for (kind, flags, body) in chunks {
+        let keep = match kind {
+            CHUNK_ABORT => {
+                live.eof_reader();
+                false
             }
-            true
+            CHUNK_DATA => {
+                let chunk = RawChunk {
+                    kind,
+                    flags,
+                    body: &body,
+                };
+                on_data(live, socket, &chunk).await
+            }
+            CHUNK_SACK => {
+                if let Some(cum) = sack_cum(&body) {
+                    ack_through(live, cum);
+                }
+                true
+            }
+            CHUNK_HEARTBEAT => {
+                let info = find_param(&body, PARAM_HEARTBEAT).unwrap_or(&[]).to_vec();
+                let ack = packet(
+                    live.keys.local_port,
+                    live.keys.peer_port,
+                    live.keys.peer_tag,
+                    &chunk_heartbeat_ack(&info),
+                );
+                emit(socket, live.dest, &ack).await.is_ok()
+            }
+            CHUNK_SHUTDOWN => {
+                live.eof_reader();
+                let ack = packet(
+                    live.keys.local_port,
+                    live.keys.peer_port,
+                    live.keys.peer_tag,
+                    &chunk_shutdown_ack(),
+                );
+                live.phase = Phase::ShutRecv;
+                live.closing = Some(ack.clone());
+                live.close_tries = 0;
+                emit(socket, live.dest, &ack).await.is_ok()
+            }
+            CHUNK_SHUTDOWN_ACK => {
+                let complete = packet(
+                    live.keys.local_port,
+                    live.keys.peer_port,
+                    live.keys.peer_tag,
+                    &chunk_shutdown_complete(),
+                );
+                let _ = emit(socket, live.dest, &complete).await;
+                live.eof_reader();
+                false
+            }
+            CHUNK_SHUTDOWN_COMPLETE => {
+                live.eof_reader();
+                false
+            }
+            _ => true,
+        };
+        if !keep {
+            return false;
         }
-        CHUNK_HEARTBEAT => {
-            let info = find_param(chunk.body, PARAM_HEARTBEAT).unwrap_or(&[]);
-            let ack = packet(
-                live.keys.local_port,
-                live.keys.peer_port,
-                live.keys.peer_tag,
-                &chunk_heartbeat_ack(info),
-            );
-            emit(socket, live.dest, &ack).await.is_ok()
-        }
-        CHUNK_SHUTDOWN => {
-            live.eof_reader();
-            let ack = packet(
-                live.keys.local_port,
-                live.keys.peer_port,
-                live.keys.peer_tag,
-                &chunk_shutdown_ack(),
-            );
-            live.phase = Phase::ShutRecv;
-            live.closing = Some(ack.clone());
-            live.close_tries = 0;
-            emit(socket, live.dest, &ack).await.is_ok()
-        }
-        CHUNK_SHUTDOWN_ACK => {
-            let complete = packet(
-                live.keys.local_port,
-                live.keys.peer_port,
-                live.keys.peer_tag,
-                &chunk_shutdown_complete(),
-            );
-            let _ = emit(socket, live.dest, &complete).await;
-            live.eof_reader();
-            false
-        }
-        CHUNK_SHUTDOWN_COMPLETE => {
-            live.eof_reader();
-            false
-        }
-        _ => true,
     }
+    true
 }
 
-async fn on_data(live: &mut Live, socket: &UdpSocket, chunk: &RawChunk<'_>) -> bool {
+async fn on_data(live: &mut Live, socket: &impl PacketPipe, chunk: &RawChunk<'_>) -> bool {
     let Some(data) = decode_data(chunk) else {
         return true;
     };
@@ -845,7 +950,7 @@ fn tsn_le(tsn: u32, cum: u32) -> bool {
     cum.wrapping_sub(tsn) < (1 << 31)
 }
 
-async fn retransmit(live: &mut Live, socket: &UdpSocket) -> bool {
+async fn retransmit(live: &mut Live, socket: &impl PacketPipe) -> bool {
     if let Some(packet) = live.closing.clone() {
         live.close_tries = live.close_tries.saturating_add(1);
         if live.close_tries >= ATTEMPTS {
@@ -876,19 +981,8 @@ async fn retransmit(live: &mut Live, socket: &UdpSocket) -> bool {
     true
 }
 
-async fn emit(socket: &UdpSocket, dest: Option<SocketAddr>, bytes: &[u8]) -> io::Result<()> {
-    let n = if let Some(dest) = dest {
-        socket.send_to(bytes, dest).await?
-    } else {
-        socket.send(bytes).await?
-    };
-    if n != bytes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "short SCTP datagram",
-        ));
-    }
-    Ok(())
+async fn emit(socket: &impl PacketPipe, dest: Option<SocketAddr>, bytes: &[u8]) -> io::Result<()> {
+    socket.push(bytes, dest).await
 }
 
 struct Init {
@@ -961,11 +1055,41 @@ fn crc32c(data: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn checksum_matches(packet: &[u8]) -> bool {
+    checksum_ok(packet)
+}
+
+/// Write CRC32c into a packet whose checksum field the kernel left at zero.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn fill_checksum(packet: &mut [u8]) {
+    if packet.len() >= 12 {
+        stamp_checksum(packet);
+    }
+}
+
 /// RFC 9260 Appendix A stores the reflected remainder little-endian on the wire.
 fn stamp_checksum(packet: &mut [u8]) {
     packet[8..12].fill(0);
     let crc = crc32c(packet);
     packet[8..12].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// IPv4 header plus the SCTP common header, or nothing when the frame is not protocol 132.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn ipv4_sctp_range(frame: &[u8]) -> Option<(usize, usize)> {
+    if frame.len() < 20 || frame[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = usize::from(frame[0] & 0x0f) * 4;
+    if ihl < 20 || frame.len() < ihl + 12 || frame[9] != 132 {
+        return None;
+    }
+    let total = usize::from(u16::from_be_bytes([frame[2], frame[3]]));
+    if total < ihl + 12 || total > frame.len() {
+        return None;
+    }
+    Some((ihl, total))
 }
 
 fn checksum_ok(packet: &[u8]) -> bool {
@@ -1245,6 +1369,17 @@ mod tests {
     }
 
     #[test]
+    fn zero_checksum_is_filled_for_an_offloaded_packet() {
+        let pkt = packet(1, 2, 0, &chunk_cookie_ack());
+        let mut offloaded = pkt.clone();
+        offloaded[8..12].fill(0);
+        assert!(!checksum_matches(&offloaded));
+        fill_checksum(&mut offloaded);
+        assert_eq!(offloaded, pkt);
+        assert!(parse(&offloaded).is_some());
+    }
+
+    #[test]
     fn data_chunk_is_one_ordered_record() {
         let chunk = chunk_data(7, 1, br#"{"jsonrpc":"2.0"}"#);
         assert_eq!(chunk[0], CHUNK_DATA);
@@ -1280,6 +1415,40 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_sctp_range_starts_after_the_header() {
+        let mut frame = vec![0x45, 0, 0, 32, 0, 0, 0, 0, 64, 132, 0, 0];
+        frame.extend_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+        frame.extend_from_slice(&[0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(frame.len(), 32);
+        assert_eq!(ipv4_sctp_range(&frame), Some((20, 32)));
+        let mut udp = frame.clone();
+        udp[9] = 17;
+        assert_eq!(ipv4_sctp_range(&udp), None);
+        let mut short = frame.clone();
+        short[0] = 0x46;
+        assert_eq!(ipv4_sctp_range(&short), None);
+    }
+
+    #[test]
+    fn cookie_echo_copies_the_peer_parameter() {
+        let cookie = b"linux-state-cookie-not-jrpc";
+        assert_ne!(&cookie[..4], COOKIE_MAGIC);
+        let init = Init {
+            tag: 0x1111_1111,
+            rwnd: A_RWND,
+            out_streams: 1,
+            in_streams: 1,
+            tsn: 0x2222_2222,
+        };
+        let ack = chunk_init_ack(&init, cookie);
+        let found = find_param(&ack[20..], PARAM_COOKIE).expect("cookie");
+        assert_eq!(found, cookie);
+        let echo = chunk_cookie_echo(found);
+        assert_eq!(echo[0], CHUNK_COOKIE_ECHO);
+        assert_eq!(&echo[4..], cookie);
+    }
+
+    #[test]
     fn udp_path_follows_the_probe() {
         assert_eq!(udp_path_allowed(), crate::sctp_unavailable().is_some());
     }
@@ -1297,6 +1466,23 @@ mod tests {
         };
         let text = error.to_string();
         assert!(text.contains(NOT_ESTABLISHED), "{text}");
+        assert!(!text.contains("SCTP is not available"), "{text}");
+        assert!(!text.contains("SCTP connect timed out"), "{text}");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn ip_path_stays_closed_without_the_linux_socket() {
+        let connected =
+            UdpSctpStream::connect_ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))).await;
+        let Err(error) = connected else {
+            panic!("host opened IPPROTO_SCTP");
+        };
+        let text = error.to_string();
+        assert!(
+            text.contains("SCTP IPPROTO_SCTP crate path is not open"),
+            "{text}"
+        );
         assert!(!text.contains("SCTP is not available"), "{text}");
         assert!(!text.contains("SCTP connect timed out"), "{text}");
     }

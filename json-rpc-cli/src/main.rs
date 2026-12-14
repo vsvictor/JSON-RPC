@@ -850,7 +850,14 @@ async fn connect_transport(
             observe(transport, method, params, config).await
         }
         TransportKind::Sctp => {
-            if json_rpc::sctp_unavailable().is_some() {
+            if sctp_crate_path() {
+                let transport = connect_sctp(
+                    config.request_timeout,
+                    json_rpc::IpSctpClientTransport::connect(address),
+                )
+                .await?;
+                observe(transport, method, params, config).await
+            } else if json_rpc::sctp_unavailable().is_some() {
                 let transport = connect_sctp(
                     config.request_timeout,
                     json_rpc::UdpSctpClientTransport::connect(address),
@@ -885,6 +892,10 @@ async fn connect_transport(
         TransportKind::Srt => connect_srt(address, method, params, config, false).await,
         TransportKind::WebSocketSrt => connect_srt(address, method, params, config, true).await,
     }
+}
+
+fn sctp_crate_path() -> bool {
+    std::env::var_os("JSON_RPC_SCTP_CRATE_PATH").is_some()
 }
 
 async fn connect_sctp<T>(

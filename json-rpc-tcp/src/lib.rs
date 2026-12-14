@@ -20,6 +20,7 @@
 //! DTLS over UDP. This crate does not parse DTLS records and does not build
 //! SCTP chunks for that UDP path. RFC 6951 lives in [`sctp_udp`] and the
 //! catalog turns it on only when [`sctp_unavailable`] is `Some`.
+//! [`UdpSctpStream::connect_ip`] speaks `IPPROTO_SCTP` and is not the catalog path.
 //!
 //! [`IpfixExporter`] writes one RFC 7011 message for a separate export
 //! association. The `sctp` reader and writer do not call it.
@@ -34,6 +35,8 @@ mod sctp;
 mod sctp_account;
 mod sctp_profile;
 mod sctp_udp;
+#[cfg(target_os = "linux")]
+mod sctp_ip;
 mod server;
 
 /// ALPN for JSON-RPC over TLS. Callers put this on their `rustls` config.

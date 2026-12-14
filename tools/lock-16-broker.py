@@ -37,7 +37,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-cli/src/main.rs",
-        "d0b9d651d75fbd46774446df2a892774ab153c2da897eb18f749761da758e1b9",
+        "e4923deaf7d41e01cd4d5b930bf17165e9a82687d3cfb0ee94e2fcd129a26b04",
     ),
     (
         "json-rpc-backend/src/builder.rs",
