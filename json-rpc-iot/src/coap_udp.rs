@@ -42,8 +42,10 @@
 //! `127.0.0.1` upstream, a confirmable packet that carries either option is
 //! an acknowledgement `0xA5` with the same message id and token and an empty
 //! body. The handler is not called. One upstream is one POST that carries
-//! neither option, and that response is returned. A packet without those
-//! options stays on the local handler. The OSCORE listener does not read
+//! neither option. `ws-coap` removes one `WSU2` document before that POST
+//! and puts one frame around the upstream body. Code 5.05 stays an empty
+//! body. A packet without those options stays on the local handler. The
+//! OSCORE listener does not read
 //! `JSON_RPC_COAP_PROXY_UPSTREAM` and does not forward.
 
 use std::{
@@ -1220,17 +1222,19 @@ fn proxy_upstream_from_env() -> Option<SocketAddr> {
 /// One confirmable packet that carries option 35 or 39.
 ///
 /// No upstream is an empty ACK `0xA5`. One upstream is one POST without
-/// those options. The client reply is cached. An empty slot is cached when
-/// the upstream does not answer, so a repeat does not POST again.
+/// those options. `ws-coap` unwraps one document frame first and wraps the
+/// upstream body on the way back. The client reply is cached. An empty slot
+/// is cached when the upstream does not answer, so a repeat does not POST again.
 async fn answer_proxy(
     socket: &UdpSocket,
     peer: SocketAddr,
     cache: &mut Cache,
     packet: &Packet,
     upstream: Option<SocketAddr>,
+    wsu2: bool,
 ) {
     let reply = match upstream {
-        Some(addr) => match forward_one(addr, &packet.payload).await {
+        Some(addr) => match forward_framed(addr, &packet.payload, wsu2).await {
             Some((code, body)) => proxy_ack(code, packet.message_id, &packet.token, &body),
             None => None,
         },
@@ -1248,6 +1252,17 @@ async fn answer_proxy(
         }
         None => cache.store_all(peer, packet.message_id, Vec::new()),
     }
+}
+
+async fn forward_framed(
+    upstream: SocketAddr,
+    payload: &[u8],
+    wsu2: bool,
+) -> Option<(u8, Vec<u8>)> {
+    let document = document_of(payload, wsu2)?;
+    let (code, body) = forward_one(upstream, &document).await?;
+    let framed = frame_payload(&body, wsu2)?;
+    Some((code, framed))
 }
 
 async fn forward_one(upstream: SocketAddr, payload: &[u8]) -> Option<(u8, Vec<u8>)> {
@@ -1371,7 +1386,7 @@ where
         }
         if carries_proxy(&packet) {
             if oscore.is_none() {
-                answer_proxy(socket.as_ref(), peer, &mut cache, &packet, proxy).await;
+                answer_proxy(socket.as_ref(), peer, &mut cache, &packet, proxy, wsu2).await;
             }
             continue;
         }
@@ -3319,9 +3334,145 @@ mod tests {
         assert_eq!(forward_hits.load(Ordering::Relaxed), 1);
         assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
 
+        let framed = wsu2::encode_document(body).unwrap();
+        assert!(framed.starts_with(b"WSU2"));
+        assert_eq!(framed[4], 1);
+        assert_eq!(framed[5], 1);
+        let ws_hits = Arc::new(AtomicUsize::new(0));
+        let ws_bare = super::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&ws_hits),
+            }),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ws_denied = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            7,
+            &[0x77, 0x77],
+            &WireOptions {
+                proxy_uri: Some(b"coap://127.0.0.1/echo".to_vec()),
+                ..WireOptions::default()
+            },
+            &framed,
+        )
+        .unwrap();
+        let ws_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ws_socket
+            .send_to(&ws_denied, ws_bare.local_addr())
+            .await
+            .unwrap();
+        let denied = recv_packet(&ws_socket).await;
+        assert_eq!(denied.code, 0xA5);
+        assert_eq!(denied.message_id, 7);
+        assert_eq!(denied.token, [0x77, 0x77]);
+        assert!(denied.payload.is_empty());
+        assert!(denied.size2.is_none());
+        assert!(!denied.payload.starts_with(b"WSU2"));
+        assert_eq!(ws_hits.load(Ordering::Relaxed), 0);
+
+        let ws_forward_hits = Arc::new(AtomicUsize::new(0));
+        let ws_forward = super::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&ws_forward_hits),
+            }),
+            true,
+            None,
+            Some(upstream.local_addr()),
+        )
+        .await
+        .unwrap();
+        let ws_once = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            8,
+            &[0x88, 0x88],
+            &WireOptions {
+                proxy_uri: Some(b"coap://127.0.0.1/echo".to_vec()),
+                ..WireOptions::default()
+            },
+            &framed,
+        )
+        .unwrap();
+        ws_socket
+            .send_to(&ws_once, ws_forward.local_addr())
+            .await
+            .unwrap();
+        let wrapped = recv_packet(&ws_socket).await;
+        assert_eq!(wrapped.code, CODE_CONTENT);
+        assert_eq!(wrapped.message_id, 8);
+        assert_eq!(wrapped.token, [0x88, 0x88]);
+        assert!(wrapped.proxy_uri.is_none());
+        assert!(wrapped.proxy_scheme.is_none());
+        assert_eq!(
+            wrapped.size2,
+            Some(u32::try_from(wrapped.payload.len()).unwrap())
+        );
+        match wsu2::decode_frame(&wrapped.payload).unwrap() {
+            wsu2::Frame::Document(document) => assert_eq!(document, body),
+            other => panic!("ws-coap proxy document {other:?}"),
+        }
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(ws_forward_hits.load(Ordering::Relaxed), 0);
+
+        ws_socket
+            .send_to(&ws_once, ws_forward.local_addr())
+            .await
+            .unwrap();
+        let ws_replay = recv_packet(&ws_socket).await;
+        assert_eq!(ws_replay.payload, wrapped.payload);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(ws_forward_hits.load(Ordering::Relaxed), 0);
+
+        let ws_again = encode_with(
+            TYPE_CON,
+            CODE_POST,
+            9,
+            &[0x99, 0x99],
+            &WireOptions {
+                proxy_uri: Some(b"coap://127.0.0.1/echo".to_vec()),
+                ..WireOptions::default()
+            },
+            &framed,
+        )
+        .unwrap();
+        ws_socket
+            .send_to(&ws_again, ws_forward.local_addr())
+            .await
+            .unwrap();
+        let wrapped_again = recv_packet(&ws_socket).await;
+        assert_eq!(wrapped_again.message_id, 9);
+        match wsu2::decode_frame(&wrapped_again.payload).unwrap() {
+            wsu2::Frame::Document(document) => assert_eq!(document, body),
+            other => panic!("ws-coap proxy document {other:?}"),
+        }
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 4);
+        assert_eq!(ws_forward_hits.load(Ordering::Relaxed), 0);
+
+        let ws_plain = encode(TYPE_CON, CODE_POST, 10, &[0xaa, 0xaa], &framed).unwrap();
+        ws_socket
+            .send_to(&ws_plain, ws_forward.local_addr())
+            .await
+            .unwrap();
+        let ws_local = recv_packet(&ws_socket).await;
+        match wsu2::decode_frame(&ws_local.payload).unwrap() {
+            wsu2::Frame::Document(document) => assert_eq!(document, body),
+            other => panic!("ws-coap local document {other:?}"),
+        }
+        assert_eq!(ws_forward_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 4);
+
         proxy.shutdown().await;
         upstream.shutdown().await;
         forward.shutdown().await;
+        ws_bare.shutdown().await;
+        ws_forward.shutdown().await;
     }
 
     #[tokio::test]
