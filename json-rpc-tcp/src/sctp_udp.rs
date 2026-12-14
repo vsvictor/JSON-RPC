@@ -7,7 +7,8 @@
 //! has no local length and starts with `WSU2`. One association is one-to-one. The UDP body is
 //! one RFC 9260 packet (common header, CRC32c, chunks) as RFC 6951 describes,
 //! and the SCTP ports are the UDP ports. Stream 0 and PPID 0 carry one user
-//! record. The 4-byte length on [`UdpSctpRead`] stays local for `sctp`.
+//! record. The DATA flags byte keeps B and E and sets the RFC 7053 I bit.
+//! U stays clear. The 4-byte length on [`UdpSctpRead`] stays local for `sctp`.
 //! [`UdpSctpRead::bare`] omits it.
 //! [`UdpSctpStream::connect_ip`] is the same association on `IPPROTO_SCTP`.
 //! The catalog does not call it.
@@ -51,6 +52,13 @@ const CHUNK_SHUTDOWN_COMPLETE: u8 = 14;
 const PARAM_HEARTBEAT: u16 = 1;
 const PARAM_COOKIE: u16 = 7;
 const DATA_BEGIN_END: u8 = 0x03;
+/// RFC 7053 I bit. Mask in the DATA flags byte.
+const DATA_SACK_IMMEDIATELY: u8 = 0x08;
+
+/// One ordered user record: B and E set, U clear. The I bit may be either value.
+fn data_is_one_record(flags: u8) -> bool {
+    flags & !DATA_SACK_IMMEDIATELY == DATA_BEGIN_END
+}
 
 /// `true` when the kernel rejected `IPPROTO_SCTP`.
 ///
@@ -915,7 +923,7 @@ async fn on_data(live: &mut Live, socket: &impl PacketPipe, chunk: &RawChunk<'_>
     let Some(data) = decode_data(chunk) else {
         return true;
     };
-    if data.flags != DATA_BEGIN_END || data.stream != 0 || data.ppid != 0 {
+    if !data_is_one_record(data.flags) || data.stream != 0 || data.ppid != 0 {
         return true;
     }
     if data.tsn == live.expect_tsn {
@@ -1292,7 +1300,7 @@ fn chunk_data(tsn: u32, ssn: u16, user: &[u8]) -> Vec<u8> {
     let mut chunk = Vec::with_capacity(len);
     chunk.extend_from_slice(&chunk_header(
         CHUNK_DATA,
-        DATA_BEGIN_END,
+        DATA_BEGIN_END | DATA_SACK_IMMEDIATELY,
         u16::try_from(len).unwrap_or(u16::MAX),
     ));
     chunk.extend_from_slice(&tsn.to_be_bytes());
@@ -1406,9 +1414,12 @@ mod tests {
     fn data_chunk_is_one_ordered_record() {
         let chunk = chunk_data(7, 1, br#"{"jsonrpc":"2.0"}"#);
         assert_eq!(chunk[0], CHUNK_DATA);
-        assert_eq!(chunk[1], DATA_BEGIN_END);
-        assert_eq!(chunk[1] & 0x08, 0);
+        assert_eq!(chunk[1], DATA_BEGIN_END | DATA_SACK_IMMEDIATELY);
+        assert_eq!(chunk[1] & DATA_SACK_IMMEDIATELY, DATA_SACK_IMMEDIATELY);
         assert_eq!(chunk[1] & 0x04, 0);
+        assert!(data_is_one_record(chunk[1]));
+        assert!(data_is_one_record(DATA_BEGIN_END));
+        assert!(!data_is_one_record(DATA_BEGIN_END | 0x04));
         assert_eq!(&chunk[8..10], &0_u16.to_be_bytes());
         assert_eq!(&chunk[12..16], &0_u32.to_be_bytes());
         assert!(parse(&packet(1, 2, 9, &chunk)).is_some());

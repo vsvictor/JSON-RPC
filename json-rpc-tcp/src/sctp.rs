@@ -1365,8 +1365,10 @@ mod platform {
         ///
         /// One-to-one tries `sendmsg` with `SCTP_SNDINFO` and falls back to
         /// `send` when the ancillary data is rejected. Would-block is not a
-        /// rejection. Flags stay clear: no `SCTP_UNORDERED`, `SCTP_ABORT`,
-        /// `SCTP_EOF`, or `SCTP_SACK_IMMEDIATELY`.
+        /// rejection. The record sets `SCTP_SACK_IMMEDIATELY` when the
+        /// platform header names it. `SCTP_UNORDERED`, `SCTP_ABORT`, and
+        /// `SCTP_EOF` stay clear. A missing name leaves the flag at 0, and
+        /// a rejected ancillary `sendmsg` still falls back to `send`.
         ///
         /// # Errors
         ///
@@ -1483,6 +1485,31 @@ mod platform {
         send_plain(fd, payload)
     }
 
+    /// `SCTP_SACK_IMMEDIATELY` from the platform header, or 0 when it has no name.
+    ///
+    /// Linux and Android `linux/sctp.h` define the flag as `1 << 3`. libc 0.2.191
+    /// keeps that constant in a crate-private uapi module, so the header value
+    /// is copied here. FreeBSD exports the name as `0x4000`; the kernel maps
+    /// that bit onto the DATA I bit. Every other target leaves the flag at 0.
+    fn sack_immediately() -> u16 {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            1 << 3
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            libc::SCTP_SACK_IMMEDIATELY as u16
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd"
+        )))]
+        {
+            0
+        }
+    }
+
     fn send_document_info(
         fd: RawFd,
         payload: &[u8],
@@ -1491,7 +1518,7 @@ mod platform {
     ) -> io::Result<()> {
         let info = SndInfo {
             sid: 0,
-            flags: 0,
+            flags: sack_immediately(),
             ppid: 0,
             context: 0,
             assoc_id: assoc,

@@ -13,7 +13,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-tcp/src/sctp.rs",
-        "1e96f4fc0962acda3544c4156c755ffce8f82b14219c90d5533b7367bdc133cd",
+        "decefb4d38328d8d19d08f094a7ce079708a20c01c2ef088928f0bf4a543e70f",
     ),
 )
 
