@@ -19,13 +19,14 @@
 //! Without the feature, `connect` on both names returns `libsrt is not linked`.
 //!
 //! `sctp` uses a kernel SCTP association from `json-rpc-tcp` when
-//! `IPPROTO_SCTP` opens. When that probe fails, `sctp` uses the userspace
-//! association in `json-rpc-tcp`: RFC 9260 chunks in a UDP body (RFC 6951).
-//! [`IpSctpClientTransport`] is that association on `IPPROTO_SCTP`. The catalog
-//! does not call it. `ws-sctp` stays on the kernel association and returns
-//! `SCTP is not available` when the probe fails. One user record is one JSON
-//! document on `sctp`, or one `WSU2` frame on `ws-sctp`. That frame is the
-//! project envelope, not RFC 6455.
+//! `IPPROTO_SCTP` opens. When that probe fails, or when `bind` fails, `sctp`
+//! uses the userspace association in `json-rpc-tcp`: RFC 9260 chunks in a UDP
+//! body (RFC 6951). [`IpSctpClientTransport`] is that association on
+//! `IPPROTO_SCTP`. The catalog does not call it. `ws-sctp` uses the kernel
+//! association when `bind` succeeds. When `bind` fails it uses the same
+//! userspace association, and the user record is one `WSU2` frame. One user
+//! record is one JSON document on `sctp`, or one `WSU2` frame on `ws-sctp`.
+//! That frame is the project envelope, not RFC 6455.
 
 mod client;
 mod envelope;
@@ -41,7 +42,7 @@ pub use client::transports::http3::WsHttp3ClientTransport;
 pub use client::transports::quic::WsQuicClientTransport;
 pub use client::transports::sctp::{SctpClientTransport, WsSctpClientTransport};
 pub use client::transports::sctp_ip::IpSctpClientTransport;
-pub use client::transports::sctp_udp::UdpSctpClientTransport;
+pub use client::transports::sctp_udp::{UdpSctpClientTransport, WsUdpSctpClientTransport};
 #[cfg(feature = "srt")]
 pub use client::transports::srt::{SrtClientTransport, WsSrtClientTransport};
 #[cfg(not(feature = "srt"))]
@@ -57,7 +58,9 @@ pub use server::transports::sctp::{
     RunningSctp, RunningWsSctp, serve_sctp, serve_sctp_with_hook, serve_ws_sctp,
     serve_ws_sctp_with_hook,
 };
-pub use server::transports::sctp_udp::{RunningSctpUdp, serve_sctp_udp};
+pub use server::transports::sctp_udp::{
+    RunningSctpUdp, RunningWsSctpUdp, serve_sctp_udp, serve_ws_sctp_udp,
+};
 #[cfg(feature = "srt")]
 pub use server::transports::srt::{
     RunningSrt, RunningWsSrt, serve_srt, serve_srt_with_hook, serve_ws_srt, serve_ws_srt_with_hook,

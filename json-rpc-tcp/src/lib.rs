@@ -20,8 +20,9 @@
 //! DTLS over UDP. This crate does not parse DTLS records and does not build
 //! SCTP chunks for that UDP path. RFC 6951 lives in [`sctp_udp`]. The catalog
 //! turns it on when [`sctp_unavailable`] is `Some`, when `IPPROTO_SCTP` `bind`
-//! fails, or when [`sctp_bind_rejected`] is set. A successful bind stays on the
-//! kernel socket.
+//! fails, or when [`sctp_bind_rejected`] is set. `ws-sctp` uses that same
+//! association when the bind fails, and the user record starts with `WSU2`.
+//! A successful bind stays on the kernel socket.
 //! [`UdpSctpStream::connect_ip`] speaks `IPPROTO_SCTP` and is not the catalog path.
 //!
 //! [`IpfixExporter`] writes one RFC 7011 message for a separate export

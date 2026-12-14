@@ -379,11 +379,7 @@ fn refuse_before_socket(kind: TransportKind) -> Result<(), String> {
             Some(reason) => Err(reason),
             None => Ok(()),
         },
-        TransportKind::Sctp => Ok(()),
-        TransportKind::WebSocketSctp => match json_rpc::sctp_unavailable() {
-            Some(reason) => Err(reason.to_owned()),
-            None => Ok(()),
-        },
+        TransportKind::Sctp | TransportKind::WebSocketSctp => Ok(()),
         _ => Ok(()),
     }
 }
@@ -874,12 +870,21 @@ async fn connect_transport(
             }
         }
         TransportKind::WebSocketSctp => {
-            let transport = connect_sctp(
-                config.request_timeout,
-                json_rpc::WsSctpClientTransport::connect(address),
-            )
-            .await?;
-            observe(transport, method, params, config).await
+            if json_rpc::sctp_bind_rejected() || json_rpc::sctp_unavailable().is_some() {
+                let transport = connect_sctp(
+                    config.request_timeout,
+                    json_rpc::WsUdpSctpClientTransport::connect(address),
+                )
+                .await?;
+                observe(transport, method, params, config).await
+            } else {
+                let transport = connect_sctp(
+                    config.request_timeout,
+                    json_rpc::WsSctpClientTransport::connect(address),
+                )
+                .await?;
+                observe(transport, method, params, config).await
+            }
         }
         TransportKind::Mqtt => connect_mqtt(address, method, params, process, config, false).await,
         TransportKind::WebSocketMqtt => {

@@ -3,10 +3,12 @@
 //! [`crate::sctp`] stays the kernel association. The catalog starts this module
 //! when [`udp_path_allowed`] is true, when `IPPROTO_SCTP` `bind` fails, or when
 //! [`sctp_bind_rejected`] is set. A successful kernel bind does not start it.
-//! `ws-sctp` does not call it. One association is one-to-one. The UDP body is
+//! `ws-sctp` uses the same association when that bind fails. Its user record
+//! has no local length and starts with `WSU2`. One association is one-to-one. The UDP body is
 //! one RFC 9260 packet (common header, CRC32c, chunks) as RFC 6951 describes,
 //! and the SCTP ports are the UDP ports. Stream 0 and PPID 0 carry one user
-//! record. The 4-byte length on [`UdpSctpRead`] stays local.
+//! record. The 4-byte length on [`UdpSctpRead`] stays local for `sctp`.
+//! [`UdpSctpRead::bare`] omits it.
 //! [`UdpSctpStream::connect_ip`] is the same association on `IPPROTO_SCTP`.
 //! The catalog does not call it.
 
@@ -262,6 +264,7 @@ impl UdpSctpStream {
                 inbound,
                 pending: Vec::new(),
                 pos: 0,
+                bare: false,
             },
             write: UdpSctpWrite {
                 tx: Some(cmd_tx),
@@ -271,11 +274,21 @@ impl UdpSctpStream {
     }
 }
 
-/// Reads one user record as a local 4-byte length and the record bytes.
+/// Reads one user record. `sctp` keeps a local 4-byte length. [`Self::bare`]
+/// drops that length so a `ws-sctp` record can start with `WSU2`.
 pub struct UdpSctpRead {
     inbound: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Vec<u8>,
     pos: usize,
+    bare: bool,
+}
+
+impl UdpSctpRead {
+    /// The user record without the local length.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
 }
 
 impl AsyncRead for UdpSctpRead {
@@ -295,8 +308,10 @@ impl AsyncRead for UdpSctpRead {
                 Poll::Ready(Some(record)) => {
                     this.pending.clear();
                     this.pos = 0;
-                    let len = u32::try_from(record.len()).unwrap_or(u32::MAX);
-                    this.pending.extend_from_slice(&len.to_be_bytes());
+                    if !this.bare {
+                        let len = u32::try_from(record.len()).unwrap_or(u32::MAX);
+                        this.pending.extend_from_slice(&len.to_be_bytes());
+                    }
                     this.pending.extend_from_slice(&record);
                 }
             }

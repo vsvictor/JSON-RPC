@@ -39,7 +39,7 @@ pub use json_rpc_transport::{
 pub use json_rpc_websockets::{
     IpSctpClientTransport, SctpClientTransport, UdpSctpClientTransport, WsHttp1ClientTransport,
     WsHttp3ClientTransport, WsQuicClientTransport, WsSctpClientTransport, WsTcpClientTransport,
-    WsTlsClientTransport,
+    WsTlsClientTransport, WsUdpSctpClientTransport,
 };
 #[cfg(feature = "srt")]
 pub use json_rpc_websockets::{SrtClientTransport, WsSrtClientTransport};

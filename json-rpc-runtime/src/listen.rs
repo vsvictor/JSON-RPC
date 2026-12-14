@@ -512,6 +512,16 @@ async fn listen_sctp_udp(
     Ok(ExtraListener::SctpUdp(running))
 }
 
+async fn listen_ws_sctp_udp(
+    addr: SocketAddr,
+    server: &Arc<RpcServer>,
+) -> Result<ExtraListener, ListenError> {
+    let running = json_rpc_websockets::serve_ws_sctp_udp(addr, Arc::clone(server))
+        .await
+        .map_err(|error| ListenError::new(error.to_string()))?;
+    Ok(ExtraListener::WsSctpUdp(running))
+}
+
 async fn start_extra(
     kind: TransportKind,
     addr: SocketAddr,
@@ -602,12 +612,18 @@ async fn start_extra(
             }
         }
         TransportKind::WebSocketSctp => {
-            let listener = json_rpc_tcp::SctpListener::bind(addr)
-                .map_err(|error| ListenError::new(error.to_string()))?;
-            Ok(ExtraListener::WsSctp(json_rpc_websockets::serve_ws_sctp(
-                listener,
-                Arc::clone(server),
-            )))
+            if sctp_userspace() {
+                listen_ws_sctp_udp(addr, server).await
+            } else {
+                match json_rpc_tcp::SctpListener::bind(addr) {
+                    Ok(listener) => Ok(ExtraListener::WsSctp(json_rpc_websockets::serve_ws_sctp(
+                        listener,
+                        Arc::clone(server),
+                    ))),
+                    // The kernel socket did not bind. The same association carries one WSU2 frame.
+                    Err(_) => listen_ws_sctp_udp(addr, server).await,
+                }
+            }
         }
         TransportKind::Coap => {
             let running = json_rpc_iot::serve_coap(addr, Arc::clone(server))
@@ -722,6 +738,7 @@ enum ExtraListener {
     Sctp(json_rpc_websockets::RunningSctp),
     SctpUdp(json_rpc_websockets::RunningSctpUdp),
     WsSctp(json_rpc_websockets::RunningWsSctp),
+    WsSctpUdp(json_rpc_websockets::RunningWsSctpUdp),
     Coap(json_rpc_iot::RunningCoap),
     #[cfg(feature = "srt")]
     Srt(json_rpc_websockets::RunningSrt),
@@ -741,6 +758,7 @@ impl ExtraListener {
             Self::Sctp(running) => running.local_addr(),
             Self::SctpUdp(running) => running.local_addr(),
             Self::WsSctp(running) => running.local_addr(),
+            Self::WsSctpUdp(running) => running.local_addr(),
             Self::Coap(running) => running.local_addr(),
             #[cfg(feature = "srt")]
             Self::Srt(running) => running.local_addr(),
@@ -760,6 +778,7 @@ impl ExtraListener {
             Self::Sctp(running) => running.set_shutdown_deadline(deadline),
             Self::SctpUdp(running) => running.set_shutdown_deadline(deadline),
             Self::WsSctp(running) => running.set_shutdown_deadline(deadline),
+            Self::WsSctpUdp(running) => running.set_shutdown_deadline(deadline),
             Self::Coap(running) => running.set_shutdown_deadline(deadline),
             #[cfg(feature = "srt")]
             Self::Srt(running) => running.set_shutdown_deadline(deadline),
@@ -779,6 +798,7 @@ impl ExtraListener {
             Self::Sctp(running) => running.shutdown().await,
             Self::SctpUdp(running) => running.shutdown().await,
             Self::WsSctp(running) => running.shutdown().await,
+            Self::WsSctpUdp(running) => running.shutdown().await,
             Self::Coap(running) => running.shutdown().await,
             #[cfg(feature = "srt")]
             Self::Srt(running) => running.shutdown().await,
