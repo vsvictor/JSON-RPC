@@ -1,17 +1,28 @@
 //! Wire codecs for the datagram family.
 //!
 //! UDP carries the `JRP2` header. RTP carries the document after a
-//! 12-byte header and 9 bytes of metadata. Control on that socket is one
-//! compound RTCP packet: an empty RR (type 201), one SDES CNAME, then the APP
-//! (`JRP2`, type 204) for ack, ping, and pong. RUDP uses the `RUDP` header. A
-//! transport ack packet has an empty payload: a JSON `ack` stays in the
-//! document and is not written into the ack packet.
+//! 12-byte header and 9 bytes of metadata. `RTP/AVP` and `RTP/AVPF` leave
+//! that frame clear. `RTP/SAVP` and `RTP/SAVPF` encrypt the bytes after the
+//! header with AES-CM and append a 10-byte HMAC-SHA1 tag. The caller passes
+//! the master key beside that protected profile. Control on that socket is
+//! one compound RTCP packet: an empty RR (type 201), one SDES CNAME, then
+//! the APP (`JRP2`, type 204) for ack, ping, and pong. RTCP stays clear.
+//! RUDP uses the `RUDP` header. A transport ack packet has an empty payload:
+//! a JSON `ack` stays in the document and is not written into the ack packet.
 //!
 //! `ws-*` puts one `WSU2` frame in that payload. The frame is the project
 //! envelope: magic `WSU2`, version 1, a kind, and a big-endian length.
 
+use aes::Aes128;
+use ctr::Ctr128BE;
+use ctr::cipher::{KeyIvInit, StreamCipher};
+use hmac::{Hmac, Mac};
 use json_rpc_core::MAX_MESSAGE_BYTES;
 use json_rpc_transport::TransportError;
+use sha1::Sha1;
+
+type Aes128Ctr = Ctr128BE<Aes128>;
+type HmacSha1 = Hmac<Sha1>;
 
 pub(crate) const KIND_REQUEST: u8 = 1;
 pub(crate) const KIND_RESPONSE: u8 = 2;
@@ -345,6 +356,234 @@ fn decode_rtp(bytes: &[u8]) -> Result<Inbound, TransportError> {
         kind,
         payload: bytes[RTP_HEADER + RTP_METADATA..].to_vec(),
     })
+}
+
+const SRTP_TAG: usize = 10;
+const SRTP_ENC_KEY: usize = 16;
+const SRTP_AUTH_KEY: usize = 20;
+const SRTP_SALT: usize = 14;
+/// Replay window and rollover are not this step, so the index uses ROC 0.
+const SRTP_ROC: u32 = 0;
+const SRTP_LABEL_ENC: u8 = 0x00;
+const SRTP_LABEL_AUTH: u8 = 0x01;
+const SRTP_LABEL_SALT: u8 = 0x02;
+const SRTP_KEY_REJECTED: &str = "SRTP key is not accepted";
+const SRTP_DECRYPT_FAILED: &str = "SRTP decryption failed";
+
+/// Profile of one RTP data frame.
+///
+/// `Avp` and `Avpf` are the clear frame. `Savp` and `Savpf` are the same
+/// protected frame. Feedback and header extensions are not this choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtpProfile {
+    /// Clear `RTP/AVP`.
+    Avp,
+    /// Clear `RTP/AVPF`. The bytes match [`Self::Avp`].
+    Avpf,
+    /// Protected `RTP/SAVP`.
+    Savp,
+    /// Protected `RTP/SAVPF`. The bytes match [`Self::Savp`].
+    Savpf,
+}
+
+impl RtpProfile {
+    const fn protects(self) -> bool {
+        matches!(self, Self::Savp | Self::Savpf)
+    }
+}
+
+/// Master key and master salt passed beside a protected profile.
+///
+/// Debug and Display do not print the key.
+#[derive(Clone, Copy)]
+pub(crate) struct SrtpMaster {
+    key: [u8; 16],
+    salt: [u8; 14],
+}
+
+impl SrtpMaster {
+    /// Accept a 16-byte master key and a 14-byte master salt.
+    ///
+    /// # Errors
+    ///
+    /// Another length returns `SRTP key is not accepted`. The raw master key
+    /// is not used as the AES key.
+    pub(crate) fn new(key: &[u8], salt: &[u8]) -> Result<Self, TransportError> {
+        let key = key
+            .try_into()
+            .map_err(|_| TransportError::new(SRTP_KEY_REJECTED))?;
+        let salt = salt
+            .try_into()
+            .map_err(|_| TransportError::new(SRTP_KEY_REJECTED))?;
+        Ok(Self { key, salt })
+    }
+
+    fn session(self) -> SrtpSession {
+        SrtpSession {
+            enc: prf::<SRTP_ENC_KEY>(self.key, self.salt, SRTP_LABEL_ENC),
+            auth: prf::<SRTP_AUTH_KEY>(self.key, self.salt, SRTP_LABEL_AUTH),
+            salt: prf::<SRTP_SALT>(self.key, self.salt, SRTP_LABEL_SALT),
+        }
+    }
+}
+
+impl std::fmt::Debug for SrtpMaster {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SRTP master")
+    }
+}
+
+impl std::fmt::Display for SrtpMaster {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SRTP master")
+    }
+}
+
+struct SrtpSession {
+    enc: [u8; SRTP_ENC_KEY],
+    auth: [u8; SRTP_AUTH_KEY],
+    salt: [u8; SRTP_SALT],
+}
+
+/// Encode one RTP data frame.
+///
+/// A clear profile ignores `master` and does not read a key from the
+/// process. A protected profile without a master key does not yield a frame.
+///
+/// # Errors
+///
+/// The clear-frame errors of `encode_rtp`, or `SRTP key is not accepted`
+/// when `RTP/SAVP` or `RTP/SAVPF` has no master key.
+pub(crate) fn encode_rtp_profile(
+    profile: RtpProfile,
+    master: Option<&SrtpMaster>,
+    kind: u8,
+    sequence: u16,
+    ssrc: u32,
+    message_id: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    if !profile.protects() {
+        return encode_rtp(kind, sequence, ssrc, message_id, payload);
+    }
+    let master = master.ok_or_else(|| TransportError::new(SRTP_KEY_REJECTED))?;
+    if RTP_METADATA + payload.len() + SRTP_TAG > RTP_MAX_PAYLOAD {
+        return Err(TransportError::new("RTP payload exceeds transport limit"));
+    }
+    let mut bytes = encode_rtp(kind, sequence, ssrc, message_id, payload)?;
+    let session = master.session();
+    let iv = srtp_iv(&session.salt, ssrc, sequence);
+    apply_aes_cm(&session.enc, &iv, &mut bytes[RTP_HEADER..]);
+    let tag = srtp_tag(&session.auth, &bytes)?;
+    bytes.extend_from_slice(&tag);
+    Ok(bytes)
+}
+
+/// Decode one RTP data frame for `profile`.
+///
+/// A clear profile ignores `master`. A protected profile checks the tag
+/// before it decrypts. RTCP is not this function.
+///
+/// # Errors
+///
+/// The clear-frame errors of `decode_rtp`, `SRTP key is not accepted` when
+/// a protected profile has no master key, or `SRTP decryption failed` when
+/// the tag does not match.
+pub(crate) fn decode_rtp_profile(
+    profile: RtpProfile,
+    master: Option<&SrtpMaster>,
+    bytes: &[u8],
+) -> Result<Inbound, TransportError> {
+    if !profile.protects() {
+        return decode_rtp(bytes);
+    }
+    let master = master.ok_or_else(|| TransportError::new(SRTP_KEY_REJECTED))?;
+    if bytes.len() < RTP_HEADER + RTP_METADATA + SRTP_TAG {
+        return Err(TransportError::new("RTP packet too short"));
+    }
+    if bytes[0] >> 6 != RTP_VERSION {
+        return Err(TransportError::new("unsupported RTP version"));
+    }
+    if bytes[1] != RTP_PAYLOAD_TYPE {
+        return Err(TransportError::new("unexpected RTP payload type"));
+    }
+    let tag_at = bytes.len() - SRTP_TAG;
+    let session = master.session();
+    if !srtp_tag_matches(&session.auth, &bytes[..tag_at], &bytes[tag_at..]) {
+        return Err(TransportError::new(SRTP_DECRYPT_FAILED));
+    }
+    let mut body = bytes[RTP_HEADER..tag_at].to_vec();
+    let iv = srtp_iv(&session.salt, read_u32(bytes, 8)?, read_u16(bytes, 2)?);
+    apply_aes_cm(&session.enc, &iv, &mut body);
+    let kind = match body.first().copied() {
+        Some(kind @ (KIND_REQUEST | KIND_RESPONSE)) => kind,
+        _ => return Err(TransportError::new("unknown RTP packet kind")),
+    };
+    Ok(Inbound {
+        id: Some(read_u64(&body, 1)?),
+        order: Some(u64::from(read_u16(bytes, 2)?)),
+        kind,
+        payload: body[RTP_METADATA..].to_vec(),
+    })
+}
+
+/// §4.3. `key_id` is the label plus six zero octets (`index DIV 0` is 0),
+/// right-aligned on the 14-byte master salt. AES-CM then uses that block
+/// as the counter, keyed by the master key. The master key is not `k_e`.
+fn prf<const N: usize>(master_key: [u8; 16], master_salt: [u8; 14], label: u8) -> [u8; N] {
+    let mut iv = [0_u8; 16];
+    iv[..SRTP_SALT].copy_from_slice(&master_salt);
+    iv[7] ^= label;
+    let mut out = [0_u8; N];
+    apply_aes_cm(&master_key, &iv, &mut out);
+    out
+}
+
+/// `IV = (k_s * 2^16) XOR (SSRC * 2^64) XOR (i * 2^16)` with `i = ROC || SEQ`.
+fn srtp_iv(session_salt: &[u8; SRTP_SALT], ssrc: u32, sequence: u16) -> [u8; 16] {
+    let mut iv = [0_u8; 16];
+    iv[..SRTP_SALT].copy_from_slice(session_salt);
+    iv[4] ^= (ssrc >> 24) as u8;
+    iv[5] ^= (ssrc >> 16) as u8;
+    iv[6] ^= (ssrc >> 8) as u8;
+    iv[7] ^= ssrc as u8;
+    iv[8] ^= (SRTP_ROC >> 24) as u8;
+    iv[9] ^= (SRTP_ROC >> 16) as u8;
+    iv[10] ^= (SRTP_ROC >> 8) as u8;
+    iv[11] ^= SRTP_ROC as u8;
+    iv[12] ^= (sequence >> 8) as u8;
+    iv[13] ^= sequence as u8;
+    iv
+}
+
+fn apply_aes_cm(key: &[u8; 16], iv: &[u8; 16], buf: &mut [u8]) {
+    let mut cipher = Aes128Ctr::new(&(*key).into(), &(*iv).into());
+    cipher.apply_keystream(buf);
+}
+
+fn srtp_tag(auth: &[u8; SRTP_AUTH_KEY], packet: &[u8]) -> Result<[u8; SRTP_TAG], TransportError> {
+    let mut mac = HmacSha1::new_from_slice(auth)
+        .map_err(|_| TransportError::new(SRTP_DECRYPT_FAILED))?;
+    mac.update(packet);
+    mac.update(&SRTP_ROC.to_be_bytes());
+    let full = mac.finalize().into_bytes();
+    let mut tag = [0_u8; SRTP_TAG];
+    tag.copy_from_slice(&full[..SRTP_TAG]);
+    Ok(tag)
+}
+
+fn srtp_tag_matches(auth: &[u8; SRTP_AUTH_KEY], packet: &[u8], tag: &[u8]) -> bool {
+    let Ok(computed) = srtp_tag(auth, packet) else {
+        return false;
+    };
+    if tag.len() != computed.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (left, right) in computed.iter().zip(tag.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn decode_rtcp(bytes: &[u8]) -> Result<Inbound, TransportError> {
@@ -704,6 +943,219 @@ mod tests {
             error.to_string(),
             "invalid WebSocket control frame payload length"
         );
+    }
+
+    #[test]
+    fn avp_frames_stay_clear_and_savp_returns_its_payload() {
+        let avp_a = br#"{"jsonrpc":"4.0","method":"echo","params":["avp-a"],"id":1}"#;
+        let avp_b = br#"{"jsonrpc":"4.0","method":"echo","params":["avp-b"],"id":2}"#;
+        let frame_a = encode_rtp_profile(
+            RtpProfile::Avp,
+            None,
+            KIND_REQUEST,
+            1,
+            0x4a52_5032,
+            11,
+            avp_a,
+        )
+        .unwrap();
+        let frame_b = encode_rtp_profile(
+            RtpProfile::Avp,
+            None,
+            KIND_RESPONSE,
+            2,
+            0x4a52_5032,
+            12,
+            avp_b,
+        )
+        .unwrap();
+        let avp_again = encode_rtp_profile(
+            RtpProfile::Avpf,
+            None,
+            KIND_REQUEST,
+            1,
+            0x4a52_5032,
+            11,
+            avp_a,
+        )
+        .unwrap();
+        assert_eq!(frame_a, avp_again);
+        let avpf_b = encode_rtp_profile(
+            RtpProfile::Avpf,
+            None,
+            KIND_RESPONSE,
+            2,
+            0x4a52_5032,
+            12,
+            avp_b,
+        )
+        .unwrap();
+        assert_eq!(frame_b, avpf_b);
+        let keyed = encode_rtp_profile(
+            RtpProfile::Avp,
+            Some(&rfc_master()),
+            KIND_REQUEST,
+            1,
+            0x4a52_5032,
+            11,
+            avp_a,
+        )
+        .unwrap();
+        assert_eq!(keyed, frame_a);
+        for (frame, document) in [
+            (frame_a.as_slice(), avp_a.as_slice()),
+            (frame_b.as_slice(), avp_b.as_slice()),
+        ] {
+            assert_eq!(frame[0], 0x80);
+            assert_eq!(frame[1], RTP_PAYLOAD_TYPE);
+            assert_eq!(&frame[4..8], &[0, 0, 0, 0]);
+            assert!(frame.windows(document.len()).any(|part| part == document));
+            let decoded = decode_rtp_profile(RtpProfile::Avp, None, frame).unwrap();
+            assert_eq!(decoded.payload, document);
+        }
+        let decoded_b = decode_rtp_profile(RtpProfile::Avpf, None, &frame_b).unwrap();
+        assert_eq!(decoded_b.payload, avp_b);
+
+        let master = rfc_master();
+        assert_eq!(format!("{master:?}"), "SRTP master");
+        assert_eq!(master.to_string(), "SRTP master");
+        let session = master.session();
+        assert_eq!(
+            session.enc,
+            hex_array("C61E7A93744F39EE10734AFE3FF7A087")
+        );
+        assert_ne!(session.enc, master.key);
+        assert_eq!(
+            session.auth,
+            hex_array("CEBE321F6FF7716B6FD4AB49AF256A156D38BAA4")
+        );
+        assert_eq!(session.salt, hex_array("30CBBC08863D8C85D49DB34A9AE1"));
+        let mut block = [0_u8; 16];
+        apply_aes_cm(
+            &hex_array("2B7E151628AED2A6ABF7158809CF4F3C"),
+            &hex_array("F0F1F2F3F4F5F6F7F8F9FAFBFCFD0000"),
+            &mut block,
+        );
+        assert_eq!(block, hex_array("E03EAD0935C95E80E166B16DD92B4EB4"));
+
+        let savp_doc = br#"{"jsonrpc":"4.0","method":"echo","params":["savp"],"id":3}"#;
+        let savpf_doc = br#"{"jsonrpc":"4.0","method":"echo","params":["savpf"],"id":4}"#;
+        let savp = encode_rtp_profile(
+            RtpProfile::Savp,
+            Some(&master),
+            KIND_REQUEST,
+            7,
+            0x4a52_5032,
+            21,
+            savp_doc,
+        )
+        .unwrap();
+        let savpf = encode_rtp_profile(
+            RtpProfile::Savpf,
+            Some(&master),
+            KIND_RESPONSE,
+            8,
+            0x4a52_5032,
+            22,
+            savpf_doc,
+        )
+        .unwrap();
+        let same_savp = encode_rtp_profile(
+            RtpProfile::Savpf,
+            Some(&master),
+            KIND_REQUEST,
+            7,
+            0x4a52_5032,
+            21,
+            savp_doc,
+        )
+        .unwrap();
+        assert_eq!(savp, same_savp);
+        let clear = encode_rtp(KIND_REQUEST, 7, 0x4a52_5032, 21, savp_doc).unwrap();
+        assert_eq!(&savp[..RTP_HEADER], &clear[..RTP_HEADER]);
+        assert_eq!(savp[0], 0x80);
+        assert_ne!(&savp[RTP_HEADER..clear.len()], &clear[RTP_HEADER..]);
+        assert_eq!(savp.len(), clear.len() + SRTP_TAG);
+        for (profile, frame, document) in [
+            (RtpProfile::Savp, savp.as_slice(), savp_doc.as_slice()),
+            (RtpProfile::Savpf, savpf.as_slice(), savpf_doc.as_slice()),
+        ] {
+            assert_eq!(frame[0], 0x80);
+            assert_eq!(frame[1], RTP_PAYLOAD_TYPE);
+            assert!(!frame.contains(&b'{'));
+            assert!(!frame.windows(document.len()).any(|part| part == document));
+            let decoded = decode_rtp_profile(profile, Some(&master), frame).unwrap();
+            assert_eq!(decoded.payload, document);
+        }
+
+        for profile in [RtpProfile::Savp, RtpProfile::Savpf] {
+            let encode_error = encode_rtp_profile(
+                profile,
+                None,
+                KIND_REQUEST,
+                3,
+                0x4a52_5032,
+                21,
+                savp_doc,
+            )
+            .unwrap_err();
+            assert_eq!(encode_error.to_string(), "SRTP key is not accepted");
+            let decode_error = decode_rtp_profile(profile, None, &savp).unwrap_err();
+            assert_eq!(decode_error.to_string(), "SRTP key is not accepted");
+        }
+        let mut other_key = hex("E1F97A0D3E018BE0D64FA32C06DE4139");
+        other_key[15] ^= 0x01;
+        let other = SrtpMaster::new(&other_key, &hex("0EC675AD498AFEEBB6960B3AABE6")).unwrap();
+        assert_eq!(
+            decode_rtp_profile(RtpProfile::Savp, Some(&other), &savp)
+                .unwrap_err()
+                .to_string(),
+            "SRTP decryption failed"
+        );
+        let mut corrupt = savpf.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        assert_eq!(
+            decode_rtp_profile(RtpProfile::Savpf, Some(&master), &corrupt)
+                .unwrap_err()
+                .to_string(),
+            "SRTP decryption failed"
+        );
+        assert_eq!(
+            SrtpMaster::new(&[0; 15], &[0; 14])
+                .unwrap_err()
+                .to_string(),
+            "SRTP key is not accepted"
+        );
+        assert_eq!(
+            SrtpMaster::new(&[0; 16], &[0; 13])
+                .unwrap_err()
+                .to_string(),
+            "SRTP key is not accepted"
+        );
+        if let Ok(inbound) = decode_rtp(&savp) {
+            assert_ne!(inbound.payload.as_slice(), savp_doc.as_slice());
+        }
+        println!("witness srtp: AVP clear 0x80 type 96; SAVP and SAVPF hide the document");
+    }
+
+    fn rfc_master() -> SrtpMaster {
+        SrtpMaster::new(
+            &hex("E1F97A0D3E018BE0D64FA32C06DE4139"),
+            &hex("0EC675AD498AFEEBB6960B3AABE6"),
+        )
+        .unwrap()
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn hex_array<const N: usize>(text: &str) -> [u8; N] {
+        hex(text).try_into().unwrap()
     }
 
 }

@@ -2331,10 +2331,14 @@ dependencies = [
 name = "json-rpc-datagram"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bytes",
+ "ctr",
+ "hmac 0.12.1",
  "json-rpc-core",
  "json-rpc-transport",
  "serde_json",
+ "sha1",
  "socket2",
  "tokio",
  "tstrans-srt-sys",

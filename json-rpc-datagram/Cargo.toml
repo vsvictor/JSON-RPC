@@ -13,9 +13,13 @@ srt = ["dep:libsrt-sys"]
 srt-bonding = ["srt", "libsrt-sys/bonding"]
 
 [dependencies]
+aes = "0.8"
 bytes = "1"
+ctr = "0.9"
+hmac = "0.12"
 json-rpc-core = { path = "../json-rpc-core" }
 json-rpc-transport = { path = "../json-rpc-transport" }
+sha1 = "0.10"
 libsrt-sys = { package = "tstrans-srt-sys", version = "0.8", default-features = false, features = ["mbedtls"], optional = true }
 serde_json = "1"
 socket2 = "0.6"
