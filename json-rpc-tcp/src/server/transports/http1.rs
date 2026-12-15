@@ -977,6 +977,58 @@ mod tests {
         server.shutdown().await;
     }
 
+    struct Echo {
+        calls: AtomicUsize,
+    }
+
+    impl JsonRpcProtocol for Echo {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let body = Bytes::copy_from_slice(input);
+            Box::pin(async move { Some(body) })
+        }
+    }
+
+    impl SessionProtocol for Echo {
+        fn on_message<'a>(
+            &'a self,
+            _input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_get_ping_stays_pong_and_post_echo_returns_its_own_body() {
+        let protocol = Arc::new(Echo {
+            calls: AtomicUsize::new(0),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve_http1(listener, Arc::clone(&protocol)).unwrap();
+        let addr = server.local_addr();
+        expect(addr, "GET", PING_PATH, 200, b"pong").await;
+        expect(addr, "GET", PING_PATH, 200, b"pong").await;
+        assert_eq!(protocol.calls.load(Ordering::Relaxed), 0);
+
+        let first = r#"{"jsonrpc":"2.0","method":"echo","params":["one"],"id":1}"#;
+        let second = r#"{"jsonrpc":"2.0","method":"echo","params":["two"],"id":2}"#;
+        assert!(!first.contains("idempotencyKey"));
+        assert!(!second.contains("idempotencyKey"));
+        assert_ne!(first, second);
+
+        let (status, body) = fetch_body(addr, "POST", "/", first).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, first.as_bytes());
+        let (status, again) = fetch_body(addr, "POST", "/", second).await;
+        assert_eq!(status, 200);
+        assert_eq!(again, second.as_bytes());
+        assert_ne!(again, body);
+        assert_eq!(protocol.calls.load(Ordering::Relaxed), 2);
+        server.shutdown().await;
+    }
+
     async fn bound_id(probe: &Probe) -> String {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
