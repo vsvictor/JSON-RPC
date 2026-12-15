@@ -2,11 +2,12 @@
 //!
 //! Known options are OSCORE, Observe, Uri-Path, Content-Format, Max-Age,
 //! Block1, Block2, Size2, Proxy-Uri, Proxy-Scheme, Size1, Echo, and Request-Tag.
-//! OSCORE is option 9. A second option 9, flag bit `0x80` or `0x40`, a Partial IV
-//! longer than 5 bytes, a kid context whose length byte is missing or zero,
-//! a truncated value, or option 9 without a payload rejects the packet. Bit `0x20`
-//! is the Group Flag and is accepted. An empty value is the response
-//! that reuses the request nonce.
+//! OSCORE is option 9. A second option 9, flag bit `0x80`, `0x40`, or `0x20`,
+//! a Partial IV longer than 5 bytes, a kid context whose length byte is
+//! missing or zero, a truncated value, or option 9 without a payload rejects
+//! the packet. Bit `0x20` is the Group Flag. This parser rejects it.
+//! Group mode reads that bit with `OscoreOption::parse_group`, which requires
+//! it. An empty value is the response that reuses the request nonce.
 //! Size1 is option 60 and Size2 is option 28. Both are even. A missing value
 //! stays a packet. Each value is an unsigned integer of 0 to 4 bytes.
 //! Max-Age is option 14 and stays even. A value is an unsigned integer of
@@ -65,7 +66,8 @@ const MAX_BLOCK_PARTS: usize = 16_384;
 /// kid flag is clear; `Some` of an empty vector is a present empty kid.
 /// `kid_context` is absent when flag `h` is clear. An empty context is not
 /// encoded and is not read from the wire. Bit `0x20` is the Group Flag.
-/// [`Self::parse`] accepts it. [`Self::encode`] leaves it clear.
+/// [`Self::parse`] rejects it. [`Self::parse_group`] requires it and does
+/// not store it. [`Self::encode`] leaves it clear.
 /// [`Self::encode_group`] sets it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OscoreOption {
@@ -83,8 +85,22 @@ pub(crate) struct OscoreRequest {
 
 impl OscoreOption {
     /// Reads one option value. An empty value is every flag clear.
+    /// Flag bits `0x80`, `0x40`, and `0x20` are `CoAP option truncated`.
     pub(crate) fn parse(value: &[u8]) -> Result<Self, TransportError> {
+        Self::parse_flags(value, 0b1110_0000, false)
+    }
+
+    /// Reads one group-mode option. Bit `0x20` is required.
+    /// Bits `0x80` and `0x40` stay `CoAP option truncated`. The flag is not stored.
+    pub(crate) fn parse_group(value: &[u8]) -> Result<Self, TransportError> {
+        Self::parse_flags(value, 0b1100_0000, true)
+    }
+
+    fn parse_flags(value: &[u8], reserved: u8, group: bool) -> Result<Self, TransportError> {
         if value.is_empty() {
+            if group {
+                return Err(TransportError::new("CoAP option truncated"));
+            }
             return Ok(Self {
                 piv: None,
                 kid: None,
@@ -95,7 +111,7 @@ impl OscoreOption {
             return Err(TransportError::new("CoAP option truncated"));
         }
         let flags = value[0];
-        if flags & 0b1100_0000 != 0 {
+        if flags & reserved != 0 || (group && flags & 0x20 == 0) {
             return Err(TransportError::new("CoAP option truncated"));
         }
         let n = usize::from(flags & 0b0000_0111);

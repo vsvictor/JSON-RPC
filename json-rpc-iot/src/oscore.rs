@@ -1688,11 +1688,10 @@ mod tests {
         );
         let mut flagged = encoded.clone();
         flagged[0] |= 0x20;
-        let parsed_flag = OscoreOption::parse(&flagged).unwrap();
-        assert_eq!(parsed_flag.encode()[0] & 0x20, 0);
-        assert_eq!(parsed_flag.piv, sealed.header.piv);
-        assert_eq!(parsed_flag.kid, sealed.header.kid);
-        assert_eq!(parsed_flag.kid_context, sealed.header.kid_context);
+        assert_eq!(
+            OscoreOption::parse(&flagged).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
         let piv = sealed.header.piv.clone().unwrap();
         assert_eq!(
             group_aad_array(&[0x0a], &piv, gid, &encoded, cred_a),
@@ -1870,7 +1869,32 @@ mod tests {
             .unwrap();
         let wire = sealed.header.encode_group();
         assert_eq!(wire[0], 0x39);
-        let parsed = OscoreOption::parse(&wire).unwrap();
+        assert_eq!(
+            OscoreOption::parse(&wire).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        assert_eq!(
+            OscoreOption::parse_group(&sealed.header.encode())
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+        let mut reserved_group = wire.clone();
+        reserved_group[0] |= 0x80;
+        assert_eq!(
+            OscoreOption::parse_group(&reserved_group)
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+        reserved_group[0] = wire[0] | 0x40;
+        assert_eq!(
+            OscoreOption::parse_group(&reserved_group)
+                .unwrap_err()
+                .to_string(),
+            "CoAP option truncated"
+        );
+        let parsed = OscoreOption::parse_group(&wire).unwrap();
         assert_eq!(parsed.encode()[0] & 0x20, 0);
         assert_eq!(parsed.encode_group(), wire);
         assert_eq!(parsed.piv.as_deref(), Some(&[0x00][..]));
@@ -1905,7 +1929,11 @@ mod tests {
         assert!(response_a.header.piv.is_none());
         assert!(response_a.header.kid_context.is_none());
         assert_eq!(response_a.header.kid.as_deref(), Some(&[0x0b][..]));
-        let parsed_a = OscoreOption::parse(&wire_a).unwrap();
+        assert_eq!(
+            OscoreOption::parse(&wire_a).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        let parsed_a = OscoreOption::parse_group(&wire_a).unwrap();
         assert!(parsed_a.piv.is_none());
         assert!(parsed_a.kid_context.is_none());
         assert_eq!(parsed_a.kid.as_deref(), Some(&[0x0b][..]));
@@ -1937,7 +1965,11 @@ mod tests {
         assert!(response_b.header.piv.is_none());
         assert!(response_b.header.kid_context.is_none());
         assert_eq!(response_b.header.kid.as_deref(), Some(&[0x0c][..]));
-        let parsed_b = OscoreOption::parse(&wire_b).unwrap();
+        assert_eq!(
+            OscoreOption::parse(&wire_b).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        let parsed_b = OscoreOption::parse_group(&wire_b).unwrap();
         let reply_b = client_b
             .open_response(&parsed_b, &response_b.ciphertext, &opened_b.request)
             .unwrap();
@@ -1956,7 +1988,12 @@ mod tests {
         let later = client_a
             .seal_request(crate::coap::CODE_POST, &options, b"group-next")
             .unwrap();
-        let later_parsed = OscoreOption::parse(&later.header.encode_group()).unwrap();
+        let later_wire = later.header.encode_group();
+        assert_eq!(
+            OscoreOption::parse(&later_wire).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        let later_parsed = OscoreOption::parse_group(&later_wire).unwrap();
         let forged = client_a.replace_signature(&later, &seed_foreign).unwrap();
         assert_ne!(forged, later.ciphertext);
         assert_eq!(
@@ -1982,7 +2019,7 @@ mod tests {
         let after = client_a
             .seal_request(crate::coap::CODE_POST, &options, b"group-after")
             .unwrap();
-        let after_parsed = OscoreOption::parse(&after.header.encode_group()).unwrap();
+        let after_parsed = OscoreOption::parse_group(&after.header.encode_group()).unwrap();
         let opened_after = server_a
             .open_request(&after_parsed, &after.ciphertext)
             .unwrap();
