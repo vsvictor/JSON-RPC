@@ -2474,4 +2474,869 @@ mod tests {
         let wide = encode_amqp1_sasl_mechanisms(&"a".repeat(256)).unwrap();
         assert!(wide.windows(4).any(|bytes| bytes == [0xb3, 0x00, 0x00, 0x01]));
     }
+
+    /// Listener of this step. It accepts [`encode_amqp1_header`] and a 0-9-1
+    /// client. [`crate::serve_amqp`] stays a 0-9-1 client of an external broker.
+    /// The SASL response is not read.
+    struct StepBroker {
+        stop: json_rpc_transport::CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+        addr: std::net::SocketAddr,
+    }
+
+    impl StepBroker {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = json_rpc_transport::CancellationToken::new();
+            let cancel = stop.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((socket, _)) = accepted else { break };
+                            tokio::spawn(async move {
+                                serve_conn(socket).await;
+                            });
+                        }
+                    }
+                }
+            });
+            Self { stop, task, addr }
+        }
+    }
+
+    impl Drop for StepBroker {
+        fn drop(&mut self) {
+            self.stop.cancel();
+            self.task.abort();
+        }
+    }
+
+    async fn serve_conn(socket: tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut read, mut write) = socket.into_split();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if write.write_all(&frame).await.is_err() || write.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut header = [0_u8; 8];
+        if read.read_exact(&mut header).await.is_ok() {
+            if header == encode_amqp1_header() {
+                let _ = serve_amqp1(&mut read, &tx).await;
+            } else if header == *b"AMQP\x00\x00\x09\x01" {
+                let _ = serve_091(&mut read, &tx).await;
+            }
+        }
+        drop(tx);
+        let _ = writer.await;
+    }
+
+    async fn send_frame(tx: &tokio::sync::mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> Result<(), ()> {
+        tx.send(frame).await.map_err(|_| ())
+    }
+
+    async fn serve_amqp1(
+        read: &mut tokio::net::tcp::OwnedReadHalf,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), ()> {
+        send_frame(tx, encode_amqp1_header().to_vec()).await?;
+        let mut buf = Vec::new();
+        let mut outbound = 0_u32;
+        loop {
+            let frame = read_sized(read, &mut buf).await?;
+            let Some(code) = performative(&frame) else {
+                continue;
+            };
+            let channel = frame_channel(&frame);
+            match code {
+                0x10 => {
+                    let Ok(reply) = encode_amqp1_open("step") else {
+                        return Err(());
+                    };
+                    send_frame(tx, reply).await?;
+                }
+                0x11 => {
+                    let Ok(reply) = encode_amqp1_begin(channel, 1, 1) else {
+                        return Err(());
+                    };
+                    send_frame(tx, reply).await?;
+                }
+                0x12 => {
+                    let Some((name, handle, receiver)) = attach_view(&frame) else {
+                        continue;
+                    };
+                    if receiver {
+                        outbound = handle;
+                    }
+                    let role = if receiver {
+                        Amqp1Role::Sender
+                    } else {
+                        Amqp1Role::Receiver
+                    };
+                    let Ok(reply) = encode_amqp1_attach(channel, &name, handle, role) else {
+                        continue;
+                    };
+                    send_frame(tx, reply).await?;
+                }
+                0x13 => {
+                    let Ok(reply) = encode_amqp1_flow(channel, 1, 1) else {
+                        return Err(());
+                    };
+                    send_frame(tx, reply).await?;
+                }
+                0x14 => {
+                    let Some(body) = transfer_body(&frame) else {
+                        continue;
+                    };
+                    let Some(reply) = echo_document(body) else {
+                        continue;
+                    };
+                    let Ok(frame) = encode_amqp1_transfer_data(channel, outbound, &reply) else {
+                        return Err(());
+                    };
+                    send_frame(tx, frame).await?;
+                }
+                0x16 => {
+                    if let Some(handle) = first_uint(&frame) {
+                        if let Ok(reply) = encode_amqp1_detach(channel, handle) {
+                            send_frame(tx, reply).await?;
+                        }
+                    }
+                }
+                0x17 => {
+                    let Ok(reply) = encode_amqp1_end(channel) else {
+                        return Err(());
+                    };
+                    send_frame(tx, reply).await?;
+                }
+                0x18 => {
+                    let Ok(reply) = encode_amqp1_close(channel) else {
+                        return Err(());
+                    };
+                    send_frame(tx, reply).await?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn frame_channel(frame: &[u8]) -> u16 {
+        frame
+            .get(6..8)
+            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+            .unwrap_or(0)
+    }
+
+    fn performative(frame: &[u8]) -> Option<u8> {
+        let doff = usize::from(*frame.get(4)?).checked_mul(4)?;
+        if frame.get(doff) != Some(&0x00) || frame.get(doff + 1) != Some(&0x53) {
+            return None;
+        }
+        frame.get(doff + 2).copied()
+    }
+
+    fn list_bounds(frame: &[u8]) -> Option<(usize, usize)> {
+        let doff = usize::from(*frame.get(4)?) * 4;
+        let at = doff + 3;
+        match *frame.get(at)? {
+            0xc0 => {
+                let size = usize::from(*frame.get(at + 1)?);
+                let end = at + 2 + size;
+                Some((at + 3, end))
+            }
+            0xd0 => {
+                let size = u32::from_be_bytes(frame.get(at + 1..at + 5)?.try_into().ok()?) as usize;
+                Some((at + 9, at + 5 + size))
+            }
+            _ => None,
+        }
+    }
+
+    fn list_slice(frame: &[u8]) -> Option<&[u8]> {
+        let (start, end) = list_bounds(frame)?;
+        frame.get(start..end)
+    }
+
+    fn transfer_body(frame: &[u8]) -> Option<&[u8]> {
+        if performative(frame) != Some(0x14) {
+            return None;
+        }
+        let (_, end) = list_bounds(frame)?;
+        if frame.get(end) != Some(&0x75) {
+            return None;
+        }
+        let len = u32::from_be_bytes(frame.get(end + 1..end + 5)?.try_into().ok()?) as usize;
+        frame.get(end + 5..end + 5 + len)
+    }
+
+    fn attach_view(frame: &[u8]) -> Option<(String, u32, bool)> {
+        if performative(frame) != Some(0x12) {
+            return None;
+        }
+        let elements = list_slice(frame)?;
+        let (name, at) = take_str(elements, 0)?;
+        let (handle, at) = take_uint(elements, at)?;
+        let receiver = take_bool(elements, at)?.0;
+        Some((name, handle, receiver))
+    }
+
+    fn first_uint(frame: &[u8]) -> Option<u32> {
+        let elements = list_slice(frame)?;
+        Some(take_uint(elements, 0)?.0)
+    }
+
+    fn take_str(buf: &[u8], at: usize) -> Option<(String, usize)> {
+        match *buf.get(at)? {
+            0xa1 | 0xa3 => {
+                let len = usize::from(*buf.get(at + 1)?);
+                let bytes = buf.get(at + 2..at + 2 + len)?;
+                let text = std::str::from_utf8(bytes).ok()?;
+                Some((text.to_owned(), at + 2 + len))
+            }
+            0xb1 | 0xb3 => {
+                let len = u32::from_be_bytes(buf.get(at + 1..at + 5)?.try_into().ok()?) as usize;
+                let bytes = buf.get(at + 5..at + 5 + len)?;
+                let text = std::str::from_utf8(bytes).ok()?;
+                Some((text.to_owned(), at + 5 + len))
+            }
+            _ => None,
+        }
+    }
+
+    fn take_uint(buf: &[u8], at: usize) -> Option<(u32, usize)> {
+        match *buf.get(at)? {
+            0x43 => Some((0, at + 1)),
+            0x52 => Some((u32::from(*buf.get(at + 1)?), at + 2)),
+            0x70 => {
+                let value = u32::from_be_bytes(buf.get(at + 1..at + 5)?.try_into().ok()?);
+                Some((value, at + 5))
+            }
+            _ => None,
+        }
+    }
+
+    fn take_bool(buf: &[u8], at: usize) -> Option<(bool, usize)> {
+        match *buf.get(at)? {
+            0x41 => Some((true, at + 1)),
+            0x42 => Some((false, at + 1)),
+            _ => None,
+        }
+    }
+
+    fn echo_document(body: &[u8]) -> Option<Vec<u8>> {
+        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if value.get("method").and_then(serde_json::Value::as_str) != Some("echo") {
+            return None;
+        }
+        let id = value.get("id")?.clone();
+        let params = value
+            .get("params")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "result": params,
+            "id": id,
+        }))
+        .ok()
+    }
+
+    async fn read_sized(
+        read: &mut tokio::net::tcp::OwnedReadHalf,
+        buf: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, ()> {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0_u8; 2048];
+        loop {
+            if buf.len() >= 4 {
+                let size = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if !(8..=1_048_576).contains(&size) {
+                    return Err(());
+                }
+                if buf.len() >= size {
+                    return Ok(buf.drain(..size).collect());
+                }
+            }
+            let read_n = read.read(&mut chunk).await.map_err(|_| ())?;
+            if read_n == 0 {
+                return Err(());
+            }
+            buf.extend_from_slice(&chunk[..read_n]);
+        }
+    }
+
+    struct Peer091 {
+        names: u32,
+        publish_tag: u64,
+        deliver_tag: u64,
+        consumers: Vec<(String, String)>,
+        pending: Option<Pending091>,
+    }
+
+    enum Pending091 {
+        Header,
+        Body {
+            channel: u16,
+            left: u64,
+            buf: Vec<u8>,
+            correlation: String,
+            reply_to: String,
+        },
+    }
+
+    async fn serve_091(
+        read: &mut tokio::net::tcp::OwnedReadHalf,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), ()> {
+        send_frame(tx, connection_start()).await?;
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let mut peer = Peer091 {
+            names: 0,
+            publish_tag: 0,
+            deliver_tag: 0,
+            consumers: Vec::new(),
+            pending: None,
+        };
+        loop {
+            while let Some(frame) = take_091(&mut buf)? {
+                if dispatch_091(&mut peer, frame, tx).await? {
+                    return Ok(());
+                }
+            }
+            let read_n = tokio::io::AsyncReadExt::read(read, &mut chunk)
+                .await
+                .map_err(|_| ())?;
+            if read_n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&chunk[..read_n]);
+        }
+    }
+
+    struct Frame091 {
+        kind: u8,
+        channel: u16,
+        payload: Vec<u8>,
+    }
+
+    fn take_091(buf: &mut Vec<u8>) -> Result<Option<Frame091>, ()> {
+        if buf.len() < 7 {
+            return Ok(None);
+        }
+        let kind = buf[0];
+        let channel = u16::from_be_bytes([buf[1], buf[2]]);
+        let size = u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
+        if size > 1_048_576 {
+            return Err(());
+        }
+        let total = 7 + size + 1;
+        if buf.len() < total {
+            return Ok(None);
+        }
+        if buf[7 + size] != 0xCE {
+            return Err(());
+        }
+        let payload = buf[7..7 + size].to_vec();
+        buf.drain(..total);
+        Ok(Some(Frame091 {
+            kind,
+            channel,
+            payload,
+        }))
+    }
+
+    async fn dispatch_091(
+        peer: &mut Peer091,
+        frame: Frame091,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<bool, ()> {
+        if frame.kind == 8 {
+            return Ok(false);
+        }
+        if frame.kind == 2 {
+            return header_091(peer, frame.channel, &frame.payload, tx).await;
+        }
+        if frame.kind == 3 {
+            return body_091(peer, &frame.payload, tx).await;
+        }
+        if frame.kind != 1 || peer.pending.is_some() {
+            return Ok(false);
+        }
+        let Some((class_id, method_id)) = class_method(&frame.payload) else {
+            return Err(());
+        };
+        match (class_id, method_id) {
+            (10, 11) => send_frame(tx, connection_tune()).await?,
+            (10, 31) => {}
+            (10, 40) => send_frame(tx, connection_open_ok()).await?,
+            (10, 50) => {
+                send_frame(tx, method_frame(frame.channel, 10, 51, &[])).await?;
+                return Ok(true);
+            }
+            (20, 10) => send_frame(tx, channel_open_ok(frame.channel)).await?,
+            (20, 40) => send_frame(tx, method_frame(frame.channel, 20, 41, &[])).await?,
+            (85, 10) => send_frame(tx, method_frame(frame.channel, 85, 11, &[])).await?,
+            (60, 10) => send_frame(tx, method_frame(frame.channel, 60, 11, &[])).await?,
+            (60, 30) => {
+                if let Some((tag, at)) = read_short(&frame.payload, 4) {
+                    if frame.payload.get(at).copied().unwrap_or(0) & 1 == 0 {
+                        let mut args = Vec::new();
+                        push_short(&mut args, &tag);
+                        send_frame(tx, method_frame(frame.channel, 60, 31, &args)).await?;
+                    }
+                }
+            }
+            (60, 80) => {}
+            (50, 10) => {
+                let mut name = read_short(&frame.payload, 6).map(|(text, _)| text).unwrap_or_default();
+                if name.is_empty() {
+                    peer.names = peer.names.saturating_add(1);
+                    name = format!("r{}", peer.names);
+                }
+                send_frame(tx, declare_ok(frame.channel, &name)).await?;
+            }
+            (60, 20) => {
+                if let Some((queue, at)) = read_short(&frame.payload, 6) {
+                    let (tag, _) = read_short(&frame.payload, at).unwrap_or_else(|| {
+                        peer.names = peer.names.saturating_add(1);
+                        (format!("c{}", peer.names), at)
+                    });
+                    let tag = if tag.is_empty() {
+                        peer.names = peer.names.saturating_add(1);
+                        format!("c{}", peer.names)
+                    } else {
+                        tag
+                    };
+                    peer.consumers.push((queue, tag.clone()));
+                    let mut args = Vec::new();
+                    push_short(&mut args, &tag);
+                    send_frame(tx, method_frame(frame.channel, 60, 21, &args)).await?;
+                }
+            }
+            (60, 40) => peer.pending = Some(Pending091::Header),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    async fn header_091(
+        peer: &mut Peer091,
+        channel: u16,
+        payload: &[u8],
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<bool, ()> {
+        if !matches!(peer.pending, Some(Pending091::Header)) {
+            return Ok(false);
+        }
+        let Some(header) = read_header(payload) else {
+            return Err(());
+        };
+        if header.body_size == 0 {
+            peer.pending = None;
+            finish_publish(peer, channel, &header.correlation, &header.reply_to, &[], tx).await?;
+            return Ok(false);
+        }
+        if header.body_size > 1_048_576 {
+            return Err(());
+        }
+        peer.pending = Some(Pending091::Body {
+            channel,
+            left: header.body_size,
+            buf: Vec::new(),
+            correlation: header.correlation,
+            reply_to: header.reply_to,
+        });
+        Ok(false)
+    }
+
+    async fn body_091(
+        peer: &mut Peer091,
+        payload: &[u8],
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<bool, ()> {
+        let finished = {
+            let Some(Pending091::Body {
+                channel,
+                left,
+                buf,
+                correlation,
+                reply_to,
+            }) = peer.pending.as_mut()
+            else {
+                return Ok(false);
+            };
+            let take = usize::try_from(*left).unwrap_or(0).min(payload.len());
+            buf.extend_from_slice(&payload[..take]);
+            *left = left.saturating_sub(u64::try_from(take).unwrap_or(0));
+            if *left != 0 {
+                None
+            } else {
+                Some((
+                    *channel,
+                    std::mem::take(buf),
+                    correlation.clone(),
+                    reply_to.clone(),
+                ))
+            }
+        };
+        let Some((channel, body, correlation, reply_to)) = finished else {
+            return Ok(false);
+        };
+        peer.pending = None;
+        finish_publish(peer, channel, &correlation, &reply_to, &body, tx).await?;
+        Ok(false)
+    }
+
+    async fn finish_publish(
+        peer: &mut Peer091,
+        channel: u16,
+        correlation: &str,
+        reply_to: &str,
+        body: &[u8],
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), ()> {
+        peer.publish_tag = peer.publish_tag.saturating_add(1);
+        let publish_tag = peer.publish_tag;
+        let mut blob = Vec::new();
+        if let Some(reply) = echo_document(body) {
+            let consumer = peer
+                .consumers
+                .iter()
+                .find(|(queue, _)| queue == reply_to)
+                .map(|(_, tag)| tag.clone());
+            if let Some(tag) = consumer {
+                peer.deliver_tag = peer.deliver_tag.saturating_add(1);
+                blob.extend(deliver_bytes(
+                    channel,
+                    &tag,
+                    peer.deliver_tag,
+                    reply_to,
+                    correlation,
+                    &reply,
+                ));
+            }
+        }
+        blob.extend(basic_ack(channel, publish_tag));
+        send_frame(tx, blob).await
+    }
+
+    struct Header091 {
+        body_size: u64,
+        correlation: String,
+        reply_to: String,
+    }
+
+    fn read_header(payload: &[u8]) -> Option<Header091> {
+        if payload.len() < 14 {
+            return None;
+        }
+        let body_size = u64::from_be_bytes(payload[4..12].try_into().ok()?);
+        let mut at = 12;
+        let mut flags = u16::from_be_bytes(payload.get(at..at + 2)?.try_into().ok()?);
+        at += 2;
+        if flags & 1 != 0 {
+            at += 2;
+            flags &= !1;
+        }
+        let mut correlation = String::new();
+        let mut reply_to = String::new();
+        for bit in (1..16).rev() {
+            if flags & (1 << bit) == 0 {
+                continue;
+            }
+            match bit {
+                15 | 14 | 10 | 9 | 8 | 7 | 5 | 4 | 3 | 2 => {
+                    let (text, next) = read_short(payload, at)?;
+                    at = next;
+                    if bit == 10 {
+                        correlation = text;
+                    } else if bit == 9 {
+                        reply_to = text;
+                    }
+                }
+                13 => at = skip_table(payload, at)?,
+                12 | 11 => at += 1,
+                6 => at += 8,
+                _ => {}
+            }
+        }
+        Some(Header091 {
+            body_size,
+            correlation,
+            reply_to,
+        })
+    }
+
+    fn class_method(payload: &[u8]) -> Option<(u16, u16)> {
+        if payload.len() < 4 {
+            return None;
+        }
+        Some((
+            u16::from_be_bytes([payload[0], payload[1]]),
+            u16::from_be_bytes([payload[2], payload[3]]),
+        ))
+    }
+
+    fn read_short(buf: &[u8], at: usize) -> Option<(String, usize)> {
+        let len = usize::from(*buf.get(at)?);
+        let start = at + 1;
+        let end = start + len;
+        let bytes = buf.get(start..end)?;
+        Some((String::from_utf8_lossy(bytes).into_owned(), end))
+    }
+
+    fn skip_table(buf: &[u8], at: usize) -> Option<usize> {
+        let len = u32::from_be_bytes(buf.get(at..at + 4)?.try_into().ok()?) as usize;
+        Some(at + 4 + len)
+    }
+
+    fn push_short(out: &mut Vec<u8>, text: &str) {
+        let bytes = text.as_bytes();
+        let len = u8::try_from(bytes.len()).unwrap_or(255);
+        out.push(len);
+        out.extend_from_slice(&bytes[..usize::from(len)]);
+    }
+
+    fn push_long(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&bytes[..len as usize]);
+    }
+
+    fn method_frame(channel: u16, class_id: u16, method_id: u16, args: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(4 + args.len());
+        payload.extend_from_slice(&class_id.to_be_bytes());
+        payload.extend_from_slice(&method_id.to_be_bytes());
+        payload.extend_from_slice(args);
+        amqp_frame(1, channel, &payload)
+    }
+
+    fn amqp_frame(kind: u8, channel: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.push(kind);
+        out.extend_from_slice(&channel.to_be_bytes());
+        let size = u32::try_from(payload.len()).unwrap_or(0);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(payload);
+        out.push(0xCE);
+        out
+    }
+
+    fn connection_start() -> Vec<u8> {
+        let mut args = Vec::new();
+        args.push(0);
+        args.push(9);
+        args.extend_from_slice(&0_u32.to_be_bytes());
+        push_long(&mut args, b"PLAIN");
+        push_long(&mut args, b"en_US");
+        method_frame(0, 10, 10, &args)
+    }
+
+    fn connection_tune() -> Vec<u8> {
+        let mut args = Vec::new();
+        args.extend_from_slice(&2047_u16.to_be_bytes());
+        args.extend_from_slice(&131_072_u32.to_be_bytes());
+        args.extend_from_slice(&0_u16.to_be_bytes());
+        method_frame(0, 10, 30, &args)
+    }
+
+    fn connection_open_ok() -> Vec<u8> {
+        method_frame(0, 10, 41, &[0])
+    }
+
+    fn channel_open_ok(channel: u16) -> Vec<u8> {
+        method_frame(channel, 20, 11, &0_u32.to_be_bytes())
+    }
+
+    fn declare_ok(channel: u16, name: &str) -> Vec<u8> {
+        let mut args = Vec::new();
+        push_short(&mut args, name);
+        args.extend_from_slice(&0_u32.to_be_bytes());
+        args.extend_from_slice(&0_u32.to_be_bytes());
+        method_frame(channel, 50, 11, &args)
+    }
+
+    fn basic_ack(channel: u16, tag: u64) -> Vec<u8> {
+        let mut args = Vec::new();
+        args.extend_from_slice(&tag.to_be_bytes());
+        args.push(0);
+        method_frame(channel, 60, 80, &args)
+    }
+
+    fn deliver_bytes(
+        channel: u16,
+        consumer: &str,
+        tag: u64,
+        queue: &str,
+        correlation: &str,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut method = Vec::new();
+        push_short(&mut method, consumer);
+        method.extend_from_slice(&tag.to_be_bytes());
+        method.push(0);
+        push_short(&mut method, "");
+        push_short(&mut method, queue);
+        let mut out = method_frame(channel, 60, 60, &method);
+        let mut header = Vec::new();
+        header.extend_from_slice(&60_u16.to_be_bytes());
+        header.extend_from_slice(&0_u16.to_be_bytes());
+        let body_size = u64::try_from(body.len()).unwrap_or(0);
+        header.extend_from_slice(&body_size.to_be_bytes());
+        header.extend_from_slice(&0x8420_u16.to_be_bytes());
+        push_short(&mut header, "application/json");
+        push_short(&mut header, correlation);
+        push_short(&mut header, "json-rpc");
+        out.extend(amqp_frame(2, channel, &header));
+        out.extend(amqp_frame(3, channel, body));
+        out
+    }
+
+    #[tokio::test]
+    async fn amqp1_echo_returns_two_own_payloads_beside_v091() {
+        use json_rpc_transport::RpcClientTransport;
+        let broker = StepBroker::start().await;
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), amqp1_two(broker.addr)).await;
+        assert!(outcome.is_ok(), "amqp1 echo timed out");
+        let (first, second) = outcome.unwrap().unwrap();
+        assert_eq!(first, serde_json::json!(["amqp1-a"]));
+        assert_eq!(second, serde_json::json!(["amqp1-b"]));
+        assert_ne!(first, second);
+        let client = crate::AmqpClientTransport::connect_with_config(crate::AmqpConfig::for_address(
+            broker.addr,
+        ))
+        .await
+        .unwrap();
+        let request = bytes::Bytes::from_static(
+            br#"{"jsonrpc":"2.0","method":"echo","params":["amqp091-a"],"id":3}"#,
+        );
+        let got = client.send(request.clone()).await.unwrap().unwrap();
+        assert_ne!(got.as_ref(), request.as_ref());
+        let value: serde_json::Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(value["result"], serde_json::json!(["amqp091-a"]));
+        assert_ne!(value["result"], serde_json::json!(["amqp1-a"]));
+        client.close().await.unwrap();
+    }
+
+    async fn amqp1_two(addr: std::net::SocketAddr) -> Result<(serde_json::Value, serde_json::Value), TransportError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|_| TransportError::new("AMQP connect failed"))?;
+        socket
+            .write_all(&encode_amqp1_header())
+            .await
+            .map_err(|_| TransportError::new("AMQP connect failed"))?;
+        let mut seen = [0_u8; 8];
+        socket
+            .read_exact(&mut seen)
+            .await
+            .map_err(|_| TransportError::new("AMQP header is rejected"))?;
+        if seen != encode_amqp1_header() {
+            return Err(TransportError::new("AMQP header is rejected"));
+        }
+        socket
+            .write_all(&encode_amqp1_open("rpc")?)
+            .await
+            .map_err(|_| TransportError::new("AMQP open failed"))?;
+        let mut buf = Vec::new();
+        if performative(&read_client(&mut socket, &mut buf).await?) != Some(0x10) {
+            return Err(TransportError::new("AMQP open failed"));
+        }
+        socket
+            .write_all(&encode_amqp1_begin(0, 1, 1)?)
+            .await
+            .map_err(|_| TransportError::new("AMQP begin failed"))?;
+        if performative(&read_client(&mut socket, &mut buf).await?) != Some(0x11) {
+            return Err(TransportError::new("AMQP begin failed"));
+        }
+        socket
+            .write_all(&encode_amqp1_attach(0, "out", 0, Amqp1Role::Sender)?)
+            .await
+            .map_err(|_| TransportError::new("AMQP attach failed"))?;
+        socket
+            .write_all(&encode_amqp1_attach(0, "in", 1, Amqp1Role::Receiver)?)
+            .await
+            .map_err(|_| TransportError::new("AMQP attach failed"))?;
+        for _ in 0..2 {
+            if performative(&read_client(&mut socket, &mut buf).await?) != Some(0x12) {
+                return Err(TransportError::new("AMQP attach failed"));
+            }
+        }
+        socket
+            .write_all(&encode_amqp1_flow(0, 1, 1)?)
+            .await
+            .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+        let first_doc = br#"{"jsonrpc":"2.0","method":"echo","params":["amqp1-a"],"id":1}"#;
+        let second_doc = br#"{"jsonrpc":"2.0","method":"echo","params":["amqp1-b"],"id":2}"#;
+        socket
+            .write_all(&encode_amqp1_transfer_data(0, 0, first_doc)?)
+            .await
+            .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+        socket
+            .write_all(&encode_amqp1_transfer_data(0, 0, second_doc)?)
+            .await
+            .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+        let first = read_result(&mut socket, &mut buf, first_doc).await?;
+        let second = read_result(&mut socket, &mut buf, second_doc).await?;
+        Ok((first, second))
+    }
+
+    async fn read_client(
+        socket: &mut tokio::net::TcpStream,
+        buf: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, TransportError> {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0_u8; 2048];
+        loop {
+            if buf.len() >= 4 {
+                let size = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if !(8..=1_048_576).contains(&size) {
+                    return Err(TransportError::new("AMQP transfer is rejected"));
+                }
+                if buf.len() >= size {
+                    return Ok(buf.drain(..size).collect());
+                }
+            }
+            let read_n = socket
+                .read(&mut chunk)
+                .await
+                .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+            if read_n == 0 {
+                return Err(TransportError::new("AMQP transfer failed"));
+            }
+            buf.extend_from_slice(&chunk[..read_n]);
+        }
+    }
+
+    async fn read_result(
+        socket: &mut tokio::net::TcpStream,
+        buf: &mut Vec<u8>,
+        request: &[u8],
+    ) -> Result<serde_json::Value, TransportError> {
+        loop {
+            let frame = read_client(socket, buf).await?;
+            if performative(&frame) != Some(0x14) {
+                continue;
+            }
+            let body = transfer_body(&frame).ok_or_else(|| TransportError::new("AMQP transfer is rejected"))?;
+            if body == request {
+                return Err(TransportError::new("AMQP transfer is rejected"));
+            }
+            let value: serde_json::Value = serde_json::from_slice(body)
+                .map_err(|_| TransportError::new("echo frame rejected"))?;
+            let Some(result) = value.get("result").cloned() else {
+                return Err(TransportError::new("echo frame rejected"));
+            };
+            return Ok(result);
+        }
+    }
 }
