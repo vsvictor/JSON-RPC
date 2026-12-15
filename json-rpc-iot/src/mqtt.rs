@@ -4368,4 +4368,562 @@ mod live {
         }
         Ok(())
     }
+
+    /// Listener of this step. It accepts CONNECT level `0x05` and a 3.1.1
+    /// client. [`crate::serve_mqtt`] stays a 3.1.1 client of an external broker.
+    struct StepBroker {
+        stop: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+        addr: std::net::SocketAddr,
+    }
+
+    struct Hub {
+        next: std::sync::atomic::AtomicU64,
+        subs: std::sync::Mutex<Vec<Sub>>,
+    }
+
+    struct Sub {
+        conn: u64,
+        topic: String,
+        level: u8,
+        qos: u8,
+        pkid: std::sync::atomic::AtomicU16,
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl StepBroker {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = CancellationToken::new();
+            let cancel = stop.clone();
+            let hub = Arc::new(Hub {
+                next: std::sync::atomic::AtomicU64::new(1),
+                subs: std::sync::Mutex::new(Vec::new()),
+            });
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((socket, _)) = accepted else { break };
+                            let hub = Arc::clone(&hub);
+                            tokio::spawn(async move {
+                                serve_conn(socket, hub).await;
+                            });
+                        }
+                    }
+                }
+            });
+            Self { stop, task, addr }
+        }
+    }
+
+    impl Drop for StepBroker {
+        fn drop(&mut self) {
+            self.stop.cancel();
+            self.task.abort();
+        }
+    }
+
+    async fn serve_conn(socket: tokio::net::TcpStream, hub: Arc<Hub>) {
+        use tokio::io::AsyncWriteExt;
+        let (mut read, mut write) = socket.into_split();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if write.write_all(&frame).await.is_err() || write.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let conn = hub
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = read_conn(&mut read, &tx, &hub, conn).await;
+        drop(tx);
+        hub.forget(conn);
+        let _ = writer.await;
+    }
+
+    async fn read_conn(
+        read: &mut tokio::net::tcp::OwnedReadHalf,
+        tx: &mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
+        conn: u64,
+    ) -> Result<(), ()> {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 2048];
+        let first = next_packet(read, &mut buf, &mut chunk).await?;
+        let level = parse_connect(&first).ok_or(())?;
+        tx.send(encode_connack(level)).await.map_err(|_| ())?;
+        loop {
+            let packet = next_packet(read, &mut buf, &mut chunk).await?;
+            let kind = packet.first().copied().unwrap_or(0) & 0xF0;
+            match kind {
+                0x80 => {
+                    let (pkid, filters) = parse_subscribe(level, &packet).ok_or(())?;
+                    let mut codes = Vec::with_capacity(filters.len());
+                    for (topic, qos) in filters {
+                        let granted = if qos <= 1 { qos } else { 0x80 };
+                        codes.push(granted);
+                        if granted != 0x80 {
+                            hub.insert(Sub {
+                                conn,
+                                topic,
+                                level,
+                                qos: granted,
+                                pkid: std::sync::atomic::AtomicU16::new(1),
+                                tx: tx.clone(),
+                            });
+                        }
+                    }
+                    tx.send(encode_suback(level, pkid, &codes))
+                        .await
+                        .map_err(|_| ())?;
+                }
+                0x30 => {
+                    let (qos, pkid, payload) = parse_publish(level, &packet).ok_or(())?;
+                    if qos == 1 {
+                        tx.send(encode_puback(pkid)).await.map_err(|_| ())?;
+                    }
+                    if let Some((topic, envelope)) = echo_envelope(&payload) {
+                        hub.deliver(&topic, &envelope).await;
+                    }
+                }
+                0xC0 => {
+                    tx.send(vec![0xD0, 0x00]).await.map_err(|_| ())?;
+                }
+                0xE0 => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+
+    async fn next_packet(
+        read: &mut tokio::net::tcp::OwnedReadHalf,
+        buf: &mut Vec<u8>,
+        chunk: &mut [u8],
+    ) -> Result<Vec<u8>, ()> {
+        use tokio::io::AsyncReadExt;
+        loop {
+            if let Some(packet) = take_packet(buf)? {
+                return Ok(packet);
+            }
+            let read_n = read.read(chunk).await.map_err(|_| ())?;
+            if read_n == 0 {
+                return Err(());
+            }
+            buf.extend_from_slice(&chunk[..read_n]);
+        }
+    }
+
+    fn take_packet(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+        match inspect(buf) {
+            Inspect::More => Ok(None),
+            Inspect::Bad => Err(()),
+            Inspect::Ready(len) if buf.len() >= len => Ok(Some(buf.drain(..len).collect())),
+            Inspect::Ready(_) => Ok(None),
+        }
+    }
+
+    enum Inspect {
+        More,
+        Bad,
+        Ready(usize),
+    }
+
+    fn inspect(buf: &[u8]) -> Inspect {
+        if buf.is_empty() {
+            return Inspect::More;
+        }
+        let mut value: usize = 0;
+        let mut factor: usize = 1;
+        for index in 1..5 {
+            let Some(byte) = buf.get(index).copied() else {
+                return Inspect::More;
+            };
+            value = value.saturating_add(usize::from(byte & 0x7f).saturating_mul(factor));
+            if byte & 0x80 == 0 {
+                if value > 65_536 {
+                    return Inspect::Bad;
+                }
+                return Inspect::Ready(index.saturating_add(1).saturating_add(value));
+            }
+            factor = factor.saturating_mul(128);
+        }
+        Inspect::Bad
+    }
+
+    fn header_end(packet: &[u8]) -> Option<usize> {
+        let mut offset = 1;
+        for _ in 0..4 {
+            let byte = packet.get(offset).copied()?;
+            offset = offset.saturating_add(1);
+            if byte & 0x80 == 0 {
+                return Some(offset);
+            }
+        }
+        None
+    }
+
+    fn read_varint(buf: &[u8], at: usize) -> Option<(usize, usize)> {
+        let mut value: usize = 0;
+        let mut factor: usize = 1;
+        for step in 0..4 {
+            let byte = buf.get(at.saturating_add(step)).copied()?;
+            value = value.saturating_add(usize::from(byte & 0x7f).saturating_mul(factor));
+            if byte & 0x80 == 0 {
+                return Some((value, at.saturating_add(step).saturating_add(1)));
+            }
+            factor = factor.saturating_mul(128);
+        }
+        None
+    }
+
+    fn skip_props(buf: &[u8], at: usize) -> Option<usize> {
+        let (len, next) = read_varint(buf, at)?;
+        next.checked_add(len).filter(|end| *end <= buf.len())
+    }
+
+    fn mqtt_str(buf: &[u8], at: usize) -> Option<(String, usize)> {
+        let hi = buf.get(at).copied()?;
+        let lo = buf.get(at.saturating_add(1)).copied()?;
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let start = at.saturating_add(2);
+        let end = start.saturating_add(len);
+        let bytes = buf.get(start..end)?;
+        let text = std::str::from_utf8(bytes).ok()?.to_owned();
+        Some((text, end))
+    }
+
+    fn parse_connect(packet: &[u8]) -> Option<u8> {
+        if packet.first().copied()? & 0xF0 != 0x10 {
+            return None;
+        }
+        let mut at = header_end(packet)?;
+        let (name, next) = mqtt_str(packet, at)?;
+        if name != "MQTT" {
+            return None;
+        }
+        at = next;
+        let level = packet.get(at).copied()?;
+        let flags = packet.get(at.saturating_add(1)).copied()?;
+        if level != 4 && level != 5 {
+            return None;
+        }
+        if flags & 0x01 != 0 || flags & 0b1111_1100 != 0 {
+            return None;
+        }
+        at = at.saturating_add(4);
+        if level == 5 {
+            at = skip_props(packet, at)?;
+        }
+        let (_id, _) = mqtt_str(packet, at)?;
+        Some(level)
+    }
+
+    fn parse_subscribe(level: u8, packet: &[u8]) -> Option<(u16, Vec<(String, u8)>)> {
+        let mut at = header_end(packet)?;
+        let hi = packet.get(at).copied()?;
+        let lo = packet.get(at.saturating_add(1)).copied()?;
+        let pkid = u16::from_be_bytes([hi, lo]);
+        at = at.saturating_add(2);
+        if level == 5 {
+            at = skip_props(packet, at)?;
+        }
+        let mut filters = Vec::new();
+        while at < packet.len() {
+            let (topic, next) = mqtt_str(packet, at)?;
+            let qos = packet.get(next).copied()?;
+            at = next.saturating_add(1);
+            filters.push((topic, qos));
+        }
+        Some((pkid, filters))
+    }
+
+    fn parse_publish(level: u8, packet: &[u8]) -> Option<(u8, u16, Vec<u8>)> {
+        let qos = (packet.first().copied()? >> 1) & 0x03;
+        let mut at = header_end(packet)?;
+        let (_topic, next) = mqtt_str(packet, at)?;
+        at = next;
+        let mut pkid = 0;
+        if qos > 0 {
+            let hi = packet.get(at).copied()?;
+            let lo = packet.get(at.saturating_add(1)).copied()?;
+            pkid = u16::from_be_bytes([hi, lo]);
+            at = at.saturating_add(2);
+        }
+        if level == 5 {
+            at = skip_props(packet, at)?;
+        }
+        Some((qos, pkid, packet.get(at..)?.to_vec()))
+    }
+
+    fn encode_connack(level: u8) -> Vec<u8> {
+        if level == 5 {
+            vec![0x20, 0x03, 0x00, 0x00, 0x00]
+        } else {
+            vec![0x20, 0x02, 0x00, 0x00]
+        }
+    }
+
+    fn encode_suback(level: u8, pkid: u16, codes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&pkid.to_be_bytes());
+        if level == 5 {
+            body.push(0);
+        }
+        body.extend_from_slice(codes);
+        finish(0x90, body)
+    }
+
+    fn encode_puback(pkid: u16) -> Vec<u8> {
+        vec![0x40, 0x02, (pkid >> 8) as u8, pkid as u8]
+    }
+
+    fn encode_publish(level: u8, topic: &str, payload: &[u8], qos: u8, pkid: u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        push_str(&mut body, topic);
+        if qos > 0 {
+            body.extend_from_slice(&pkid.to_be_bytes());
+        }
+        if level == 5 {
+            body.push(0);
+        }
+        body.extend_from_slice(payload);
+        let flags = if qos == 1 { 0x32 } else { 0x30 };
+        finish(flags, body)
+    }
+
+    fn finish(kind: u8, body: Vec<u8>) -> Vec<u8> {
+        let mut frame = vec![kind];
+        push_rem(&mut frame, body.len());
+        frame.extend(body);
+        frame
+    }
+
+    fn push_rem(buf: &mut Vec<u8>, mut len: usize) {
+        loop {
+            let mut byte = (len & 0x7f) as u8;
+            len >>= 7;
+            if len > 0 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_str(buf: &mut Vec<u8>, text: &str) {
+        let len = u16::try_from(text.len()).unwrap_or(u16::MAX);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&text.as_bytes()[..usize::from(len).min(text.len())]);
+    }
+
+    fn echo_envelope(payload: &[u8]) -> Option<(String, Vec<u8>)> {
+        let message = wire::decode_mqtt(payload).ok()?;
+        if message.kind != Kind::Rpc {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(&message.payload).ok()?;
+        if value.get("method").and_then(Value::as_str) != Some("echo") {
+            return None;
+        }
+        let reply_to = message.reply_to?;
+        let id = value.get("id").cloned().unwrap_or(Value::Null);
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let result = serde_json::json!({"jsonrpc":"2.0","result":params,"id":id});
+        let bytes = serde_json::to_vec(&result).ok()?;
+        let meta = SessionMeta {
+            id: "echo".to_owned(),
+            push_to: reply_to.clone(),
+        };
+        let envelope =
+            wire::encode_mqtt(&bytes, None, &message.correlation_id, Kind::Rpc, &meta).ok()?;
+        Some((reply_to, envelope))
+    }
+
+    impl Hub {
+        fn insert(&self, sub: Sub) {
+            let mut subs = self.subs.lock().unwrap_or_else(|poison| poison.into_inner());
+            subs.push(sub);
+        }
+
+        fn forget(&self, conn: u64) {
+            let mut subs = self.subs.lock().unwrap_or_else(|poison| poison.into_inner());
+            subs.retain(|sub| sub.conn != conn);
+        }
+
+        async fn deliver(&self, topic: &str, payload: &[u8]) {
+            let frames: Vec<(mpsc::Sender<Vec<u8>>, Vec<u8>)> = {
+                let subs = self.subs.lock().unwrap_or_else(|poison| poison.into_inner());
+                subs.iter()
+                    .filter(|sub| sub.topic == topic)
+                    .map(|sub| {
+                        let pkid = if sub.qos > 0 {
+                            next_pkid(&sub.pkid)
+                        } else {
+                            0
+                        };
+                        (
+                            sub.tx.clone(),
+                            encode_publish(sub.level, topic, payload, sub.qos, pkid),
+                        )
+                    })
+                    .collect()
+            };
+            for (tx, frame) in frames {
+                let _ = tx.send(frame).await;
+            }
+        }
+    }
+
+    fn next_pkid(cell: &std::sync::atomic::AtomicU16) -> u16 {
+        loop {
+            let id = cell.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mqtt5_echo_returns_two_own_payloads_beside_v311() {
+        let broker = StepBroker::start().await;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), mqtt5_two(broker.addr)).await;
+        assert!(outcome.is_ok(), "mqtt5 echo timed out");
+        let (first, second) = outcome.unwrap().unwrap();
+        assert_eq!(first, serde_json::json!(["mqtt5-a"]));
+        assert_eq!(second, serde_json::json!(["mqtt5-b"]));
+        assert_ne!(first, second);
+
+        let client = MqttClientTransport::connect_with_config(MqttConfig::for_address(broker.addr))
+            .await
+            .unwrap();
+        let request = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","method":"echo","params":["mqtt311-a"],"id":3}"#,
+        );
+        let got = client.send(request).await.unwrap().unwrap();
+        let value: Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(value["result"], serde_json::json!(["mqtt311-a"]));
+        assert_ne!(value["result"], serde_json::json!(["mqtt5-a"]));
+        client.close().await.unwrap();
+    }
+
+    async fn mqtt5_two(addr: std::net::SocketAddr) -> Result<(Value, Value), TransportError> {
+        use tokio::io::AsyncWriteExt;
+        let mut socket = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|_| TransportError::new("MQTT connect failed"))?;
+        let frame = encode_connect_frame(
+            MqttConnectVersion::V5 {
+                session_expiry_secs: 0,
+            },
+            "mqtt5-echo",
+            15,
+        )?;
+        let marker = [0x00, 0x04, b'M', b'Q', b'T', b'T', 0x05, 0x02];
+        if !frame.windows(marker.len()).any(|window| window == marker) {
+            return Err(TransportError::new("MQTT connect frame is rejected"));
+        }
+        socket
+            .write_all(&frame)
+            .await
+            .map_err(|_| TransportError::new("MQTT connect failed"))?;
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 2048];
+        let connack = read_client(&mut socket, &mut buf, &mut chunk).await?;
+        let at = header_end(&connack).ok_or_else(|| TransportError::new("MQTT connack is rejected"))?;
+        if connack.get(at.saturating_add(1)).copied() != Some(0) {
+            return Err(TransportError::new("MQTT connack is rejected"));
+        }
+        let reply = "json-rpc/replies/mqtt5";
+        socket
+            .write_all(&encode_subscribe_v5(1, reply))
+            .await
+            .map_err(|_| TransportError::new("MQTT subscribe failed"))?;
+        let suback = read_client(&mut socket, &mut buf, &mut chunk).await?;
+        if suback.first().copied() != Some(0x90) || suback.last().copied() == Some(0x80) {
+            return Err(TransportError::new("MQTT subscribe failed"));
+        }
+        let first = mqtt5_echo(&mut socket, &mut buf, &mut chunk, reply, MQTT5_A, "a").await?;
+        let second = mqtt5_echo(&mut socket, &mut buf, &mut chunk, reply, MQTT5_B, "b").await?;
+        Ok((first, second))
+    }
+
+    const MQTT5_A: &str = r#"{"jsonrpc":"2.0","method":"echo","params":["mqtt5-a"],"id":1}"#;
+    const MQTT5_B: &str = r#"{"jsonrpc":"2.0","method":"echo","params":["mqtt5-b"],"id":2}"#;
+
+    async fn mqtt5_echo(
+        socket: &mut tokio::net::TcpStream,
+        buf: &mut Vec<u8>,
+        chunk: &mut [u8],
+        reply: &str,
+        document: &str,
+        correlation: &str,
+    ) -> Result<Value, TransportError> {
+        use tokio::io::AsyncWriteExt;
+        let meta = SessionMeta {
+            id: "mqtt5-echo".to_owned(),
+            push_to: reply.to_owned(),
+        };
+        let envelope = wire::encode_mqtt(
+            document.as_bytes(),
+            Some(reply),
+            correlation,
+            Kind::Rpc,
+            &meta,
+        )?;
+        socket
+            .write_all(&encode_publish(5, "json-rpc/requests", &envelope, 0, 0))
+            .await
+            .map_err(|_| TransportError::new("MQTT publish failed"))?;
+        loop {
+            let packet = read_client(socket, buf, chunk).await?;
+            if packet.first().copied().unwrap_or(0) & 0xF0 != 0x30 {
+                continue;
+            }
+            let (_qos, _pkid, payload) = parse_publish(5, &packet)
+                .ok_or_else(|| TransportError::new("MQTT publish is rejected"))?;
+            let message = wire::decode_mqtt(&payload)?;
+            let value: Value = serde_json::from_slice(&message.payload)
+                .map_err(|_| TransportError::new("echo frame rejected"))?;
+            return Ok(value["result"].clone());
+        }
+    }
+
+    fn encode_subscribe_v5(pkid: u16, topic: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&pkid.to_be_bytes());
+        body.push(0);
+        push_str(&mut body, topic);
+        body.push(0);
+        finish(0x82, body)
+    }
+
+    async fn read_client(
+        socket: &mut tokio::net::TcpStream,
+        buf: &mut Vec<u8>,
+        chunk: &mut [u8],
+    ) -> Result<Vec<u8>, TransportError> {
+        use tokio::io::AsyncReadExt;
+        loop {
+            match take_packet(buf) {
+                Ok(Some(packet)) => return Ok(packet),
+                Ok(None) => {}
+                Err(()) => return Err(TransportError::new("MQTT packet is rejected")),
+            }
+            let read_n = socket
+                .read(chunk)
+                .await
+                .map_err(|_| TransportError::new("MQTT read failed"))?;
+            if read_n == 0 {
+                return Err(TransportError::new("MQTT read failed"));
+            }
+            buf.extend_from_slice(&chunk[..read_n]);
+        }
+    }
 }
