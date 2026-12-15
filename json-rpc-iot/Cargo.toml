@@ -34,6 +34,7 @@ aes = "0.8"
 ccm = "0.5"
 hkdf = "0.13"
 sha2 = "0.11"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 
 [dev-dependencies]
 bytes = "1"

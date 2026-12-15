@@ -6,6 +6,9 @@
 //! stores one context and writes it as a CBOR byte string. The replay
 //! window records request Partial IV numbers only, and only after AEAD
 //! succeeds.
+//!
+//! [`OscoreContext::pairwise`] derives one Group OSCORE pairwise context
+//! from those group keys. It does not replace `derive`.
 
 use aes::Aes128;
 use ccm::aead::generic_array::GenericArray;
@@ -14,6 +17,7 @@ use ccm::{Ccm, consts::U13, consts::U8};
 use hkdf::Hkdf;
 use json_rpc_transport::TransportError;
 use sha2::Sha256;
+use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::coap::{OscoreOption, OscoreRequest, WireOptions, class_e_plaintext};
 
@@ -157,19 +161,7 @@ impl OscoreContext {
 
     /// Nonce for `id` and a Partial IV, XORed with this Common IV.
     pub(crate) fn nonce_for(&self, id: &[u8], piv: &[u8]) -> Result<[u8; IV_LEN], TransportError> {
-        if id.len() > ID_MAX || piv.is_empty() || piv.len() > PIV_MAX {
-            return Err(TransportError::new("OSCORE partial IV is not accepted"));
-        }
-        let mut block = [0_u8; IV_LEN];
-        block[0] = u8::try_from(id.len()).unwrap_or(0);
-        let id_at = 1 + (ID_MAX - id.len());
-        block[id_at..8].copy_from_slice(id);
-        let piv_at = 8 + (PIV_MAX - piv.len());
-        block[piv_at..].copy_from_slice(piv);
-        for (byte, iv) in block.iter_mut().zip(self.common_iv) {
-            *byte ^= iv;
-        }
-        Ok(block)
+        nonce_block(&self.common_iv, id, piv)
     }
 
     /// Opens a request. The window moves only after AEAD succeeds.
@@ -328,6 +320,60 @@ impl OscoreContext {
         let aad = aad_bytes(&request.kid, &request.piv);
         aead_open(&self.recipient_key, &nonce, &aad, ciphertext)
     }
+
+    /// Pairwise keys for one other group member. RFC 10021 §2.5.1 and §8.
+    ///
+    /// The group Sender Key and Recipient Key stay the HKDF salts. The IKM
+    /// is the caller's Auth Cred, the other member's Auth Cred, and the
+    /// X25519 shared secret. A public key that §13.16 does not accept does
+    /// not produce a context. Group mode and a set Group Flag are not this
+    /// path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when this context has no ID Context, a key
+    /// is not 32 bytes, the public key is not accepted, or HKDF refuses.
+    pub(crate) fn pairwise(
+        &self,
+        own_private: &[u8],
+        peer_public: &[u8],
+        own_cred: &[u8],
+        peer_cred: &[u8],
+    ) -> Result<PairwiseContext, TransportError> {
+        let Some(gid) = &self.id_context else {
+            return Err(TransportError::new("OSCORE ID Context is empty"));
+        };
+        let shared = x25519_shared(own_private, peer_public)?;
+        let sender_info = info_array(&self.sender_id, Some(gid), b"Key", KEY_LEN as u8);
+        let recipient_info = info_array(&self.recipient_id, Some(gid), b"Key", KEY_LEN as u8);
+        // `expand` takes the IKM, then the salt. The salt is the group key.
+        let sender_key = expand(
+            &pairwise_ikm(own_cred, peer_cred, &shared),
+            &self.sender_key,
+            &sender_info,
+        )?;
+        let recipient_key = expand(
+            &pairwise_ikm(peer_cred, own_cred, &shared),
+            &self.recipient_key,
+            &recipient_info,
+        )?;
+        let mut sender_key_arr = [0_u8; KEY_LEN];
+        let mut recipient_key_arr = [0_u8; KEY_LEN];
+        sender_key_arr.copy_from_slice(&sender_key);
+        recipient_key_arr.copy_from_slice(&recipient_key);
+        Ok(PairwiseContext {
+            sender_key: sender_key_arr,
+            recipient_key: recipient_key_arr,
+            common_iv: self.common_iv,
+            sender_id: self.sender_id.clone(),
+            recipient_id: self.recipient_id.clone(),
+            gid: gid.clone(),
+            own_cred: own_cred.to_vec(),
+            peer_cred: peer_cred.to_vec(),
+            sender_seq: 0,
+            replay: ReplayWindow::default(),
+        })
+    }
 }
 
 /// Plaintext of a request that passed AEAD, plus the binding for the response.
@@ -341,6 +387,150 @@ pub(crate) struct OpenedRequest {
 pub(crate) struct Sealed {
     pub header: OscoreOption,
     pub ciphertext: Vec<u8>,
+}
+
+/// One pairwise Group OSCORE context. Debug and Display do not show key material.
+pub(crate) struct PairwiseContext {
+    sender_key: [u8; KEY_LEN],
+    recipient_key: [u8; KEY_LEN],
+    common_iv: [u8; IV_LEN],
+    sender_id: Vec<u8>,
+    recipient_id: Vec<u8>,
+    gid: Vec<u8>,
+    own_cred: Vec<u8>,
+    peer_cred: Vec<u8>,
+    sender_seq: u64,
+    replay: ReplayWindow,
+}
+
+impl std::fmt::Debug for PairwiseContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OSCORE context")
+    }
+}
+
+impl std::fmt::Display for PairwiseContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OSCORE context")
+    }
+}
+
+impl PairwiseContext {
+    /// Seals one unicast request. The Group Flag stays clear.
+    pub(crate) fn seal_request(
+        &mut self,
+        code: u8,
+        options: &WireOptions,
+        payload: &[u8],
+    ) -> Result<Sealed, TransportError> {
+        let plaintext = class_e_plaintext(code, options, payload)?;
+        let piv = self.take_piv()?;
+        let nonce = nonce_block(&self.common_iv, &self.sender_id, &piv)?;
+        let header = OscoreOption {
+            piv: Some(piv.clone()),
+            kid: Some(self.sender_id.clone()),
+            kid_context: Some(self.gid.clone()),
+        };
+        let aad = group_aad_bytes(
+            &self.sender_id,
+            &piv,
+            &self.gid,
+            &header.encode(),
+            &self.own_cred,
+        );
+        let ciphertext = aead_seal(&self.sender_key, &nonce, &aad, &plaintext)?;
+        Ok(Sealed { header, ciphertext })
+    }
+
+    /// Opens one unicast request. The window moves only after AEAD succeeds.
+    pub(crate) fn open_request(
+        &mut self,
+        option: &OscoreOption,
+        ciphertext: &[u8],
+    ) -> Result<OpenedRequest, TransportError> {
+        let Some(kid) = &option.kid else {
+            return Err(TransportError::new("OSCORE request has no kid"));
+        };
+        if kid.as_slice() != self.recipient_id.as_slice() {
+            return Err(TransportError::new("OSCORE kid does not match"));
+        }
+        if option.kid_context.as_deref() != Some(self.gid.as_slice()) {
+            return Err(TransportError::new("OSCORE ID Context does not match"));
+        }
+        let Some(piv) = &option.piv else {
+            return Err(TransportError::new("OSCORE request has no partial IV"));
+        };
+        let seq = piv_u64(piv)?;
+        if !self.replay.check(seq) {
+            return Err(TransportError::new("OSCORE replay"));
+        }
+        let nonce = nonce_block(&self.common_iv, kid, piv)?;
+        let aad = group_aad_bytes(kid, piv, &self.gid, &option.encode(), &self.peer_cred);
+        let plaintext = aead_open(&self.recipient_key, &nonce, &aad, ciphertext)?;
+        self.replay.commit(seq);
+        Ok(OpenedRequest {
+            plaintext,
+            request: OscoreRequest {
+                kid: kid.clone(),
+                piv: piv.clone(),
+            },
+        })
+    }
+
+    /// Seals one response on the request nonce. The option value stays empty,
+    /// so the Group Flag stays clear.
+    pub(crate) fn seal_response(
+        &self,
+        code: u8,
+        options: &WireOptions,
+        payload: &[u8],
+        request: &OscoreRequest,
+    ) -> Result<Sealed, TransportError> {
+        let header = OscoreOption {
+            piv: None,
+            kid: None,
+            kid_context: None,
+        };
+        let nonce = nonce_block(&self.common_iv, &request.kid, &request.piv)?;
+        let aad = group_aad_bytes(
+            &request.kid,
+            &request.piv,
+            &self.gid,
+            &header.encode(),
+            &self.own_cred,
+        );
+        let plaintext = class_e_plaintext(code, options, payload)?;
+        let ciphertext = aead_seal(&self.sender_key, &nonce, &aad, &plaintext)?;
+        Ok(Sealed { header, ciphertext })
+    }
+
+    /// Opens one response bound to the request kid and Partial IV.
+    pub(crate) fn open_response(
+        &self,
+        option: &OscoreOption,
+        ciphertext: &[u8],
+        request: &OscoreRequest,
+    ) -> Result<Vec<u8>, TransportError> {
+        let nonce = if let Some(piv) = &option.piv {
+            nonce_block(&self.common_iv, &self.recipient_id, piv)?
+        } else {
+            nonce_block(&self.common_iv, &request.kid, &request.piv)?
+        };
+        let aad = group_aad_bytes(
+            &request.kid,
+            &request.piv,
+            &self.gid,
+            &option.encode(),
+            &self.peer_cred,
+        );
+        aead_open(&self.recipient_key, &nonce, &aad, ciphertext)
+    }
+
+    fn take_piv(&mut self) -> Result<Vec<u8>, TransportError> {
+        let piv = piv_bytes(self.sender_seq)?;
+        self.sender_seq = self.sender_seq.saturating_add(1);
+        Ok(piv)
+    }
 }
 
 #[derive(Default)]
@@ -410,13 +600,111 @@ fn info_array(id: &[u8], id_context: Option<&[u8]>, label: &[u8], length: u8) ->
 }
 
 fn push_cbor_bstr(out: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.len() < 24 {
-        out.push(0x40 + u8::try_from(bytes.len()).unwrap_or(0));
-    } else {
+    let len = bytes.len();
+    if len < 24 {
+        out.push(0x40 + u8::try_from(len).unwrap_or(0));
+    } else if len <= 0xff {
         out.push(0x58);
-        out.push(u8::try_from(bytes.len()).unwrap_or(0));
+        out.push(u8::try_from(len).unwrap_or(0));
+    } else if len <= 0xffff {
+        out.push(0x59);
+        out.extend_from_slice(&u16::try_from(len).unwrap_or(0).to_be_bytes());
+    } else {
+        out.push(0x5a);
+        let wide = u32::try_from(len).unwrap_or(u32::MAX);
+        out.extend_from_slice(&wide.to_be_bytes());
     }
     out.extend_from_slice(bytes);
+}
+
+fn nonce_block(
+    common_iv: &[u8; IV_LEN],
+    id: &[u8],
+    piv: &[u8],
+) -> Result<[u8; IV_LEN], TransportError> {
+    if id.len() > ID_MAX || piv.is_empty() || piv.len() > PIV_MAX {
+        return Err(TransportError::new("OSCORE partial IV is not accepted"));
+    }
+    let mut block = [0_u8; IV_LEN];
+    block[0] = u8::try_from(id.len()).unwrap_or(0);
+    let id_at = 1 + (ID_MAX - id.len());
+    block[id_at..8].copy_from_slice(id);
+    let piv_at = 8 + (PIV_MAX - piv.len());
+    block[piv_at..].copy_from_slice(piv);
+    for (byte, iv) in block.iter_mut().zip(*common_iv) {
+        *byte ^= iv;
+    }
+    Ok(block)
+}
+
+fn x25519_shared(own_private: &[u8], peer_public: &[u8]) -> Result<[u8; 32], TransportError> {
+    if own_private.len() != 32 || peer_public.len() != 32 {
+        return Err(TransportError::new("OSCORE public key is not accepted"));
+    }
+    let mut private = [0_u8; 32];
+    let mut public = [0_u8; 32];
+    private.copy_from_slice(own_private);
+    public.copy_from_slice(peer_public);
+    let secret = StaticSecret::from(private).diffie_hellman(&PublicKey::from(public));
+    if !secret.was_contributory() {
+        return Err(TransportError::new("OSCORE public key is not accepted"));
+    }
+    Ok(secret.to_bytes())
+}
+
+fn pairwise_ikm(first_cred: &[u8], second_cred: &[u8], shared: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(first_cred.len() + second_cred.len() + shared.len());
+    out.extend_from_slice(first_cred);
+    out.extend_from_slice(second_cred);
+    out.extend_from_slice(shared);
+    out
+}
+
+/// RFC 10021 §3.4 `aad_array`. Group encryption and the signature stay null.
+/// The pairwise agreement algorithm is COSE −27. `gm_cred` is empty: this
+/// path has no Group Manager credential.
+fn group_aad_array(
+    kid: &[u8],
+    piv: &[u8],
+    gid: &[u8],
+    oscore_option: &[u8],
+    sender_cred: &[u8],
+) -> Vec<u8> {
+    let mut array = Vec::with_capacity(24 + kid.len() + piv.len() + gid.len() + sender_cred.len());
+    array.push(0x89);
+    array.push(0x01);
+    array.push(0x84);
+    array.push(0x0a);
+    array.push(0xf6);
+    array.push(0xf6);
+    array.extend_from_slice(&[0x38, 0x1a]);
+    push_cbor_bstr(&mut array, kid);
+    push_cbor_bstr(&mut array, piv);
+    array.push(0x40);
+    push_cbor_bstr(&mut array, gid);
+    push_cbor_bstr(&mut array, oscore_option);
+    push_cbor_bstr(&mut array, sender_cred);
+    array.push(0x40);
+    array
+}
+
+fn group_aad_bytes(
+    kid: &[u8],
+    piv: &[u8],
+    gid: &[u8],
+    oscore_option: &[u8],
+    sender_cred: &[u8],
+) -> Vec<u8> {
+    let array = group_aad_array(kid, piv, gid, oscore_option, sender_cred);
+    let mut external = Vec::with_capacity(3 + array.len());
+    push_cbor_bstr(&mut external, &array);
+    let mut aad = Vec::with_capacity(12 + external.len());
+    aad.push(0x83);
+    aad.push(0x68);
+    aad.extend_from_slice(b"Encrypt0");
+    aad.push(0x40);
+    aad.extend_from_slice(&external);
+    aad
 }
 
 fn id_context_matches(option: &Option<Vec<u8>>, stored: &Option<Vec<u8>>) -> bool {
@@ -511,7 +799,7 @@ fn aead_seal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coap::{CODE_CHANGED, TYPE_ACK, WireOptions, encode_with};
+    use crate::coap::{CODE_CHANGED, TYPE_ACK, TYPE_CON, WireOptions, encode_with};
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -829,6 +1117,174 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "OSCORE replay"
+        );
+    }
+
+    fn fill_key(fill: u8) -> [u8; 32] {
+        let mut bytes = [fill; 32];
+        bytes[0] ^= 0x5a;
+        bytes[31] ^= 0xa5;
+        bytes
+    }
+
+    fn public_of(private: &[u8; 32]) -> [u8; 32] {
+        let secret = StaticSecret::from(*private);
+        PublicKey::from(&secret).to_bytes()
+    }
+
+    fn inner_packet(plaintext: &[u8], ty: u8, message_id: u16, token: &[u8]) -> crate::coap::Packet {
+        crate::coap::decode_plaintext(plaintext, ty, message_id, token, None, None, None).unwrap()
+    }
+
+    #[test]
+    fn pairwise_unicast_post_returns_code_0_and_the_entry() {
+        let secret = b"group-master-secret";
+        let salt = b"group-salt";
+        let gid = b"gid";
+        let cred_a = b"cred-a";
+        let cred_b = b"cred-b";
+        let entry_a = b"entry-a";
+        let entry_b = b"entry-b";
+        let key_a = fill_key(0x11);
+        let key_b = fill_key(0x22);
+        let key_c = fill_key(0x33);
+        let public_a = public_of(&key_a);
+        let public_b = public_of(&key_b);
+        let group_a =
+            OscoreContext::with_id_context(secret, salt, &[0x0a], &[0x0b], gid).unwrap();
+        let mut group_b =
+            OscoreContext::with_id_context(secret, salt, &[0x0b], &[0x0a], gid).unwrap();
+        let group_c =
+            OscoreContext::with_id_context(secret, salt, &[0x0b], &[0x0a], gid).unwrap();
+        assert_eq!(group_c.sender_key(), group_b.sender_key());
+        assert_eq!(group_c.recipient_key(), group_b.recipient_key());
+
+        let bare = OscoreContext::new(secret, salt, &[0x0a], &[0x0b]).unwrap();
+        assert_eq!(
+            bare.pairwise(&key_a, &public_b, cred_a, cred_b)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE ID Context is empty"
+        );
+        assert_eq!(
+            group_a
+                .pairwise(&key_a[..31], &public_b, cred_a, cred_b)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE public key is not accepted"
+        );
+        assert_eq!(
+            group_a
+                .pairwise(&key_a, &[0_u8; 32], cred_a, cred_b)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE public key is not accepted"
+        );
+
+        let mut member_a = group_a
+            .pairwise(&key_a, &public_b, cred_a, cred_b)
+            .unwrap();
+        let mut member_b = group_b
+            .pairwise(&key_b, &public_a, cred_b, cred_a)
+            .unwrap();
+        let mut member_c = group_c
+            .pairwise(&key_c, &public_a, cred_b, cred_a)
+            .unwrap();
+        assert_eq!(
+            format!("{member_a:?} {member_a}"),
+            "OSCORE context OSCORE context"
+        );
+
+        let options = WireOptions::default();
+        let sealed = member_a
+            .seal_request(crate::coap::CODE_POST, &options, entry_a)
+            .unwrap();
+        let encoded = sealed.header.encode();
+        assert_eq!(encoded[0] & 0b1110_0000, 0);
+        let mut flagged = encoded.clone();
+        flagged[0] |= 0b0010_0000;
+        assert!(OscoreOption::parse(&flagged).is_err());
+        let piv = sealed.header.piv.clone().unwrap();
+        assert_eq!(
+            group_aad_array(&[0x0a], &piv, gid, &encoded, cred_a),
+            hex("8901840af6f6381a410a41004043676964471900036769640a46637265642d6140")
+        );
+
+        let opened = member_b
+            .open_request(&sealed.header, &sealed.ciphertext)
+            .unwrap();
+        let request = inner_packet(&opened.plaintext, TYPE_CON, 1, &[0x01]);
+        assert_eq!(request.code, crate::coap::CODE_POST);
+        assert_eq!(request.payload, entry_a);
+        assert_eq!(
+            member_b
+                .open_request(&sealed.header, &sealed.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE replay"
+        );
+
+        let response = member_b
+            .seal_response(crate::coap::CODE_EMPTY, &options, entry_a, &opened.request)
+            .unwrap();
+        assert!(response.header.encode().is_empty());
+        let reply = member_a
+            .open_response(&response.header, &response.ciphertext, &opened.request)
+            .unwrap();
+        let reply_packet = inner_packet(&reply, TYPE_ACK, 1, &[0x01]);
+        assert_eq!(reply_packet.code, 0);
+        assert_eq!(reply_packet.payload, entry_a);
+        assert_ne!(reply_packet.code, 0x81);
+        assert_ne!(reply_packet.code, 0x82);
+
+        let later = member_a
+            .seal_request(crate::coap::CODE_POST, &options, b"entry-a-next")
+            .unwrap();
+        let later_opened = member_b
+            .open_request(&later.header, &later.ciphertext)
+            .unwrap();
+        let later_packet = inner_packet(&later_opened.plaintext, TYPE_CON, 2, &[0x02]);
+        assert_eq!(later_packet.payload, b"entry-a-next");
+
+        let sealed_b = member_b
+            .seal_request(crate::coap::CODE_POST, &options, entry_b)
+            .unwrap();
+        assert_eq!(sealed_b.header.encode()[0] & 0b0010_0000, 0);
+        let opened_b = member_a
+            .open_request(&sealed_b.header, &sealed_b.ciphertext)
+            .unwrap();
+        let request_b = inner_packet(&opened_b.plaintext, TYPE_CON, 3, &[0x03]);
+        assert_eq!(request_b.payload, entry_b);
+        let response_b = member_a
+            .seal_response(
+                crate::coap::CODE_EMPTY,
+                &options,
+                entry_b,
+                &opened_b.request,
+            )
+            .unwrap();
+        let reply_b = member_b
+            .open_response(
+                &response_b.header,
+                &response_b.ciphertext,
+                &opened_b.request,
+            )
+            .unwrap();
+        let reply_b_packet = inner_packet(&reply_b, TYPE_ACK, 3, &[0x03]);
+        assert_eq!(reply_b_packet.code, 0);
+        assert_eq!(reply_b_packet.payload, entry_b);
+
+        assert_eq!(
+            member_c
+                .open_request(&sealed.header, &sealed.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE decryption failed"
+        );
+        assert!(
+            group_b
+                .open_request(&sealed.header, &sealed.ciphertext)
+                .is_err()
         );
     }
 }
