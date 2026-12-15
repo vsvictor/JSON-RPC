@@ -46,7 +46,11 @@
 //! and puts one frame around the upstream body. Code 5.05 stays an empty
 //! body. A packet without those options stays on the local handler. The
 //! OSCORE listener does not read
-//! `JSON_RPC_COAP_PROXY_UPSTREAM` and does not forward.
+//! `JSON_RPC_COAP_PROXY_UPSTREAM` and does not forward. One NON POST sent to
+//! an IPv4 group reaches every socket that joined that group on the same
+//! port. Each handler runs once. The socket does not answer, so the request
+//! is not retransmitted and no confirmable packet is sent into the group. A
+//! socket that did not join still drops NON.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1296,6 +1300,40 @@ fn carries_proxy(packet: &Packet) -> bool {
     packet.proxy_uri.is_some() || packet.proxy_scheme.is_some()
 }
 
+/// One NON POST on a joined group. The handler runs once and nothing is sent.
+async fn accept_group_non<P>(
+    peer: SocketAddr,
+    packet: &Packet,
+    peers: &mut PeerGuard<P>,
+    inbox: &mut HashMap<AssemblyKey, BlockAssembly>,
+) where
+    P: JsonRpcProtocol + SessionProtocol,
+{
+    if packet.ty != TYPE_NON || packet.code != CODE_POST {
+        return;
+    }
+    if packet.oscore.is_some() || carries_proxy(packet) {
+        return;
+    }
+    let body = match take_request(inbox, packet) {
+        RequestBody::Ready(body) => body,
+        RequestBody::Incomplete | RequestBody::Drop => return,
+    };
+    if body.len() > MAX_MESSAGE_BYTES || request_is_stream(&body) {
+        return;
+    }
+    let Some(document) = document_of(&body, false) else {
+        return;
+    };
+    let Some(context) = peers.open(peer, false) else {
+        return;
+    };
+    let _ = peers
+        .protocol
+        .handle_message_with_context(&document, &context)
+        .await;
+}
+
 async fn listen<P>(
     address: SocketAddr,
     protocol: Arc<P>,
@@ -1307,6 +1345,38 @@ where
     P: JsonRpcProtocol + SessionProtocol + 'static,
 {
     let socket = UdpSocket::bind(address).await.map_err(failed)?;
+    start_listener(socket, protocol, wsu2, oscore, proxy, false)
+}
+
+/// Join `group` on `port` and accept one NON POST. `port` 0 lets the OS pick.
+///
+/// A join the OS rejects is an error. The handler runs once and the socket
+/// sends nothing.
+#[cfg_attr(not(unix), allow(dead_code))]
+async fn listen_group<P>(
+    port: u16,
+    group: std::net::Ipv4Addr,
+    protocol: Arc<P>,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
+    let std_socket = join_ipv4(port, group).map_err(failed)?;
+    let socket = UdpSocket::from_std(std_socket).map_err(failed)?;
+    start_listener(socket, protocol, false, None, None, true)
+}
+
+fn start_listener<P>(
+    socket: UdpSocket,
+    protocol: Arc<P>,
+    wsu2: bool,
+    oscore: Option<OscoreContext>,
+    proxy: Option<SocketAddr>,
+    group: bool,
+) -> Result<RunningCoap, TransportError>
+where
+    P: JsonRpcProtocol + SessionProtocol + 'static,
+{
     let local_addr = socket.local_addr().map_err(failed)?;
     let stop = CancellationToken::new();
     let task_stop = stop.clone();
@@ -1327,6 +1397,7 @@ where
             task_echo,
             task_oscore,
             proxy,
+            group,
         )
         .await;
     });
@@ -1340,6 +1411,195 @@ where
     })
 }
 
+#[cfg(unix)]
+fn join_ipv4(port: u16, group: std::net::Ipv4Addr) -> std::io::Result<std::net::UdpSocket> {
+    group_socket::join(port, group)
+}
+
+#[cfg(not(unix))]
+fn join_ipv4(_port: u16, _group: std::net::Ipv4Addr) -> std::io::Result<std::net::UdpSocket> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "multicast join rejected",
+    ))
+}
+
+#[cfg(unix)]
+mod group_socket {
+    use std::io;
+    use std::net::Ipv4Addr;
+    use std::os::fd::FromRawFd;
+
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_IP: i32 = 0;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const SOL_SOCKET: i32 = 0xffff;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SOL_SOCKET: i32 = 1;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const SO_REUSEADDR: i32 = 0x0004;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SO_REUSEADDR: i32 = 2;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const SO_REUSEPORT: i32 = 0x0200;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const IP_ADD_MEMBERSHIP: i32 = 12;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const IP_ADD_MEMBERSHIP: i32 = 35;
+
+    unsafe extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, len: u32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    struct OwnedFd(i32);
+
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    close(self.0);
+                }
+            }
+        }
+    }
+
+    impl OwnedFd {
+        fn into_raw(mut self) -> i32 {
+            let fd = self.0;
+            self.0 = -1;
+            fd
+        }
+    }
+
+    fn set_bytes(fd: i32, level: i32, name: i32, bytes: &[u8]) -> io::Result<()> {
+        let rc = unsafe { setsockopt(fd, level, name, bytes.as_ptr(), bytes.len() as u32) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[repr(C)]
+    struct SockAddrV4 {
+        len: u8,
+        family: u8,
+        port: u16,
+        addr: [u8; 4],
+        zero: [u8; 8],
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[repr(C)]
+    struct SockAddrV4 {
+        family: u16,
+        port: u16,
+        addr: [u8; 4],
+        zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct IpMreq {
+        multiaddr: [u8; 4],
+        interface: [u8; 4],
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "android"
+    ))]
+    fn address(port: u16, ip: [u8; 4]) -> SockAddrV4 {
+        SockAddrV4 {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+            len: std::mem::size_of::<SockAddrV4>() as u8,
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+            family: AF_INET as u8,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            family: AF_INET as u16,
+            port: port.to_be(),
+            addr: ip,
+            zero: [0; 8],
+        }
+    }
+
+    pub(super) fn join(port: u16, group: Ipv4Addr) -> io::Result<std::net::UdpSocket> {
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android"
+        )))]
+        {
+            let _ = (port, group);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "multicast join rejected",
+            ));
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android"
+        ))]
+        {
+            let fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let owned = OwnedFd(fd);
+            set_bytes(fd, SOL_SOCKET, SO_REUSEADDR, &1i32.to_ne_bytes())?;
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+            set_bytes(fd, SOL_SOCKET, SO_REUSEPORT, &1i32.to_ne_bytes())?;
+            let addr = address(port, Ipv4Addr::UNSPECIFIED.octets());
+            let rc = unsafe {
+                bind(
+                    fd,
+                    (&raw const addr).cast(),
+                    std::mem::size_of::<SockAddrV4>() as u32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let membership = IpMreq {
+                multiaddr: group.octets(),
+                interface: [0, 0, 0, 0],
+            };
+            let rc = unsafe {
+                setsockopt(
+                    fd,
+                    IPPROTO_IP,
+                    IP_ADD_MEMBERSHIP,
+                    (&raw const membership).cast(),
+                    std::mem::size_of::<IpMreq>() as u32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let raw = owned.into_raw();
+            let socket = unsafe { std::net::UdpSocket::from_raw_fd(raw) };
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        }
+    }
+}
+
 async fn run<P>(
     socket: UdpSocket,
     protocol: Arc<P>,
@@ -1348,6 +1608,7 @@ async fn run<P>(
     echo: Arc<Mutex<EchoSlot>>,
     oscore: Option<Arc<Mutex<OscoreContext>>>,
     proxy: Option<SocketAddr>,
+    group: bool,
 )
 where
     P: JsonRpcProtocol + SessionProtocol,
@@ -1378,6 +1639,11 @@ where
             continue;
         };
         if packet.ty != TYPE_CON {
+            // A joined group takes one NON POST and does not answer it.
+            // Every other socket still drops a packet that is not confirmable.
+            if group && !wsu2 && oscore.is_none() {
+                accept_group_non(peer, &packet, &mut peers, &mut inbox).await;
+            }
             continue;
         }
         if let Some(saved) = cache.fresh(peer, packet.message_id) {
@@ -2773,7 +3039,7 @@ fn exchange_lifetime() -> Duration {
 mod tests {
     use std::{
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
@@ -2816,6 +3082,35 @@ mod tests {
     }
 
     impl SessionProtocol for Counted {
+        fn on_message<'a>(
+            &'a self,
+            input: &'a [u8],
+            _egress: &'a Egress,
+            _context: &'a TransportContext,
+        ) -> SessionFuture<'a> {
+            let echoed = Bytes::from(input.to_vec());
+            Box::pin(async move { Ok(Some(echoed)) })
+        }
+    }
+
+    struct GroupBody {
+        hits: Arc<AtomicUsize>,
+        body: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl JsonRpcProtocol for GroupBody {
+        fn handle_message<'a>(&'a self, input: &'a [u8]) -> ProtocolFuture<'a> {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut slot = self.body.lock().unwrap_or_else(|error| error.into_inner());
+                *slot = input.to_vec();
+            }
+            let echo = input.to_vec();
+            Box::pin(async move { Some(Bytes::from(echo)) })
+        }
+    }
+
+    impl SessionProtocol for GroupBody {
         fn on_message<'a>(
             &'a self,
             input: &'a [u8],
@@ -3193,6 +3488,102 @@ mod tests {
     async fn max_age_does_not_reuse_the_first_post_body() {
         max_age_on(false).await;
         max_age_on(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_multicast_non_reaches_two_listeners() {
+        let group = std::net::Ipv4Addr::new(239, 192, 0, 1);
+        let document = b"{\"method\":\"echo\",\"id\":\"mcast\"}";
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let body_a = Arc::new(Mutex::new(Vec::new()));
+        let body_b = Arc::new(Mutex::new(Vec::new()));
+        let first = super::listen_group(
+            0,
+            group,
+            Arc::new(GroupBody {
+                hits: Arc::clone(&hits_a),
+                body: Arc::clone(&body_a),
+            }),
+        )
+        .await
+        .unwrap();
+        let port = first.local_addr().port();
+        assert_ne!(port, 0);
+        let second = super::listen_group(
+            port,
+            group,
+            Arc::new(GroupBody {
+                hits: Arc::clone(&hits_b),
+                body: Arc::clone(&body_b),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.local_addr().port(), port);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sender = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let packet = encode(TYPE_NON, CODE_POST, 0x0A11, &[0x4d, 0x10], document).unwrap();
+        sender
+            .send_to(&packet, std::net::SocketAddr::from((group, port)))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && (hits_a.load(Ordering::Relaxed) == 0 || hits_b.load(Ordering::Relaxed) == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            body_a.lock().unwrap_or_else(|error| error.into_inner()).as_slice(),
+            document
+        );
+        assert_eq!(
+            body_b.lock().unwrap_or_else(|error| error.into_inner()).as_slice(),
+            document
+        );
+        let mut buffer = [0_u8; 1500];
+        let silence = timeout(
+            ACK_TIMEOUT + ACK_TIMEOUT / 2 + Duration::from_millis(300),
+            sender.recv_from(&mut buffer),
+        )
+        .await;
+        assert!(silence.is_err(), "group NON must not produce a datagram");
+        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+
+        let plain_hits = Arc::new(AtomicUsize::new(0));
+        let plain = serve_coap(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Counted {
+                hits: Arc::clone(&plain_hits),
+            }),
+        )
+        .await
+        .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let non = encode(TYPE_NON, CODE_POST, 7, &[0x71], b"no-group").unwrap();
+        client.send_to(&non, plain.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(plain_hits.load(Ordering::Relaxed), 0);
+        let echo_body = b"echo-body";
+        let con = encode(TYPE_CON, CODE_POST, 8, &[0x81], echo_body).unwrap();
+        client.send_to(&con, plain.local_addr()).await.unwrap();
+        let (size, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = decode(&buffer[..size]).unwrap();
+        assert_eq!(reply.ty, TYPE_ACK);
+        assert_eq!(reply.message_id, 8);
+        assert_eq!(reply.payload, echo_body);
+        assert_eq!(plain_hits.load(Ordering::Relaxed), 1);
+        first.shutdown().await;
+        second.shutdown().await;
+        plain.shutdown().await;
     }
 
     #[tokio::test]
