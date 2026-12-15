@@ -2,9 +2,10 @@
 //!
 //! Known options are OSCORE, Observe, Uri-Path, Content-Format, Max-Age,
 //! Block1, Block2, Size2, Proxy-Uri, Proxy-Scheme, Size1, Echo, and Request-Tag.
-//! OSCORE is option 9. A second option 9, a reserved flag, a Partial IV
+//! OSCORE is option 9. A second option 9, flag bit `0x80` or `0x40`, a Partial IV
 //! longer than 5 bytes, a kid context whose length byte is missing or zero,
-//! a truncated value, or option 9 without a payload rejects the packet. An empty value is the response
+//! a truncated value, or option 9 without a payload rejects the packet. Bit `0x20`
+//! is the Group Flag and is accepted. An empty value is the response
 //! that reuses the request nonce.
 //! Size1 is option 60 and Size2 is option 28. Both are even. A missing value
 //! stays a packet. Each value is an unsigned integer of 0 to 4 bytes.
@@ -63,7 +64,9 @@ const MAX_BLOCK_PARTS: usize = 16_384;
 /// OSCORE option 9. `piv` is absent when `n` is 0. `kid` is absent when the
 /// kid flag is clear; `Some` of an empty vector is a present empty kid.
 /// `kid_context` is absent when flag `h` is clear. An empty context is not
-/// encoded and is not read from the wire.
+/// encoded and is not read from the wire. Bit `0x20` is the Group Flag.
+/// [`Self::parse`] accepts it. [`Self::encode`] leaves it clear.
+/// [`Self::encode_group`] sets it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OscoreOption {
     pub piv: Option<Vec<u8>>,
@@ -92,7 +95,7 @@ impl OscoreOption {
             return Err(TransportError::new("CoAP option truncated"));
         }
         let flags = value[0];
-        if flags & 0b1110_0000 != 0 {
+        if flags & 0b1100_0000 != 0 {
             return Err(TransportError::new("CoAP option truncated"));
         }
         let n = usize::from(flags & 0b0000_0111);
@@ -172,6 +175,17 @@ impl OscoreOption {
             out.extend_from_slice(kid);
         }
         out
+    }
+
+    /// Same bytes as [`Self::encode`] with the Group Flag set.
+    /// An option that [`Self::encode`] leaves empty is the single flag byte.
+    pub(crate) fn encode_group(&self) -> Vec<u8> {
+        let mut bytes = self.encode();
+        if bytes.is_empty() {
+            return vec![0x20];
+        }
+        bytes[0] |= 0x20;
+        bytes
     }
 }
 

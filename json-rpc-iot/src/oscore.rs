@@ -9,11 +9,15 @@
 //!
 //! [`OscoreContext::pairwise`] derives one Group OSCORE pairwise context
 //! from those group keys. It does not replace `derive`.
+//! [`OscoreContext::group`] seals one group-mode POST with the group Sender
+//! Key and an Ed25519 countersignature. It does not replace `derive` or
+//! [`OscoreContext::pairwise`].
 
 use aes::Aes128;
 use ccm::aead::generic_array::GenericArray;
 use ccm::aead::{Aead, KeyInit, Payload};
 use ccm::{Ccm, consts::U13, consts::U8};
+use ed25519_compact::{KeyPair, PublicKey as Ed25519Public, Seed, Signature};
 use hkdf::Hkdf;
 use json_rpc_transport::TransportError;
 use sha2::Sha256;
@@ -24,6 +28,7 @@ use crate::coap::{OscoreOption, OscoreRequest, WireOptions, class_e_plaintext};
 const KEY_LEN: usize = 16;
 const IV_LEN: usize = 13;
 const TAG_LEN: usize = 8;
+const SIG_LEN: usize = 64;
 const PIV_MAX: usize = 5;
 const ID_MAX: usize = 7;
 const WINDOW: u64 = 32;
@@ -374,6 +379,71 @@ impl OscoreContext {
             replay: ReplayWindow::default(),
         })
     }
+
+    /// Group mode for one other member. RFC 10021 §7.
+    ///
+    /// Request encryption uses the group Sender Key from [`Self::derive`].
+    /// The countersignature is Ed25519. The Signature Encryption Key is
+    /// derived like a Sender Key with an empty id and type `SEKey`. A key
+    /// that is not 32 bytes does not produce a context. This does not
+    /// replace [`Self::derive`] or [`Self::pairwise`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when this context has no ID Context, a key
+    /// is not 32 bytes, the public key is not accepted, or HKDF refuses.
+    pub(crate) fn group(
+        &self,
+        master_secret: &[u8],
+        master_salt: &[u8],
+        own_private: &[u8],
+        peer_public: &[u8],
+        own_cred: &[u8],
+        peer_cred: &[u8],
+    ) -> Result<GroupContext, TransportError> {
+        let Some(gid) = &self.id_context else {
+            return Err(TransportError::new("OSCORE ID Context is empty"));
+        };
+        if own_private.len() != 32 || peer_public.len() != 32 {
+            return Err(TransportError::new("OSCORE public key is not accepted"));
+        }
+        let mut own_seed = [0_u8; 32];
+        let mut peer = [0_u8; 32];
+        own_seed.copy_from_slice(own_private);
+        peer.copy_from_slice(peer_public);
+        accept_ed25519(&own_seed, &peer)?;
+        if master_secret.is_empty() {
+            return Err(TransportError::new("OSCORE master secret is empty"));
+        }
+        let salt_zeros = [0_u8; 32];
+        let salt = if master_salt.is_empty() {
+            &salt_zeros[..]
+        } else {
+            master_salt
+        };
+        let derived = expand(
+            master_secret,
+            salt,
+            &info_array(&[], Some(gid), b"SEKey", KEY_LEN as u8),
+        )?;
+        let mut signature_key = [0_u8; KEY_LEN];
+        signature_key.copy_from_slice(&derived);
+        Ok(GroupContext {
+            sender_key: self.sender_key,
+            recipient_key: self.recipient_key,
+            common_iv: self.common_iv,
+            signature_key,
+            sender_id: self.sender_id.clone(),
+            recipient_id: self.recipient_id.clone(),
+            gid: gid.clone(),
+            own_seed,
+            peer_public: peer,
+            own_cred: own_cred.to_vec(),
+            peer_cred: peer_cred.to_vec(),
+            sender_seq: 0,
+            replay: ReplayWindow::default(),
+        })
+    }
 }
 
 /// Plaintext of a request that passed AEAD, plus the binding for the response.
@@ -524,6 +594,235 @@ impl PairwiseContext {
             &self.peer_cred,
         );
         aead_open(&self.recipient_key, &nonce, &aad, ciphertext)
+    }
+
+    fn take_piv(&mut self) -> Result<Vec<u8>, TransportError> {
+        let piv = piv_bytes(self.sender_seq)?;
+        self.sender_seq = self.sender_seq.saturating_add(1);
+        Ok(piv)
+    }
+}
+
+/// One group-mode context toward one other member. Debug and Display do not
+/// show the seed, the Signature Encryption Key, or the group keys.
+pub(crate) struct GroupContext {
+    sender_key: [u8; KEY_LEN],
+    recipient_key: [u8; KEY_LEN],
+    common_iv: [u8; IV_LEN],
+    signature_key: [u8; KEY_LEN],
+    sender_id: Vec<u8>,
+    recipient_id: Vec<u8>,
+    gid: Vec<u8>,
+    own_seed: [u8; 32],
+    peer_public: [u8; 32],
+    own_cred: Vec<u8>,
+    peer_cred: Vec<u8>,
+    sender_seq: u64,
+    replay: ReplayWindow,
+}
+
+impl std::fmt::Debug for GroupContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OSCORE context")
+    }
+}
+
+impl std::fmt::Display for GroupContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OSCORE context")
+    }
+}
+
+impl GroupContext {
+    /// Seals one group request. Encryption uses the group Sender Key.
+    /// The option value has the Group Flag set. The payload is the
+    /// ciphertext followed by the encrypted countersignature.
+    pub(crate) fn seal_request(
+        &mut self,
+        code: u8,
+        options: &WireOptions,
+        payload: &[u8],
+    ) -> Result<Sealed, TransportError> {
+        let plaintext = class_e_plaintext(code, options, payload)?;
+        let piv = self.take_piv()?;
+        let nonce = nonce_block(&self.common_iv, &self.sender_id, &piv)?;
+        let header = OscoreOption {
+            piv: Some(piv.clone()),
+            kid: Some(self.sender_id.clone()),
+            kid_context: Some(self.gid.clone()),
+        };
+        let option_bytes = header.encode_group();
+        let (external, aad) = group_mode_external(
+            &self.sender_id,
+            &piv,
+            &self.gid,
+            &option_bytes,
+            &self.own_cred,
+        );
+        let ciphertext = aead_seal(&self.sender_key, &nonce, &aad, &plaintext)?;
+        let wire = attach_signature(
+            ciphertext,
+            &self.own_seed,
+            &self.signature_key,
+            &piv,
+            &self.sender_id,
+            &self.gid,
+            true,
+            &external,
+        )?;
+        Ok(Sealed { header, ciphertext: wire })
+    }
+
+    /// Opens one group request. The signature is checked before AEAD.
+    /// The window moves only after both succeed.
+    pub(crate) fn open_request(
+        &mut self,
+        option: &OscoreOption,
+        payload: &[u8],
+    ) -> Result<OpenedRequest, TransportError> {
+        let Some(kid) = &option.kid else {
+            return Err(TransportError::new("OSCORE request has no kid"));
+        };
+        if kid.as_slice() != self.recipient_id.as_slice() {
+            return Err(TransportError::new("OSCORE kid does not match"));
+        }
+        if option.kid_context.as_deref() != Some(self.gid.as_slice()) {
+            return Err(TransportError::new("OSCORE ID Context does not match"));
+        }
+        let Some(piv) = &option.piv else {
+            return Err(TransportError::new("OSCORE request has no partial IV"));
+        };
+        let seq = piv_u64(piv)?;
+        if !self.replay.check(seq) {
+            return Err(TransportError::new("OSCORE replay"));
+        }
+        let (ciphertext, enc_sig) = split_enc_signature(payload)?;
+        let option_bytes = option.encode_group();
+        let (external, aad) =
+            group_mode_external(kid, piv, &self.gid, &option_bytes, &self.peer_cred);
+        verify_group_signature(
+            &self.peer_public,
+            &self.signature_key,
+            piv,
+            kid,
+            &self.gid,
+            true,
+            &external,
+            ciphertext,
+            &enc_sig,
+        )?;
+        let nonce = nonce_block(&self.common_iv, kid, piv)?;
+        let plaintext = aead_open(&self.recipient_key, &nonce, &aad, ciphertext)?;
+        self.replay.commit(seq);
+        Ok(OpenedRequest {
+            plaintext,
+            request: OscoreRequest {
+                kid: kid.clone(),
+                piv: piv.clone(),
+            },
+        })
+    }
+
+    /// Seals one response on the request nonce. The option has the Group Flag
+    /// and this server's Sender ID. It has no new Partial IV and no kid context.
+    pub(crate) fn seal_response(
+        &self,
+        code: u8,
+        options: &WireOptions,
+        payload: &[u8],
+        request: &OscoreRequest,
+    ) -> Result<Sealed, TransportError> {
+        let header = OscoreOption {
+            piv: None,
+            kid: Some(self.sender_id.clone()),
+            kid_context: None,
+        };
+        let option_bytes = header.encode_group();
+        let nonce = nonce_block(&self.common_iv, &request.kid, &request.piv)?;
+        let (external, aad) = group_mode_external(
+            &request.kid,
+            &request.piv,
+            &self.gid,
+            &option_bytes,
+            &self.own_cred,
+        );
+        let plaintext = class_e_plaintext(code, options, payload)?;
+        let ciphertext = aead_seal(&self.sender_key, &nonce, &aad, &plaintext)?;
+        let wire = attach_signature(
+            ciphertext,
+            &self.own_seed,
+            &self.signature_key,
+            &request.piv,
+            &request.kid,
+            &self.gid,
+            false,
+            &external,
+        )?;
+        Ok(Sealed { header, ciphertext: wire })
+    }
+
+    /// Opens one response bound to the request kid and Partial IV.
+    /// This does not move the request window.
+    pub(crate) fn open_response(
+        &self,
+        option: &OscoreOption,
+        payload: &[u8],
+        request: &OscoreRequest,
+    ) -> Result<Vec<u8>, TransportError> {
+        let (ciphertext, enc_sig) = split_enc_signature(payload)?;
+        let option_bytes = option.encode_group();
+        let (external, aad) = group_mode_external(
+            &request.kid,
+            &request.piv,
+            &self.gid,
+            &option_bytes,
+            &self.peer_cred,
+        );
+        verify_group_signature(
+            &self.peer_public,
+            &self.signature_key,
+            &request.piv,
+            &request.kid,
+            &self.gid,
+            false,
+            &external,
+            ciphertext,
+            &enc_sig,
+        )?;
+        let nonce = nonce_block(&self.common_iv, &request.kid, &request.piv)?;
+        aead_open(&self.recipient_key, &nonce, &aad, ciphertext)
+    }
+
+    /// Replaces the countersignature and keeps the ciphertext.
+    /// The keystream still comes from this context's Signature Encryption Key.
+    #[cfg(test)]
+    fn replace_signature(
+        &self,
+        sealed: &Sealed,
+        foreign_seed: &[u8; 32],
+    ) -> Result<Vec<u8>, TransportError> {
+        let Some(piv) = sealed.header.piv.as_deref() else {
+            return Err(TransportError::new("OSCORE request has no partial IV"));
+        };
+        let (ciphertext, _) = split_enc_signature(&sealed.ciphertext)?;
+        let option_bytes = sealed.header.encode_group();
+        let (external, _) = group_mode_external(
+            &self.sender_id,
+            piv,
+            &self.gid,
+            &option_bytes,
+            &self.own_cred,
+        );
+        attach_signature(
+            ciphertext.to_vec(),
+            foreign_seed,
+            &self.signature_key,
+            piv,
+            &self.sender_id,
+            &self.gid,
+            true,
+            &external,
+        )
     }
 
     fn take_piv(&mut self) -> Result<Vec<u8>, TransportError> {
@@ -705,6 +1004,181 @@ fn group_aad_bytes(
     aad.push(0x40);
     aad.extend_from_slice(&external);
     aad
+}
+
+/// Group-mode `aad_array`. Algorithms are `[10, 10, −8, null]`.
+/// The pairwise array is not this function.
+fn group_mode_aad_array(
+    kid: &[u8],
+    piv: &[u8],
+    gid: &[u8],
+    oscore_option: &[u8],
+    sender_cred: &[u8],
+) -> Vec<u8> {
+    let mut array = Vec::with_capacity(24 + kid.len() + piv.len() + gid.len() + sender_cred.len());
+    array.push(0x89);
+    array.push(0x01);
+    array.push(0x84);
+    array.push(0x0a);
+    array.push(0x0a);
+    array.push(0x27);
+    array.push(0xf6);
+    push_cbor_bstr(&mut array, kid);
+    push_cbor_bstr(&mut array, piv);
+    array.push(0x40);
+    push_cbor_bstr(&mut array, gid);
+    push_cbor_bstr(&mut array, oscore_option);
+    push_cbor_bstr(&mut array, sender_cred);
+    array.push(0x40);
+    array
+}
+
+/// One bstr of the nine-field array, and the `Encrypt0` AAD that wraps it.
+fn group_mode_external(
+    kid: &[u8],
+    piv: &[u8],
+    gid: &[u8],
+    oscore_option: &[u8],
+    sender_cred: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let array = group_mode_aad_array(kid, piv, gid, oscore_option, sender_cred);
+    let mut external = Vec::with_capacity(3 + array.len());
+    push_cbor_bstr(&mut external, &array);
+    let mut aad = Vec::with_capacity(12 + external.len());
+    aad.push(0x83);
+    aad.push(0x68);
+    aad.extend_from_slice(b"Encrypt0");
+    aad.push(0x40);
+    aad.extend_from_slice(&external);
+    (external, aad)
+}
+
+/// `CounterSignature0` with an empty `body_protected`, an empty
+/// `sign_protected`, the external AAD bstr, and the ciphertext.
+fn countersign_bytes(external: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + external.len() + ciphertext.len());
+    out.push(0x85);
+    out.push(0x71);
+    out.extend_from_slice(b"CounterSignature0");
+    out.push(0x40);
+    out.push(0x40);
+    out.extend_from_slice(external);
+    push_cbor_bstr(&mut out, ciphertext);
+    out
+}
+
+/// Keystream info `[id, id_context, bool, 64]`. `L` is `0x18 0x40`, so the
+/// last byte is 64. This does not call [`info_array`].
+fn keystream_info(id: &[u8], gid: &[u8], request: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + id.len() + gid.len());
+    out.push(0x84);
+    push_cbor_bstr(&mut out, id);
+    push_cbor_bstr(&mut out, gid);
+    out.push(if request { 0xf5 } else { 0xf4 });
+    out.push(0x18);
+    out.push(0x40);
+    out
+}
+
+fn keystream(
+    sek: &[u8],
+    piv: &[u8],
+    id: &[u8],
+    gid: &[u8],
+    request: bool,
+) -> Result<[u8; SIG_LEN], TransportError> {
+    let derived = expand(sek, piv, &keystream_info(id, gid, request))?;
+    let mut out = [0_u8; SIG_LEN];
+    if derived.len() != out.len() {
+        return Err(TransportError::new("OSCORE key derivation failed"));
+    }
+    out.copy_from_slice(&derived);
+    Ok(out)
+}
+
+fn accept_ed25519(seed: &[u8; 32], peer: &[u8; 32]) -> Result<(), TransportError> {
+    let seed = Seed::from_slice(seed)
+        .map_err(|_| TransportError::new("OSCORE public key is not accepted"))?;
+    KeyPair::try_from_seed(seed)
+        .map_err(|_| TransportError::new("OSCORE public key is not accepted"))?;
+    let public = Ed25519Public::from_slice(peer)
+        .map_err(|_| TransportError::new("OSCORE public key is not accepted"))?;
+    public
+        .validate()
+        .map_err(|_| TransportError::new("OSCORE public key is not accepted"))
+}
+
+fn sign_ed25519(seed: &[u8; 32], message: &[u8]) -> Result<[u8; SIG_LEN], TransportError> {
+    let seed = Seed::from_slice(seed)
+        .map_err(|_| TransportError::new("OSCORE decryption failed"))?;
+    let pair = KeyPair::try_from_seed(seed)
+        .map_err(|_| TransportError::new("OSCORE decryption failed"))?;
+    let signature = pair.sk.sign(message, None);
+    let mut out = [0_u8; SIG_LEN];
+    out.copy_from_slice(signature.as_ref());
+    Ok(out)
+}
+
+fn verify_ed25519(
+    public: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; SIG_LEN],
+) -> Result<(), TransportError> {
+    let public = Ed25519Public::from_slice(public)
+        .map_err(|_| TransportError::new("OSCORE decryption failed"))?;
+    let signature = Signature::from_slice(signature)
+        .map_err(|_| TransportError::new("OSCORE decryption failed"))?;
+    public
+        .verify(message, &signature)
+        .map_err(|_| TransportError::new("OSCORE decryption failed"))
+}
+
+fn split_enc_signature(payload: &[u8]) -> Result<(&[u8], [u8; SIG_LEN]), TransportError> {
+    if payload.len() < TAG_LEN + SIG_LEN {
+        return Err(TransportError::new("OSCORE decryption failed"));
+    }
+    let at = payload.len() - SIG_LEN;
+    let mut enc = [0_u8; SIG_LEN];
+    enc.copy_from_slice(&payload[at..]);
+    Ok((&payload[..at], enc))
+}
+
+fn attach_signature(
+    ciphertext: Vec<u8>,
+    seed: &[u8; 32],
+    sek: &[u8],
+    piv: &[u8],
+    id: &[u8],
+    gid: &[u8],
+    request: bool,
+    external: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let signature = sign_ed25519(seed, &countersign_bytes(external, &ciphertext))?;
+    let stream = keystream(sek, piv, id, gid, request)?;
+    let mut out = ciphertext;
+    for (sig, mask) in signature.iter().zip(stream) {
+        out.push(sig ^ mask);
+    }
+    Ok(out)
+}
+
+fn verify_group_signature(
+    public: &[u8; 32],
+    sek: &[u8],
+    piv: &[u8],
+    id: &[u8],
+    gid: &[u8],
+    request: bool,
+    external: &[u8],
+    ciphertext: &[u8],
+    enc_sig: &[u8; SIG_LEN],
+) -> Result<(), TransportError> {
+    let stream = keystream(sek, piv, id, gid, request)?;
+    let mut signature = [0_u8; SIG_LEN];
+    for (slot, (enc, mask)) in signature.iter_mut().zip(enc_sig.iter().zip(stream)) {
+        *slot = enc ^ mask;
+    }
+    verify_ed25519(public, &countersign_bytes(external, ciphertext), &signature)
 }
 
 fn id_context_matches(option: &Option<Vec<u8>>, stored: &Option<Vec<u8>>) -> bool {
@@ -1201,9 +1675,24 @@ mod tests {
             .unwrap();
         let encoded = sealed.header.encode();
         assert_eq!(encoded[0] & 0b1110_0000, 0);
+        let mut reserved = encoded.clone();
+        reserved[0] |= 0x40;
+        assert_eq!(
+            OscoreOption::parse(&reserved).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
+        reserved[0] = encoded[0] | 0x80;
+        assert_eq!(
+            OscoreOption::parse(&reserved).unwrap_err().to_string(),
+            "CoAP option truncated"
+        );
         let mut flagged = encoded.clone();
-        flagged[0] |= 0b0010_0000;
-        assert!(OscoreOption::parse(&flagged).is_err());
+        flagged[0] |= 0x20;
+        let parsed_flag = OscoreOption::parse(&flagged).unwrap();
+        assert_eq!(parsed_flag.encode()[0] & 0x20, 0);
+        assert_eq!(parsed_flag.piv, sealed.header.piv);
+        assert_eq!(parsed_flag.kid, sealed.header.kid);
+        assert_eq!(parsed_flag.kid_context, sealed.header.kid_context);
         let piv = sealed.header.piv.clone().unwrap();
         assert_eq!(
             group_aad_array(&[0x0a], &piv, gid, &encoded, cred_a),
@@ -1286,6 +1775,220 @@ mod tests {
                 .open_request(&sealed.header, &sealed.ciphertext)
                 .is_err()
         );
+    }
+
+    fn ed25519_public(seed_bytes: &[u8; 32]) -> [u8; 32] {
+        let seed = Seed::from_slice(seed_bytes).unwrap();
+        let pair = KeyPair::try_from_seed(seed).unwrap();
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&pair.pk[..]);
+        out
+    }
+
+    #[test]
+    fn group_post_returns_code_0_from_two_servers() {
+        let secret = b"group-master-secret";
+        let salt = b"group-salt";
+        let gid = b"gid";
+        let cred_c = b"cred-c";
+        let cred_a = b"cred-a";
+        let cred_b = b"cred-b";
+        let seed_c = fill_key(0x11);
+        let seed_a = fill_key(0x22);
+        let seed_b = fill_key(0x33);
+        let seed_foreign = fill_key(0x44);
+        let public_c = ed25519_public(&seed_c);
+        let public_a = ed25519_public(&seed_a);
+        let public_b = ed25519_public(&seed_b);
+
+        let bare = OscoreContext::new(secret, salt, &[0x0a], &[0x0b]).unwrap();
+        assert_eq!(
+            bare.group(secret, salt, &seed_c, &public_a, cred_c, cred_a)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE ID Context is empty"
+        );
+        let toward_a =
+            OscoreContext::with_id_context(secret, salt, &[0x0a], &[0x0b], gid).unwrap();
+        assert_eq!(
+            toward_a
+                .group(secret, salt, &seed_c[..31], &public_a, cred_c, cred_a)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE public key is not accepted"
+        );
+        assert_eq!(
+            toward_a
+                .group(secret, salt, &seed_c, &[0_u8; 32], cred_c, cred_a)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE public key is not accepted"
+        );
+        assert_eq!(
+            toward_a
+                .group(b"", salt, &seed_c, &public_a, cred_c, cred_a)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE master secret is empty"
+        );
+
+        let mut client_a = toward_a
+            .group(secret, salt, &seed_c, &public_a, cred_c, cred_a)
+            .unwrap();
+        let toward_b =
+            OscoreContext::with_id_context(secret, salt, &[0x0a], &[0x0c], gid).unwrap();
+        let client_b = toward_b
+            .group(secret, salt, &seed_c, &public_b, cred_c, cred_b)
+            .unwrap();
+        let mut server_a = OscoreContext::with_id_context(secret, salt, &[0x0b], &[0x0a], gid)
+            .unwrap()
+            .group(secret, salt, &seed_a, &public_c, cred_a, cred_c)
+            .unwrap();
+        let mut server_b = OscoreContext::with_id_context(secret, salt, &[0x0c], &[0x0a], gid)
+            .unwrap()
+            .group(secret, salt, &seed_b, &public_c, cred_b, cred_c)
+            .unwrap();
+        let shown = format!("{client_a:?} {client_a}");
+        assert_eq!(shown, "OSCORE context OSCORE context");
+        let seed_hex = seed_c.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        assert!(!shown.contains(&seed_hex));
+        assert_eq!(
+            info_array(&[], Some(gid), b"SEKey", 16),
+            hex("8540436769640a6553454b657910")
+        );
+        let request_info = keystream_info(&[0x0a], gid, true);
+        assert!(request_info.ends_with(&[0x18, 0x40]));
+        assert!(request_info.contains(&0xf5));
+        let response_info = keystream_info(&[0x0a], gid, false);
+        assert!(response_info.ends_with(&[0x18, 0x40]));
+        assert!(response_info.contains(&0xf4));
+        assert!(!response_info.contains(&0xf5));
+
+        let options = WireOptions::default();
+        let sealed = client_a
+            .seal_request(crate::coap::CODE_POST, &options, b"group-post")
+            .unwrap();
+        let wire = sealed.header.encode_group();
+        assert_eq!(wire[0], 0x39);
+        let parsed = OscoreOption::parse(&wire).unwrap();
+        assert_eq!(parsed.encode()[0] & 0x20, 0);
+        assert_eq!(parsed.encode_group(), wire);
+        assert_eq!(parsed.piv.as_deref(), Some(&[0x00][..]));
+        assert_eq!(parsed.kid.as_deref(), Some(&[0x0a][..]));
+        assert_eq!(parsed.kid_context.as_deref(), Some(gid.as_slice()));
+        let aad = group_mode_aad_array(&[0x0a], parsed.piv.as_ref().unwrap(), gid, &wire, cred_c);
+        assert!(aad.starts_with(&hex("8901840a0a27f6")));
+
+        let opened_a = server_a
+            .open_request(&parsed, &sealed.ciphertext)
+            .unwrap();
+        let packet_a = inner_packet(&opened_a.plaintext, TYPE_CON, 1, &[0x01]);
+        assert_eq!(packet_a.code, crate::coap::CODE_POST);
+        assert_eq!(packet_a.payload, b"group-post");
+        let opened_b = server_b
+            .open_request(&parsed, &sealed.ciphertext)
+            .unwrap();
+        let packet_b = inner_packet(&opened_b.plaintext, TYPE_CON, 1, &[0x02]);
+        assert_eq!(packet_b.code, crate::coap::CODE_POST);
+        assert_eq!(packet_b.payload, b"group-post");
+
+        let response_a = server_a
+            .seal_response(
+                crate::coap::CODE_EMPTY,
+                &options,
+                b"from-a",
+                &opened_a.request,
+            )
+            .unwrap();
+        let wire_a = response_a.header.encode_group();
+        assert_eq!(wire_a[0], 0x28);
+        assert!(response_a.header.piv.is_none());
+        assert!(response_a.header.kid_context.is_none());
+        assert_eq!(response_a.header.kid.as_deref(), Some(&[0x0b][..]));
+        let parsed_a = OscoreOption::parse(&wire_a).unwrap();
+        assert!(parsed_a.piv.is_none());
+        assert!(parsed_a.kid_context.is_none());
+        assert_eq!(parsed_a.kid.as_deref(), Some(&[0x0b][..]));
+        assert_eq!(parsed_a.encode()[0] & 0x20, 0);
+        let reply_a = client_a
+            .open_response(&parsed_a, &response_a.ciphertext, &opened_a.request)
+            .unwrap();
+        let reply_packet_a = inner_packet(&reply_a, TYPE_ACK, 1, &[0x01]);
+        assert_eq!(reply_packet_a.code, 0);
+        assert_eq!(reply_packet_a.payload, b"from-a");
+        assert_eq!(
+            client_b
+                .open_response(&parsed_a, &response_a.ciphertext, &opened_a.request)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE decryption failed"
+        );
+
+        let response_b = server_b
+            .seal_response(
+                crate::coap::CODE_EMPTY,
+                &options,
+                b"from-b",
+                &opened_b.request,
+            )
+            .unwrap();
+        let wire_b = response_b.header.encode_group();
+        assert_eq!(wire_b[0], 0x28);
+        assert!(response_b.header.piv.is_none());
+        assert!(response_b.header.kid_context.is_none());
+        assert_eq!(response_b.header.kid.as_deref(), Some(&[0x0c][..]));
+        let parsed_b = OscoreOption::parse(&wire_b).unwrap();
+        let reply_b = client_b
+            .open_response(&parsed_b, &response_b.ciphertext, &opened_b.request)
+            .unwrap();
+        let reply_packet_b = inner_packet(&reply_b, TYPE_ACK, 1, &[0x02]);
+        assert_eq!(reply_packet_b.code, 0);
+        assert_eq!(reply_packet_b.payload, b"from-b");
+
+        assert_eq!(
+            server_a
+                .open_request(&parsed, &sealed.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE replay"
+        );
+
+        let later = client_a
+            .seal_request(crate::coap::CODE_POST, &options, b"group-next")
+            .unwrap();
+        let later_parsed = OscoreOption::parse(&later.header.encode_group()).unwrap();
+        let forged = client_a.replace_signature(&later, &seed_foreign).unwrap();
+        assert_ne!(forged, later.ciphertext);
+        assert_eq!(
+            server_a
+                .open_request(&later_parsed, &forged)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE decryption failed"
+        );
+        let opened_later = server_a
+            .open_request(&later_parsed, &later.ciphertext)
+            .unwrap();
+        let later_packet = inner_packet(&opened_later.plaintext, TYPE_CON, 2, &[0x03]);
+        assert_eq!(later_packet.payload, b"group-next");
+        assert_eq!(
+            server_a
+                .open_request(&later_parsed, &later.ciphertext)
+                .unwrap_err()
+                .to_string(),
+            "OSCORE replay"
+        );
+
+        let after = client_a
+            .seal_request(crate::coap::CODE_POST, &options, b"group-after")
+            .unwrap();
+        let after_parsed = OscoreOption::parse(&after.header.encode_group()).unwrap();
+        let opened_after = server_a
+            .open_request(&after_parsed, &after.ciphertext)
+            .unwrap();
+        let after_packet = inner_packet(&opened_after.plaintext, TYPE_CON, 3, &[0x04]);
+        assert_eq!(after_packet.code, crate::coap::CODE_POST);
+        assert_eq!(after_packet.payload, b"group-after");
     }
 }
 
