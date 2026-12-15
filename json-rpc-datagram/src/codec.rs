@@ -1,12 +1,15 @@
 //! Wire codecs for the datagram family.
 //!
 //! UDP carries the `JRP2` header. RTP carries the document after a
-//! 12-byte header and 9 bytes of metadata. `RTP/AVP` and `RTP/AVPF` leave
-//! that frame clear. `RTP/SAVP` and `RTP/SAVPF` encrypt the bytes after the
-//! header with AES-CM and append a 10-byte HMAC-SHA1 tag. The caller passes
-//! the master key beside that protected profile. Control on that socket is
-//! one compound RTCP packet: an empty RR (type 201), one SDES CNAME, then
-//! the APP (`JRP2`, type 204) for ack, ping, and pong. RTCP stays clear.
+//! 12-byte header and 9 bytes of metadata. The frame `encode_rtp` writes
+//! keeps bit X clear. A received packet with bit X set has one RFC 8285
+//! extension after that header, and the metadata follows the extension
+//! length. `RTP/AVP` and `RTP/AVPF` leave that frame clear. `RTP/SAVP` and
+//! `RTP/SAVPF` encrypt the bytes after the header with AES-CM and append a
+//! 10-byte HMAC-SHA1 tag. The caller passes the master key beside that
+//! protected profile. Control on that socket is one compound RTCP packet:
+//! an empty RR (type 201), one SDES CNAME, then the APP (`JRP2`, type 204)
+//! for ack, ping, and pong. RTCP stays clear.
 //! RUDP uses the `RUDP` header. A transport ack packet has an empty payload:
 //! a JSON `ack` stays in the document and is not written into the ack packet.
 //!
@@ -45,6 +48,9 @@ const RTP_HEADER: usize = 12;
 const RTP_PAYLOAD_TYPE: u8 = 96;
 const RTP_METADATA: usize = 9;
 const RTP_MAX_PAYLOAD: usize = 65_507 - RTP_HEADER;
+const RTP_EXT_ONE_BYTE: u16 = 0xBEDE;
+/// Two-byte form: `0x100` in the high 12 bits. The low 4 bits are app bits.
+const RTP_EXT_TWO_BYTE: u16 = 0x100;
 
 const RTCP_RR_TYPE: u8 = 201;
 const RTCP_SDES_TYPE: u8 = 202;
@@ -346,16 +352,101 @@ fn decode_rtp(bytes: &[u8]) -> Result<Inbound, TransportError> {
     if bytes[1] != RTP_PAYLOAD_TYPE {
         return Err(TransportError::new("unexpected RTP payload type"));
     }
-    let kind = match bytes[RTP_HEADER] {
-        KIND_REQUEST | KIND_RESPONSE => bytes[RTP_HEADER],
+    let document_at = rtp_document_at(bytes)?;
+    if bytes.len() < document_at + RTP_METADATA {
+        return Err(TransportError::new("RTP packet too short"));
+    }
+    let kind = match bytes[document_at] {
+        KIND_REQUEST | KIND_RESPONSE => bytes[document_at],
         _ => return Err(TransportError::new("unknown RTP packet kind")),
     };
     Ok(Inbound {
-        id: Some(read_u64(bytes, RTP_HEADER + 1)?),
+        id: Some(read_u64(bytes, document_at + 1)?),
         order: Some(u64::from(read_u16(bytes, 2)?)),
         kind,
-        payload: bytes[RTP_HEADER + RTP_METADATA..].to_vec(),
+        payload: bytes[document_at + RTP_METADATA..].to_vec(),
     })
+}
+
+/// Kind, the 8-byte id, and the document.
+///
+/// Bit X clear: they start at byte 12. Bit X set: one extension header of
+/// 4 bytes and its length in 32-bit words stand in between. CC is not this
+/// step, so that header follows the 12-byte RTP header.
+fn rtp_document_at(bytes: &[u8]) -> Result<usize, TransportError> {
+    if bytes[0] & 0x10 == 0 {
+        return Ok(RTP_HEADER);
+    }
+    let ext_at = RTP_HEADER;
+    if bytes.len() < ext_at + 4 {
+        return Err(TransportError::new("RTP packet too short"));
+    }
+    let profile = u16::from_be_bytes([bytes[ext_at], bytes[ext_at + 1]]);
+    let words = usize::from(u16::from_be_bytes([bytes[ext_at + 2], bytes[ext_at + 3]]));
+    let body_at = ext_at + 4;
+    let document_at = body_at + words * 4;
+    if bytes.len() < document_at {
+        return Err(TransportError::new("RTP packet too short"));
+    }
+    walk_rtp_extension(profile, &bytes[body_at..document_at]);
+    Ok(document_at)
+}
+
+/// Element walk inside one extension. The document stays after `body`.
+///
+/// A `0x00` byte is padding: it is not an id and it has no length. An
+/// unknown local id is skipped by its own length. One-byte id 15 and
+/// two-byte id 0 with a length above 0 stop the walk. The length field of
+/// those two is ignored. Neither drops the packet.
+fn walk_rtp_extension(profile: u16, body: &[u8]) {
+    if profile == RTP_EXT_ONE_BYTE {
+        walk_one_byte_extension(body);
+    } else if profile >> 4 == RTP_EXT_TWO_BYTE {
+        walk_two_byte_extension(body);
+    }
+}
+
+fn walk_one_byte_extension(body: &[u8]) {
+    let mut index = 0;
+    while index < body.len() {
+        let byte = body[index];
+        if byte == 0 {
+            index += 1;
+            continue;
+        }
+        let id = byte >> 4;
+        if id == 0 || id == 15 {
+            break;
+        }
+        let next = index + 2 + usize::from(byte & 0x0f);
+        if next > body.len() {
+            break;
+        }
+        index = next;
+    }
+}
+
+fn walk_two_byte_extension(body: &[u8]) {
+    let mut index = 0;
+    while index < body.len() {
+        if body[index] == 0 {
+            // Padding when the next byte is absent or 0. A following
+            // length above 0 is id 0: stop, and do not consume that length.
+            if body.get(index + 1).copied().unwrap_or(0) > 0 {
+                break;
+            }
+            index += 1;
+            continue;
+        }
+        let Some(length) = body.get(index + 1).copied() else {
+            break;
+        };
+        let next = index + 2 + usize::from(length);
+        if next > body.len() {
+            break;
+        }
+        index = next;
+    }
 }
 
 const SRTP_TAG: usize = 10;
@@ -908,6 +999,82 @@ mod tests {
             "unexpected RTCP RR reception report count"
         );
         println!("witness rtcp: RR, SDES CNAME, APP JRP2, 56 bytes; data 0x80 type 96");
+    }
+
+    #[test]
+    fn rtp_header_extension_returns_the_document_after_the_words() {
+        let document = br#"{"k":1}"#;
+        let clear = encode_rtp(KIND_REQUEST, 1, 0x4a52_5032, 7, document).unwrap();
+        assert_eq!(clear[0], 0x80);
+        assert_eq!(clear[1], RTP_PAYLOAD_TYPE);
+        assert_eq!(&clear[4..8], &[0, 0, 0, 0]);
+        assert_eq!(clear[RTP_HEADER], KIND_REQUEST);
+        let decoded = decode_rtp(&clear).unwrap();
+        assert_eq!(decoded.kind, KIND_REQUEST);
+        assert_eq!(decoded.id, Some(7));
+        assert_eq!(decoded.payload, document);
+
+        // Pad, unknown ids 1 and 14, pad. Data length is the nibble plus 1.
+        let one_byte = [0x00, 0x10, 0xA1, 0xE1, 0xB2, 0xB3, 0x00, 0x00];
+        let one = rtp_with_extension(0xBEDE, &one_byte, document);
+        assert_eq!(one[0], 0x90);
+        let decoded = decode_rtp(&one).unwrap();
+        assert_eq!(decoded.id, Some(7));
+        assert_eq!(decoded.payload, document);
+
+        // Id 1 with no data, unknown id 255, then padding.
+        let two_byte = [0x01, 0x00, 0xFF, 0x01, 0xEE, 0x00, 0x00, 0x00];
+        let two = rtp_with_extension(0x1000, &two_byte, document);
+        assert_eq!(two[0], 0x90);
+        let decoded = decode_rtp(&two).unwrap();
+        assert_eq!(decoded.id, Some(7));
+        assert_eq!(decoded.payload, document);
+
+        // Id 15: the length nibble is ignored and the document stays put.
+        let id_15 = [0x20, 0x11, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let stopped = rtp_with_extension(0xBEDE, &id_15, document);
+        let decoded = decode_rtp(&stopped).unwrap();
+        assert_eq!(decoded.id, Some(7));
+        assert_eq!(decoded.payload, document);
+
+        // Two-byte id 0 with a length above 0. That length is not consumed.
+        let id_0 = [0x09, 0x01, 0x42, 0x00, 0x1E, 0xAA, 0xBB, 0xCC];
+        let stopped = rtp_with_extension(0x1000, &id_0, document);
+        let decoded = decode_rtp(&stopped).unwrap();
+        assert_eq!(decoded.id, Some(7));
+        assert_eq!(decoded.payload, document);
+
+        let mut short_header = vec![0x90, RTP_PAYLOAD_TYPE];
+        short_header.extend_from_slice(&[0; 12]);
+        assert_eq!(short_header.len(), 14);
+        let error = decode_rtp(&short_header).unwrap_err();
+        assert_eq!(error.to_string(), "RTP packet too short");
+
+        let mut short_length = vec![0x90, RTP_PAYLOAD_TYPE, 0, 1, 0, 0, 0, 0, 0x4a, 0x52, 0x50, 0x32];
+        short_length.extend_from_slice(&0xBEDEu16.to_be_bytes());
+        short_length.extend_from_slice(&10u16.to_be_bytes());
+        short_length.extend_from_slice(&[0; 8]);
+        assert_eq!(short_length.len(), 24);
+        let error = decode_rtp(&short_length).unwrap_err();
+        assert_eq!(error.to_string(), "RTP packet too short");
+    }
+
+    fn rtp_with_extension(profile: u16, extension: &[u8], document: &[u8]) -> Vec<u8> {
+        assert_eq!(extension.len() % 4, 0);
+        let words = u16::try_from(extension.len() / 4).unwrap();
+        let mut bytes = Vec::new();
+        bytes.push(0x90);
+        bytes.push(RTP_PAYLOAD_TYPE);
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0x4a52_5032u32.to_be_bytes());
+        bytes.extend_from_slice(&profile.to_be_bytes());
+        bytes.extend_from_slice(&words.to_be_bytes());
+        bytes.extend_from_slice(extension);
+        bytes.push(KIND_REQUEST);
+        bytes.extend_from_slice(&7u64.to_be_bytes());
+        bytes.extend_from_slice(document);
+        bytes
     }
 
     #[test]
