@@ -1,7 +1,8 @@
 //! Userspace `sctp` and `ws-sctp` listeners.
 //!
-//! The kernel listener stays in `sctp` and `ws-sctp`. This accept loop runs
-//! when `IPPROTO_SCTP` does not bind. One user record is one JSON document
+//! The kernel listener stays in `sctp` and `ws-sctp`. This accept loop binds
+//! the same port beside that socket, and it is the only listener when
+//! `IPPROTO_SCTP` does not bind. One user record is one JSON document
 //! on `sctp`, or one `WSU2` frame on `ws-sctp`. That frame is not RFC 6455.
 
 use std::{

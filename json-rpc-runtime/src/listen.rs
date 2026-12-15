@@ -205,6 +205,10 @@ pub fn prepare_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<PreparedCrypto, Li
 /// feature off, a plan that names either kind returns [`json_rpc_datagram::srt_unavailable`]
 /// and shuts down listeners that already started.
 ///
+/// `sctp` and `ws-sctp` keep the kernel socket when `IPPROTO_SCTP` binds, and
+/// bind the userspace association of steps 1–4 on that same port. A refused
+/// kernel socket binds only that association. One printed address is that port.
+///
 /// After those sockets, an empty broker URL is refused before any `serve_*`.
 /// `mqtt: Some` then calls [`json_rpc_iot::serve_mqtt`] once.
 /// `amqp: Some` then calls [`json_rpc_iot::serve_amqp`] once. `None` starts
@@ -522,6 +526,56 @@ async fn listen_ws_sctp_udp(
     Ok(ExtraListener::WsSctpUdp(running))
 }
 
+async fn listen_sctp_beside(
+    addr: SocketAddr,
+    server: &Arc<RpcServer>,
+) -> Result<ExtraListener, ListenError> {
+    if sctp_userspace() {
+        return listen_sctp_udp(addr, server).await;
+    }
+    let listener = match json_rpc_tcp::SctpListener::bind(addr) {
+        Ok(listener) => listener,
+        // The kernel socket did not bind. The same association is the step-1 path.
+        Err(_) => return listen_sctp_udp(addr, server).await,
+    };
+    let kernel = json_rpc_websockets::serve_sctp(listener, Arc::clone(server));
+    let local = kernel.local_addr();
+    match listen_sctp_udp(local, server).await {
+        Ok(ExtraListener::SctpUdp(udp)) => Ok(ExtraListener::SctpBoth(kernel, udp)),
+        Ok(other) => {
+            other.shutdown().await;
+            Ok(ExtraListener::Sctp(kernel))
+        }
+        // The association did not bind. The kernel socket still listens.
+        Err(_) => Ok(ExtraListener::Sctp(kernel)),
+    }
+}
+
+async fn listen_ws_sctp_beside(
+    addr: SocketAddr,
+    server: &Arc<RpcServer>,
+) -> Result<ExtraListener, ListenError> {
+    if sctp_userspace() {
+        return listen_ws_sctp_udp(addr, server).await;
+    }
+    let listener = match json_rpc_tcp::SctpListener::bind(addr) {
+        Ok(listener) => listener,
+        // The kernel socket did not bind. The same association carries one WSU2 frame.
+        Err(_) => return listen_ws_sctp_udp(addr, server).await,
+    };
+    let kernel = json_rpc_websockets::serve_ws_sctp(listener, Arc::clone(server));
+    let local = kernel.local_addr();
+    match listen_ws_sctp_udp(local, server).await {
+        Ok(ExtraListener::WsSctpUdp(udp)) => Ok(ExtraListener::WsSctpBoth(kernel, udp)),
+        Ok(other) => {
+            other.shutdown().await;
+            Ok(ExtraListener::WsSctp(kernel))
+        }
+        // The association did not bind. The kernel socket still listens.
+        Err(_) => Ok(ExtraListener::WsSctp(kernel)),
+    }
+}
+
 async fn start_extra(
     kind: TransportKind,
     addr: SocketAddr,
@@ -597,34 +651,8 @@ async fn start_extra(
         TransportKind::WebSocketRudp => {
             datagram(json_rpc_datagram::serve_ws_rudp(addr, Arc::clone(server)).await)
         }
-        TransportKind::Sctp => {
-            if sctp_userspace() {
-                listen_sctp_udp(addr, server).await
-            } else {
-                match json_rpc_tcp::SctpListener::bind(addr) {
-                    Ok(listener) => Ok(ExtraListener::Sctp(json_rpc_websockets::serve_sctp(
-                        listener,
-                        Arc::clone(server),
-                    ))),
-                    // The kernel socket did not bind. The same association is the step-1 path.
-                    Err(_) => listen_sctp_udp(addr, server).await,
-                }
-            }
-        }
-        TransportKind::WebSocketSctp => {
-            if sctp_userspace() {
-                listen_ws_sctp_udp(addr, server).await
-            } else {
-                match json_rpc_tcp::SctpListener::bind(addr) {
-                    Ok(listener) => Ok(ExtraListener::WsSctp(json_rpc_websockets::serve_ws_sctp(
-                        listener,
-                        Arc::clone(server),
-                    ))),
-                    // The kernel socket did not bind. The same association carries one WSU2 frame.
-                    Err(_) => listen_ws_sctp_udp(addr, server).await,
-                }
-            }
-        }
+        TransportKind::Sctp => listen_sctp_beside(addr, server).await,
+        TransportKind::WebSocketSctp => listen_ws_sctp_beside(addr, server).await,
         TransportKind::Coap => {
             let running = json_rpc_iot::serve_coap(addr, Arc::clone(server))
                 .await
@@ -737,8 +765,16 @@ enum ExtraListener {
     Datagram(DatagramServer),
     Sctp(json_rpc_websockets::RunningSctp),
     SctpUdp(json_rpc_websockets::RunningSctpUdp),
+    SctpBoth(
+        json_rpc_websockets::RunningSctp,
+        json_rpc_websockets::RunningSctpUdp,
+    ),
     WsSctp(json_rpc_websockets::RunningWsSctp),
     WsSctpUdp(json_rpc_websockets::RunningWsSctpUdp),
+    WsSctpBoth(
+        json_rpc_websockets::RunningWsSctp,
+        json_rpc_websockets::RunningWsSctpUdp,
+    ),
     Coap(json_rpc_iot::RunningCoap),
     #[cfg(feature = "srt")]
     Srt(json_rpc_websockets::RunningSrt),
@@ -755,9 +791,9 @@ impl ExtraListener {
             Self::WsQuic(running) => running.local_addr(),
             Self::WsHttp3(running) => running.local_addr(),
             Self::Datagram(running) => running.local_addr(),
-            Self::Sctp(running) => running.local_addr(),
+            Self::Sctp(running) | Self::SctpBoth(running, _) => running.local_addr(),
             Self::SctpUdp(running) => running.local_addr(),
-            Self::WsSctp(running) => running.local_addr(),
+            Self::WsSctp(running) | Self::WsSctpBoth(running, _) => running.local_addr(),
             Self::WsSctpUdp(running) => running.local_addr(),
             Self::Coap(running) => running.local_addr(),
             #[cfg(feature = "srt")]
@@ -777,8 +813,16 @@ impl ExtraListener {
             Self::Datagram(running) => running.set_shutdown_deadline(deadline),
             Self::Sctp(running) => running.set_shutdown_deadline(deadline),
             Self::SctpUdp(running) => running.set_shutdown_deadline(deadline),
+            Self::SctpBoth(kernel, udp) => {
+                kernel.set_shutdown_deadline(deadline);
+                udp.set_shutdown_deadline(deadline);
+            }
             Self::WsSctp(running) => running.set_shutdown_deadline(deadline),
             Self::WsSctpUdp(running) => running.set_shutdown_deadline(deadline),
+            Self::WsSctpBoth(kernel, udp) => {
+                kernel.set_shutdown_deadline(deadline);
+                udp.set_shutdown_deadline(deadline);
+            }
             Self::Coap(running) => running.set_shutdown_deadline(deadline),
             #[cfg(feature = "srt")]
             Self::Srt(running) => running.set_shutdown_deadline(deadline),
@@ -797,8 +841,16 @@ impl ExtraListener {
             Self::Datagram(running) => running.shutdown().await,
             Self::Sctp(running) => running.shutdown().await,
             Self::SctpUdp(running) => running.shutdown().await,
+            Self::SctpBoth(kernel, udp) => {
+                kernel.shutdown().await;
+                udp.shutdown().await;
+            }
             Self::WsSctp(running) => running.shutdown().await,
             Self::WsSctpUdp(running) => running.shutdown().await,
+            Self::WsSctpBoth(kernel, udp) => {
+                kernel.shutdown().await;
+                udp.shutdown().await;
+            }
             Self::Coap(running) => running.shutdown().await,
             #[cfg(feature = "srt")]
             Self::Srt(running) => running.shutdown().await,
@@ -966,6 +1018,139 @@ mod tests {
             };
             let text = refuse(plan(tcp, Vec::new(), None, Some(amqp)), tcp).await;
             assert_eq!(text, json_rpc_iot::AMQP_NOT_LINKED);
+        }
+    }
+
+    mod beside {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::Arc,
+            time::Duration,
+        };
+
+        use json_rpc_server::RpcServer;
+        use json_rpc_tcp::{ConnectionFraming, UdpSctpStream};
+        use json_rpc_websockets::EnvelopeCodec;
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+        use super::super::{ListenPlan, listen, prepare_pem};
+        use crate::TransportKind;
+
+        fn loopback() -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        }
+
+        fn crypto() -> super::super::PreparedCrypto {
+            let identity =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            prepare_pem(
+                identity.cert.pem().as_bytes(),
+                identity.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap()
+        }
+
+        fn plan(extras: Vec<(TransportKind, SocketAddr)>) -> ListenPlan {
+            let address = loopback();
+            ListenPlan {
+                tcp: address,
+                udp: address,
+                tls: address,
+                quic: address,
+                extras,
+                srt_passphrase: None,
+                shutdown_deadline: Duration::from_secs(5),
+                mqtt: None,
+                amqp: None,
+            }
+        }
+
+        async fn read_exact<R>(read: &mut R, buf: &mut [u8])
+        where
+            R: AsyncRead + Unpin,
+        {
+            tokio::time::timeout(Duration::from_secs(3), read.read_exact(buf))
+                .await
+                .unwrap_or_else(|_| panic!("read timed out"))
+                .unwrap();
+        }
+
+        async fn udp_document(addr: SocketAddr, frame: &[u8], bare: bool) -> Vec<u8> {
+            let client = UdpSctpStream::connect(addr).await.unwrap_or_else(|error| {
+                let text = error.to_string();
+                assert!(!text.contains("SCTP is not available"), "{text}");
+                panic!("association: {text}");
+            });
+            let (mut read, mut write) = client.into_split();
+            if bare {
+                read = read.bare();
+            }
+            write.write_all(frame).await.unwrap();
+            if bare {
+                let mut header = [0_u8; 10];
+                read_exact(&mut read, &mut header).await;
+                assert_eq!(&header[..4], b"WSU2");
+                let len = u32::from_be_bytes(header[6..10].try_into().unwrap()) as usize;
+                let mut body = vec![0_u8; len];
+                read_exact(&mut read, &mut body).await;
+                body
+            } else {
+                let mut len_buf = [0_u8; 4];
+                read_exact(&mut read, &mut len_buf).await;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0_u8; len];
+                read_exact(&mut read, &mut body).await;
+                body
+            }
+        }
+
+        #[tokio::test]
+        async fn userspace_association_reaches_the_printed_sctp_port() {
+            let server = Arc::new(
+                RpcServer::builder()
+                    .register("echo", |params| async move { Ok(params) })
+                    .unwrap()
+                    .build(),
+            );
+            let handle = listen(
+                server,
+                plan(vec![
+                    (TransportKind::Sctp, loopback()),
+                    (TransportKind::WebSocketSctp, loopback()),
+                ]),
+                crypto(),
+            )
+            .await
+            .unwrap();
+            let sctp = handle.listener_addr(TransportKind::Sctp).unwrap();
+            let ws = handle.listener_addr(TransportKind::WebSocketSctp).unwrap();
+            assert_ne!(sctp.port(), 0);
+            assert_ne!(ws.port(), 0);
+            assert_ne!(sctp.port(), ws.port());
+
+            let raw = br#"{"jsonrpc":"2.0","id":1,"method":"echo","params":["beside-sctp"]}"#;
+            let body = udp_document(sctp, raw, false).await;
+            let text = String::from_utf8(body).unwrap();
+            assert!(text.contains("beside-sctp"), "{text}");
+            assert!(!text.contains("SCTP is not available"), "{text}");
+
+            let document = br#"{"jsonrpc":"2.0","id":2,"method":"echo","params":["beside-ws"]}"#;
+            let frame = EnvelopeCodec.encode_document(document).unwrap();
+            let body = udp_document(ws, &frame, true).await;
+            let text = String::from_utf8(body).unwrap();
+            assert!(text.contains("beside-ws"), "{text}");
+            assert!(text.starts_with('{'), "{text}");
+            assert!(!text.contains("SCTP is not available"), "{text}");
+
+            if json_rpc_tcp::sctp_unavailable().is_none() && !json_rpc_tcp::sctp_bind_rejected() {
+                let kernel = json_rpc_tcp::SctpStream::connect(sctp).await;
+                let error = kernel.as_ref().err().map(|error| error.to_string());
+                let text = error.unwrap_or_default();
+                assert!(!text.contains("SCTP is not available"), "{text}");
+                assert!(kernel.is_ok(), "{text}");
+            }
+
+            handle.close().await;
         }
     }
 }
