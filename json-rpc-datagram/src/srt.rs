@@ -497,6 +497,7 @@ fn apply_srt_profile(
     };
     let mut set = |option, bytes: &[u8]| socket.set_raw(option, bytes);
     install_profile(profile, stream_id, listener, &mut set, &mut applied)?;
+    let passphrase = passphrase_text(passphrase);
     socket.set_raw(sys::SRT_SOCKOPT_SRTO_PASSPHRASE, passphrase.as_bytes())?;
     Ok(applied)
 }
@@ -596,6 +597,7 @@ fn open_group(
     profile: &SrtProfile,
     stream_id: &str,
 ) -> io::Result<(NativeSocket, Applied)> {
+    let passphrase = passphrase_text(passphrase);
     let kind = match profile.group_type {
         SrtGroupType::Broadcast => sys::SRT_GROUP_TYPE_SRT_GTYPE_BROADCAST,
         SrtGroupType::Backup => sys::SRT_GROUP_TYPE_SRT_GTYPE_BACKUP,
@@ -1175,7 +1177,23 @@ fn startup() -> io::Result<()> {
     }
 }
 
+/// A Windows text read leaves CR, LF, or one pair of quotes around the same secret.
+/// Those bytes are not a second secret. libsrt would keep them and finish in `SRTS_BROKEN`.
+fn passphrase_text(passphrase: &str) -> &str {
+    let text = passphrase.trim_end_matches(['\r', '\n']);
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        text[1..text.len() - 1].trim_end_matches(['\r', '\n'])
+    } else {
+        text
+    }
+}
+
 fn reject_passphrase(passphrase: &str) -> io::Result<()> {
+    let passphrase = passphrase_text(passphrase);
     if (10..=79).contains(&passphrase.len()) && !passphrase.as_bytes().contains(&0) {
         Ok(())
     } else {
@@ -1280,6 +1298,23 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_line_ending_is_not_part_of_the_passphrase() {
+        assert_eq!(passphrase_text("0123456789\r"), "0123456789");
+        assert_eq!(passphrase_text("0123456789\n"), "0123456789");
+        assert_eq!(passphrase_text("0123456789\r\n"), "0123456789");
+        assert_eq!(passphrase_text("\"0123456789\"\r"), "0123456789");
+        assert_eq!(passphrase_text("'0123456789'\n"), "0123456789");
+        assert_eq!(passphrase_text("0123456789"), "0123456789");
+        assert_ne!(passphrase_text("0123456789ZZ"), "0123456789");
+        assert!(reject_passphrase("012345678\r").is_err());
+        assert!(reject_passphrase("0123456789\r").is_ok());
+        assert!(reject_passphrase(&"p".repeat(80)).is_err());
+        let mut ended = "p".repeat(79);
+        ended.push('\r');
+        assert!(reject_passphrase(&ended).is_ok());
+    }
 
     #[test]
     fn passphrase_outside_10_to_79_does_not_open_a_socket() {
