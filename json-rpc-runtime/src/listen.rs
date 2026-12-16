@@ -1075,33 +1075,64 @@ mod tests {
                 .unwrap();
         }
 
-        async fn udp_document(addr: SocketAddr, frame: &[u8], bare: bool) -> Vec<u8> {
+        async fn open_udp(addr: SocketAddr, bare: bool) -> (json_rpc_tcp::UdpSctpRead, json_rpc_tcp::UdpSctpWrite) {
             let client = UdpSctpStream::connect(addr).await.unwrap_or_else(|error| {
                 let text = error.to_string();
                 assert!(!text.contains("SCTP is not available"), "{text}");
+                assert!(!text.contains("SCTP association was not established"), "{text}");
                 panic!("association: {text}");
             });
-            let (mut read, mut write) = client.into_split();
+            let (mut read, write) = client.into_split();
             if bare {
                 read = read.bare();
             }
-            write.write_all(frame).await.unwrap();
+            (read, write)
+        }
+
+        async fn read_body<R>(read: &mut R, bare: bool) -> Vec<u8>
+        where
+            R: AsyncRead + Unpin,
+        {
             if bare {
                 let mut header = [0_u8; 10];
-                read_exact(&mut read, &mut header).await;
+                read_exact(read, &mut header).await;
                 assert_eq!(&header[..4], b"WSU2");
                 let len = u32::from_be_bytes(header[6..10].try_into().unwrap()) as usize;
                 let mut body = vec![0_u8; len];
-                read_exact(&mut read, &mut body).await;
+                read_exact(read, &mut body).await;
                 body
             } else {
                 let mut len_buf = [0_u8; 4];
-                read_exact(&mut read, &mut len_buf).await;
+                read_exact(read, &mut len_buf).await;
                 let len = u32::from_be_bytes(len_buf) as usize;
                 let mut body = vec![0_u8; len];
-                read_exact(&mut read, &mut body).await;
+                read_exact(read, &mut body).await;
                 body
             }
+        }
+
+        async fn udp_document(addr: SocketAddr, frame: &[u8], bare: bool) -> Vec<u8> {
+            let (mut read, mut write) = open_udp(addr, bare).await;
+            write.write_all(frame).await.unwrap();
+            read_body(&mut read, bare).await
+        }
+
+        async fn udp_two(addr: SocketAddr, first: &[u8], second: &[u8], bare: bool) -> (Vec<u8>, Vec<u8>) {
+            let (mut read, mut write) = open_udp(addr, bare).await;
+            write.write_all(first).await.unwrap();
+            let one = read_body(&mut read, bare).await;
+            write.write_all(second).await.unwrap();
+            let two = read_body(&mut read, bare).await;
+            (one, two)
+        }
+
+        fn assert_own(body: &[u8], own: &str, other: &str) {
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains(own), "{text}");
+            assert!(!text.contains(other), "{text}");
+            assert!(!text.contains("-32603"), "{text}");
+            assert!(!text.contains("SCTP is not available"), "{text}");
+            assert!(!text.contains("SCTP association was not established"), "{text}");
         }
 
         #[tokio::test]
@@ -1146,6 +1177,76 @@ mod tests {
                 let kernel = json_rpc_tcp::SctpStream::connect(sctp).await;
                 let error = kernel.as_ref().err().map(|error| error.to_string());
                 let text = error.unwrap_or_default();
+                assert!(!text.contains("SCTP is not available"), "{text}");
+                assert!(kernel.is_ok(), "{text}");
+            }
+
+            handle.close().await;
+        }
+
+        #[tokio::test]
+        async fn two_userspace_echoes_return_their_own_payloads() {
+            let server = Arc::new(
+                RpcServer::builder()
+                    .register("echo", |params| async move { Ok(params) })
+                    .unwrap()
+                    .build(),
+            );
+            let handle = listen(
+                server,
+                plan(vec![
+                    (TransportKind::Sctp, loopback()),
+                    (TransportKind::WebSocketSctp, loopback()),
+                ]),
+                crypto(),
+            )
+            .await
+            .unwrap();
+            let sctp = handle.listener_addr(TransportKind::Sctp).unwrap();
+            let ws = handle.listener_addr(TransportKind::WebSocketSctp).unwrap();
+            let raw_a = br#"{"jsonrpc":"2.0","id":1,"method":"echo","params":["qa-a"]}"#;
+            let raw_b = br#"{"jsonrpc":"2.0","id":2,"method":"echo","params":["qa-b"]}"#;
+            let first = udp_document(sctp, raw_a, false).await;
+            let second = udp_document(sctp, raw_b, false).await;
+            assert_own(&first, "qa-a", "qa-b");
+            assert_own(&second, "qa-b", "qa-a");
+
+            let (left, right) = tokio::join!(
+                udp_document(sctp, raw_a, false),
+                udp_document(sctp, raw_b, false),
+            );
+            assert_own(&left, "qa-a", "qa-b");
+            assert_own(&right, "qa-b", "qa-a");
+
+            let (one, two) = udp_two(sctp, raw_a, raw_b, false).await;
+            assert_own(&one, "qa-a", "qa-b");
+            assert_own(&two, "qa-b", "qa-a");
+
+            let frame_a = EnvelopeCodec
+                .encode_document(br#"{"jsonrpc":"2.0","id":3,"method":"echo","params":["ws-a"]}"#)
+                .unwrap();
+            let frame_b = EnvelopeCodec
+                .encode_document(br#"{"jsonrpc":"2.0","id":4,"method":"echo","params":["ws-b"]}"#)
+                .unwrap();
+            let ws_first = udp_document(ws, &frame_a, true).await;
+            let ws_second = udp_document(ws, &frame_b, true).await;
+            assert_own(&ws_first, "ws-a", "ws-b");
+            assert_own(&ws_second, "ws-b", "ws-a");
+
+            let (ws_left, ws_right) = tokio::join!(
+                udp_document(ws, &frame_a, true),
+                udp_document(ws, &frame_b, true),
+            );
+            assert_own(&ws_left, "ws-a", "ws-b");
+            assert_own(&ws_right, "ws-b", "ws-a");
+
+            let (ws_one, ws_two) = udp_two(ws, &frame_a, &frame_b, true).await;
+            assert_own(&ws_one, "ws-a", "ws-b");
+            assert_own(&ws_two, "ws-b", "ws-a");
+
+            if json_rpc_tcp::sctp_unavailable().is_none() && !json_rpc_tcp::sctp_bind_rejected() {
+                let kernel = json_rpc_tcp::SctpStream::connect(sctp).await;
+                let text = kernel.as_ref().err().map(|error| error.to_string()).unwrap_or_default();
                 assert!(!text.contains("SCTP is not available"), "{text}");
                 assert!(kernel.is_ok(), "{text}");
             }

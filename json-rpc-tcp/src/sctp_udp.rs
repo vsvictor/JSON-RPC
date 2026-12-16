@@ -1,10 +1,12 @@
-//! Userspace SCTP for the catalog name `sctp` when the kernel refuses it.
+//! Userspace SCTP for the catalog name `sctp` when the kernel refuses it,
+//! and on the same port when the kernel socket stays bound.
 //!
 //! [`crate::sctp`] stays the kernel association. The catalog starts this module
-//! when [`udp_path_allowed`] is true, when `IPPROTO_SCTP` `bind` fails, or when
-//! [`sctp_bind_rejected`] is set. A successful kernel bind does not start it.
-//! `ws-sctp` uses the same association when that bind fails. Its user record
-//! has no local length and starts with `WSU2`. One association is one-to-one. The UDP body is
+//! when [`udp_path_allowed`] is true, when `IPPROTO_SCTP` `bind` fails, when
+//! [`sctp_bind_rejected`] is set, or beside a bound kernel socket.
+//! `ws-sctp` uses the same association. Its user record
+//! has no local length and starts with `WSU2`. Each peer keeps its own
+//! association. An INIT from another peer does not drop an open one. The UDP body is
 //! one RFC 9260 packet (common header, CRC32c, chunks) as RFC 6951 describes,
 //! and the SCTP ports are the UDP ports. Stream 0 and PPID 0 carry one user
 //! record. The DATA flags byte keeps B and E and sets the RFC 7053 I bit.
@@ -128,7 +130,7 @@ impl PacketPipe for UdpSocket {
     }
 }
 
-/// Listener for one userspace association at a time.
+/// Listener for userspace associations on one UDP socket.
 pub struct UdpSctpListener {
     local: SocketAddr,
     accept_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<UdpSctpStream>>,
@@ -137,7 +139,9 @@ pub struct UdpSctpListener {
 }
 
 impl UdpSctpListener {
-    /// Bind a UDP socket and accept one association at a time.
+    /// Bind a UDP socket and accept each peer on its own association.
+    ///
+    /// An INIT from another address leaves an open association in place.
     ///
     /// # Errors
     ///
@@ -396,6 +400,7 @@ enum Cmd {
     Closed { id: u64 },
 }
 
+#[derive(Clone, Copy)]
 struct Keys {
     local_tag: u32,
     peer_tag: u32,
@@ -468,6 +473,27 @@ enum Step {
     Datagram { from: SocketAddr, bytes: Vec<u8> },
 }
 
+enum Shake {
+    Cookie,
+    Heartbeat,
+}
+
+struct PendingHs {
+    peer: SocketAddr,
+    keys: Keys,
+    cookie: Vec<u8>,
+    phase: Shake,
+    outbound: Vec<u8>,
+    tries: u8,
+    deadline: tokio::time::Instant,
+}
+
+enum ShakeStep {
+    Wait,
+    Send(Vec<u8>),
+    Ready { keys: Keys, ack: Vec<u8> },
+}
+
 async fn server_loop(
     socket: UdpSocket,
     accept_tx: mpsc::UnboundedSender<UdpSctpStream>,
@@ -480,7 +506,8 @@ async fn server_loop(
         return;
     };
     let local_port = local.port();
-    let mut live: Option<Live> = None;
+    let mut lives: Vec<Live> = Vec::new();
+    let mut pending: Vec<PendingHs> = Vec::new();
     let mut next_id = 1_u64;
     let mut buf = vec![0_u8; 65_536];
     let mut tick = tokio::time::interval_at(
@@ -509,37 +536,34 @@ async fn server_loop(
             Step::Stop => break,
             Step::Idle => {}
             Step::Tick => {
-                if let Some(current) = live.as_mut()
-                    && !retransmit(current, &socket).await
-                {
-                    live = None;
-                }
+                tick_lives(&mut lives, &socket).await;
+                tick_pending(&mut pending, &socket).await;
             }
             Step::Cmd(cmd) => {
-                if let Some(current) = live.as_mut()
-                    && !on_cmd(current, &socket, cmd).await
+                let id = match &cmd {
+                    Cmd::Record { id, .. } | Cmd::Closed { id } => *id,
+                };
+                if let Some(index) = lives.iter().position(|live| live.id == id)
+                    && !on_cmd(&mut lives[index], &socket, cmd).await
                 {
-                    live = None;
+                    lives.swap_remove(index);
                 }
             }
             Step::Datagram { from, bytes } => {
-                if is_fresh_init(&bytes, local_port, from, live.as_ref()) {
-                    live.take();
-                    if let Ok(keys) = handshake_server(&socket, local_port, from, &bytes).await {
-                        let id = next_id;
-                        next_id = next_id.wrapping_add(1);
-                        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-                        let stream = UdpSctpStream::from_ends(inbound_rx, cmd_tx.clone(), id);
-                        live = Some(Live::open(id, keys, Some(from), inbound_tx));
-                        if accept_tx.send(stream).is_err() {
-                            break;
-                        }
-                    }
-                } else if let Some(current) = live.as_mut()
-                    && current.dest == Some(from)
-                    && !on_packet(current, &socket, &bytes).await
+                if !on_datagram(
+                    &socket,
+                    local_port,
+                    from,
+                    &bytes,
+                    &mut lives,
+                    &mut pending,
+                    &mut next_id,
+                    &cmd_tx,
+                    &accept_tx,
+                )
+                .await
                 {
-                    live = None;
+                    break;
                 }
             }
         }
@@ -585,35 +609,6 @@ async fn drive_client(
             break;
         }
     }
-}
-
-fn is_fresh_init(bytes: &[u8], local_port: u16, from: SocketAddr, live: Option<&Live>) -> bool {
-    let Some(parsed) = parse(bytes) else {
-        return false;
-    };
-    if parsed.vtag != 0 || parsed.dst != local_port || parsed.src != from.port() {
-        return false;
-    }
-    let Some(chunk) = parsed.chunks.first() else {
-        return false;
-    };
-    if chunk.kind != CHUNK_INIT {
-        return false;
-    }
-    let Some(init) = decode_init(chunk.body) else {
-        return false;
-    };
-    if init.tag == 0 || init.out_streams == 0 || init.in_streams == 0 {
-        return false;
-    }
-    if let Some(live) = live
-        && live.keys.peer_tag == init.tag
-        && live.dest == Some(from)
-        && matches!(live.phase, Phase::Open)
-    {
-        return false;
-    }
-    true
 }
 
 async fn handshake_client(
@@ -675,15 +670,23 @@ async fn handshake_client(
     })
 }
 
-async fn handshake_server(
-    socket: &impl PacketPipe,
-    local_port: u16,
-    peer: SocketAddr,
-    init_packet: &[u8],
-) -> io::Result<Keys> {
-    let parsed = parse(init_packet).ok_or_else(not_established)?;
-    let chunk = parsed.chunks.first().ok_or_else(not_established)?;
-    let remote = decode_init(chunk.body).ok_or_else(not_established)?;
+fn offered_init(bytes: &[u8], local_port: u16, from: SocketAddr) -> Option<Init> {
+    let parsed = parse(bytes)?;
+    if parsed.vtag != 0 || parsed.dst != local_port || parsed.src != from.port() {
+        return None;
+    }
+    let chunk = parsed.chunks.first()?;
+    if chunk.kind != CHUNK_INIT {
+        return None;
+    }
+    let init = decode_init(chunk.body)?;
+    if init.tag == 0 || init.out_streams == 0 || init.in_streams == 0 {
+        return None;
+    }
+    Some(init)
+}
+
+fn begin_handshake(local_port: u16, peer: SocketAddr, remote: &Init) -> PendingHs {
     let local_tag = fresh_tag();
     let local_tsn = fresh_tag();
     let keys = Keys {
@@ -708,40 +711,176 @@ async fn handshake_server(
         remote.tag,
         &chunk_init_ack(&offered, &cookie),
     );
-    let echoed = resend_until(socket, Some(peer), &init_ack, |bytes| {
-        if is_same_init(bytes, local_port, peer, remote.tag) {
-            return false;
+    PendingHs {
+        peer,
+        keys,
+        cookie,
+        phase: Shake::Cookie,
+        outbound: init_ack,
+        tries: 0,
+        deadline: tokio::time::Instant::now() + RETRANSMIT,
+    }
+}
+
+fn advance(hs: &mut PendingHs, local_port: u16, bytes: &[u8]) -> ShakeStep {
+    let peer = hs.peer;
+    match hs.phase {
+        Shake::Cookie => {
+            if is_same_init(bytes, local_port, peer, hs.keys.peer_tag) {
+                return ShakeStep::Wait;
+            }
+            let Some(chunk) = chunk_of(
+                bytes,
+                local_port,
+                peer.port(),
+                hs.keys.local_tag,
+                CHUNK_COOKIE_ECHO,
+            ) else {
+                return ShakeStep::Wait;
+            };
+            if chunk.body != hs.cookie.as_slice() {
+                return ShakeStep::Wait;
+            }
+            let ack = packet(local_port, peer.port(), hs.keys.peer_tag, &chunk_cookie_ack());
+            hs.phase = Shake::Heartbeat;
+            hs.outbound = ack.clone();
+            hs.tries = 0;
+            hs.deadline = tokio::time::Instant::now() + RETRANSMIT;
+            ShakeStep::Send(ack)
         }
-        let Some(chunk) = chunk_of(bytes, local_port, peer.port(), local_tag, CHUNK_COOKIE_ECHO)
-        else {
-            return false;
-        };
-        chunk.body == cookie.as_slice()
-    })
-    .await?;
-    let _ = echoed;
-    let cookie_ack = packet(local_port, peer.port(), remote.tag, &chunk_cookie_ack());
-    let heartbeat = resend_until(socket, Some(peer), &cookie_ack, |bytes| {
-        chunk_of(bytes, local_port, peer.port(), local_tag, CHUNK_HEARTBEAT).is_some()
-    })
-    .await?;
-    let info = chunk_of(
-        &heartbeat,
-        local_port,
-        peer.port(),
-        local_tag,
-        CHUNK_HEARTBEAT,
-    )
-    .and_then(|chunk| find_param(chunk.body, PARAM_HEARTBEAT).map(<[u8]>::to_vec))
-    .unwrap_or_default();
-    let ack = packet(
-        local_port,
-        peer.port(),
-        remote.tag,
-        &chunk_heartbeat_ack(&info),
-    );
-    emit(socket, Some(peer), &ack).await?;
-    Ok(keys)
+        Shake::Heartbeat => {
+            let Some(chunk) = chunk_of(
+                bytes,
+                local_port,
+                peer.port(),
+                hs.keys.local_tag,
+                CHUNK_HEARTBEAT,
+            ) else {
+                return ShakeStep::Wait;
+            };
+            let info = find_param(chunk.body, PARAM_HEARTBEAT).unwrap_or(&[]);
+            let ack = packet(
+                local_port,
+                peer.port(),
+                hs.keys.peer_tag,
+                &chunk_heartbeat_ack(info),
+            );
+            ShakeStep::Ready { keys: hs.keys, ack }
+        }
+    }
+}
+
+async fn on_datagram(
+    socket: &UdpSocket,
+    local_port: u16,
+    from: SocketAddr,
+    bytes: &[u8],
+    lives: &mut Vec<Live>,
+    pending: &mut Vec<PendingHs>,
+    next_id: &mut u64,
+    cmd_tx: &mpsc::UnboundedSender<Cmd>,
+    accept_tx: &mpsc::UnboundedSender<UdpSctpStream>,
+) -> bool {
+    if let Some(init) = offered_init(bytes, local_port, from) {
+        if let Some(index) = pending
+            .iter()
+            .position(|hs| hs.peer == from && hs.keys.peer_tag == init.tag)
+        {
+            let packet = pending[index].outbound.clone();
+            let _ = emit(socket, Some(from), &packet).await;
+            return true;
+        }
+        let open = lives.iter().any(|live| {
+            live.dest == Some(from)
+                && live.keys.peer_tag == init.tag
+                && matches!(live.phase, Phase::Open)
+        });
+        if open {
+            return true;
+        }
+        lives.retain(|live| live.dest != Some(from));
+        pending.retain(|hs| hs.peer != from);
+        let hs = begin_handshake(local_port, from, &init);
+        if emit(socket, Some(from), &hs.outbound).await.is_ok() {
+            pending.push(hs);
+        }
+        return true;
+    }
+    if let Some(index) = pending.iter().position(|hs| hs.peer == from) {
+        match advance(&mut pending[index], local_port, bytes) {
+            ShakeStep::Wait => return true,
+            ShakeStep::Send(packet) => {
+                if emit(socket, Some(from), &packet).await.is_err() {
+                    pending.swap_remove(index);
+                }
+                return true;
+            }
+            ShakeStep::Ready { keys, ack } => {
+                if emit(socket, Some(from), &ack).await.is_err() {
+                    return true;
+                }
+                pending.swap_remove(index);
+                return admit(lives, next_id, keys, from, cmd_tx, accept_tx);
+            }
+        }
+    }
+    if let Some(index) = lives.iter().position(|live| live.dest == Some(from))
+        && !on_packet(&mut lives[index], socket, bytes).await
+    {
+        lives.swap_remove(index);
+    }
+    true
+}
+
+fn admit(
+    lives: &mut Vec<Live>,
+    next_id: &mut u64,
+    keys: Keys,
+    from: SocketAddr,
+    cmd_tx: &mpsc::UnboundedSender<Cmd>,
+    accept_tx: &mpsc::UnboundedSender<UdpSctpStream>,
+) -> bool {
+    let id = *next_id;
+    *next_id = next_id.wrapping_add(1);
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    let stream = UdpSctpStream::from_ends(inbound_rx, cmd_tx.clone(), id);
+    lives.push(Live::open(id, keys, Some(from), inbound_tx));
+    accept_tx.send(stream).is_ok()
+}
+
+async fn tick_lives(lives: &mut Vec<Live>, socket: &UdpSocket) {
+    let mut index = 0;
+    while index < lives.len() {
+        if retransmit(&mut lives[index], socket).await {
+            index += 1;
+        } else {
+            lives.swap_remove(index);
+        }
+    }
+}
+
+async fn tick_pending(pending: &mut Vec<PendingHs>, socket: &UdpSocket) {
+    let now = tokio::time::Instant::now();
+    let mut index = 0;
+    while index < pending.len() {
+        if now < pending[index].deadline {
+            index += 1;
+            continue;
+        }
+        pending[index].tries = pending[index].tries.saturating_add(1);
+        if pending[index].tries >= ATTEMPTS {
+            pending.swap_remove(index);
+            continue;
+        }
+        let peer = pending[index].peer;
+        let packet = pending[index].outbound.clone();
+        pending[index].deadline = now + RETRANSMIT;
+        if emit(socket, Some(peer), &packet).await.is_err() {
+            pending.swap_remove(index);
+            continue;
+        }
+        index += 1;
+    }
 }
 
 fn is_same_init(bytes: &[u8], local_port: u16, peer: SocketAddr, tag: u32) -> bool {
@@ -1559,6 +1698,46 @@ mod tests {
         })
         .await
         .expect("association");
+    }
+
+    #[tokio::test]
+    async fn first_association_keeps_its_record_when_another_peer_starts() {
+        let listener = UdpSctpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr();
+        let server = tokio::spawn(async move {
+            let first = listener.accept().await.unwrap();
+            let second = listener.accept().await.unwrap();
+            let (mut read_a, mut write_a) = first.into_split();
+            let (mut read_b, mut write_b) = second.into_split();
+            assert_eq!(take_record(&mut read_a).await.unwrap(), b"first");
+            assert_eq!(take_record(&mut read_b).await.unwrap(), b"second");
+            put_record(&mut write_a, b"own-a").await.unwrap();
+            put_record(&mut write_b, b"own-b").await.unwrap();
+            let _ = take_record(&mut read_a).await;
+            let _ = take_record(&mut read_b).await;
+            drop(listener);
+        });
+        let client = async move {
+            let first = UdpSctpStream::connect(addr).await.unwrap();
+            let (mut read_a, mut write_a) = first.into_split();
+            put_record(&mut write_a, b"first").await.unwrap();
+            let second = UdpSctpStream::connect(addr).await.unwrap();
+            let (mut read_b, mut write_b) = second.into_split();
+            put_record(&mut write_b, b"second").await.unwrap();
+            assert_eq!(take_record(&mut read_a).await.unwrap(), b"own-a");
+            assert_eq!(take_record(&mut read_b).await.unwrap(), b"own-b");
+            drop(write_a);
+            drop(write_b);
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let client = tokio::spawn(client);
+            client.await.unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .expect("first record");
     }
 
     async fn put_record(write: &mut UdpSctpWrite, bytes: &[u8]) -> io::Result<()> {
