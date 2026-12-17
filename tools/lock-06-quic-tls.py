@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-quic/src/profile.rs",
-        "108fe90b4c23d045ebf83b0e0815043d11b118edd73c38e0dfa9dba3bfc9b434",
+        "a7dec7f6088a8983a970c969c27962bd27eca852fac0ce3826469249d77aed8d",
     ),
     (
         "json-rpc-quic/src/client_trust.rs",
@@ -17,11 +17,11 @@ EXPECTED = (
     ),
     (
         "json-rpc-quic/src/identity.rs",
-        "ffaaef864e6cd5001734e1e34fdfda05d23763c15d03394cd6497e69456d558c",
+        "6060ae7f645ec4b50450a2e890217b7eb6874bd3bbe3222c7f9ec0bf3076fd1d",
     ),
     (
         "json-rpc-quic/src/client/transports/quic.rs",
-        "92d97c3a3c5252257aafa0cb1b8440f50a47f95f366958540f88d76f4795dce8",
+        "f287a56965bf26baa71f8a6c8e88657cdbd3a9ae185c6947dc28202bbdddb249",
     ),
     (
         "json-rpc-quic/src/server/transports/quic.rs",

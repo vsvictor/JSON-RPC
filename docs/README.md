@@ -36,4 +36,4 @@ JSON-RPC на QUIC лишається одним потоком. До першо
 
 Фіча `srt` лінкує дерево `vendor/tstrans-srt-sys/vendor/srt`, і це дерево є MPL-2.0. Решта коду workspace лишається `MIT OR Apache-2.0`.
 
-`publish = false`. Корінь тримає `exclude`: `vendor/s2n-quic`, `vendor/tstrans-srt-sys`, `vendor/webrtc-util`.
+Прапорець робочого простору є `publish = true`. Виклад не відбувся. Корінь тримає `exclude`: `vendor/s2n-quic`, `vendor/tstrans-srt-sys`, `vendor/webrtc-util`.
