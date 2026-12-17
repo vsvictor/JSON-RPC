@@ -1,4 +1,6 @@
-//! MQTT 3.1.1 client. QoS 1, not retained. `ws-mqtt` puts one `WSU2` frame in `payload`.
+//! MQTT client. QoS 1, not retained. `ws-mqtt` puts one `WSU2` frame in `payload`.
+//! [`MqttClientTransport::connect_with_config`] speaks OASIS MQTT 3.1.1.
+//! [`MqttClientTransport::connect_v5_with_config`] speaks MQTT 5.
 //! [`encode_connect_frame`] writes the CONNECT the caller named, including an
 //! MQTT 5 will on [`MqttConnectVersion::V5Will`]. [`encode_auth_frame`] writes
 //! one AUTH frame. Neither function opens a socket.
@@ -71,7 +73,10 @@ impl std::fmt::Debug for MqttConfig {
     }
 }
 
-/// MQTT 3.1.1 JSON-RPC client.
+/// JSON-RPC client for one MQTT broker.
+///
+/// [`Self::connect`] and [`Self::connect_with_config`] speak OASIS MQTT 3.1.1.
+/// [`Self::connect_v5`] and [`Self::connect_v5_with_config`] speak MQTT 5.
 pub struct MqttClientTransport {
     config: MqttConfig,
     #[cfg(feature = "mqtt")]
@@ -107,19 +112,45 @@ impl MqttClientTransport {
     /// timeout is zero, or when connect, subscribe, or metadata `open`
     /// fails inside the operation timeout.
     pub async fn connect_with_config(config: MqttConfig) -> Result<Self, TransportError> {
-        Self::connect_kind(config, false).await
+        Self::connect_kind(config, false, false).await
     }
 
-    async fn connect_kind(config: MqttConfig, websocket: bool) -> Result<Self, TransportError> {
+    /// Connect at MQTT 5, subscribe, and send metadata `open`.
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as [`Self::connect_with_config`].
+    /// The CONNECT protocol level is `0x05`. [`Self::connect_with_config`]
+    /// stays level `0x04`.
+    pub async fn connect_v5(address: SocketAddr) -> Result<Self, TransportError> {
+        Self::connect_v5_with_config(MqttConfig::for_address(address)).await
+    }
+
+    /// Connect at MQTT 5 with an explicit [`MqttConfig`].
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as [`Self::connect_with_config`].
+    /// The CONNECT protocol level is `0x05`. [`Self::connect_with_config`]
+    /// stays level `0x04`.
+    pub async fn connect_v5_with_config(config: MqttConfig) -> Result<Self, TransportError> {
+        Self::connect_kind(config, false, true).await
+    }
+
+    async fn connect_kind(
+        config: MqttConfig,
+        websocket: bool,
+        mqtt5: bool,
+    ) -> Result<Self, TransportError> {
         #[cfg(not(feature = "mqtt"))]
         {
-            let _ = (config, websocket);
+            let _ = (config, websocket, mqtt5);
             return Err(TransportError::new(crate::MQTT_NOT_LINKED));
         }
         #[cfg(feature = "mqtt")]
         {
             validate(&config)?;
-            let engine = Engine::new(config.clone(), websocket);
+            let engine = Engine::new(config.clone(), websocket, mqtt5);
             engine.start().await?;
             Ok(Self {
                 config,
@@ -222,7 +253,31 @@ impl WebSocketMqttClientTransport {
     /// `WSU2` frame after connect succeeds.
     pub async fn connect_with_config(config: MqttConfig) -> Result<Self, TransportError> {
         Ok(Self {
-            inner: MqttClientTransport::connect_kind(config, true).await?,
+            inner: MqttClientTransport::connect_kind(config, true, false).await?,
+        })
+    }
+
+    /// Connect a `ws-mqtt` client at MQTT 5.
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as [`MqttClientTransport::connect_v5`].
+    /// The MQTT body is one `WSU2` frame. The CONNECT protocol level is `0x05`.
+    pub async fn connect_v5(address: SocketAddr) -> Result<Self, TransportError> {
+        Self::connect_v5_with_config(MqttConfig::for_address(address)).await
+    }
+
+    /// Connect a `ws-mqtt` client at MQTT 5 with an explicit [`MqttConfig`].
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as
+    /// [`MqttClientTransport::connect_v5_with_config`]. The MQTT body is one
+    /// `WSU2` frame. The CONNECT protocol level is `0x05`.
+    /// [`Self::connect_with_config`] stays level `0x04`.
+    pub async fn connect_v5_with_config(config: MqttConfig) -> Result<Self, TransportError> {
+        Ok(Self {
+            inner: MqttClientTransport::connect_kind(config, true, true).await?,
         })
     }
 
@@ -2329,10 +2384,25 @@ pub(crate) fn mqtt_options(url: &str) -> Result<rumqttc::MqttOptions, TransportE
         .map_err(|_| TransportError::new("invalid MQTT broker URL"))
 }
 
+/// MQTT 5 options. `rumqttc` rejects a URL that omits `client_id`.
+#[cfg(feature = "mqtt")]
+fn mqtt_options_v5(url: &str) -> Result<rumqttc::v5::MqttOptions, TransportError> {
+    let with_id = if url.contains("client_id=") {
+        url.to_owned()
+    } else if url.contains('?') {
+        format!("{url}&client_id=rpc")
+    } else {
+        format!("{url}?client_id=rpc")
+    };
+    rumqttc::v5::MqttOptions::parse_url(with_id)
+        .map_err(|_| TransportError::new("invalid MQTT broker URL"))
+}
+
 #[cfg(feature = "mqtt")]
 struct Engine {
     config: MqttConfig,
     websocket: bool,
+    mqtt5: bool,
     router: Arc<Router>,
     state: RwLock<Option<Live>>,
 }
@@ -2363,10 +2433,11 @@ pub(crate) fn encode_open(websocket: bool, meta: &SessionMeta) -> Result<Vec<u8>
 
 #[cfg(feature = "mqtt")]
 impl Engine {
-    fn new(config: MqttConfig, websocket: bool) -> Arc<Self> {
+    fn new(config: MqttConfig, websocket: bool, mqtt5: bool) -> Arc<Self> {
         Arc::new(Self {
             config,
             websocket,
+            mqtt5,
             router: Router::new(),
             state: RwLock::new(None),
         })
@@ -2392,15 +2463,27 @@ impl Engine {
             push_to: reply_to.clone(),
         };
         let heartbeat_stop = CancellationToken::new();
-        let (commands, stop, task) = spawn_io(
-            &self.config,
-            &client_id,
-            &reply_to,
-            Arc::clone(&self.router),
-            self.websocket,
-            heartbeat_stop.clone(),
-        )
-        .await?;
+        let (commands, stop, task) = if self.mqtt5 {
+            spawn_io_v5(
+                &self.config,
+                &client_id,
+                &reply_to,
+                Arc::clone(&self.router),
+                self.websocket,
+                heartbeat_stop.clone(),
+            )
+            .await?
+        } else {
+            spawn_io(
+                &self.config,
+                &client_id,
+                &reply_to,
+                Arc::clone(&self.router),
+                self.websocket,
+                heartbeat_stop.clone(),
+            )
+            .await?
+        };
         let live = Live {
             meta,
             reply_to,
@@ -2649,6 +2732,134 @@ async fn spawn_io(
                             break;
                         }
                     }
+                    Ok(Event::Incoming(Incoming::SubAck(ack))) => {
+                        let rejected = ack.return_codes.iter().any(|code| {
+                            matches!(code, SubscribeReasonCode::Failure)
+                        });
+                        if rejected {
+                            fail(&mut ready);
+                            break;
+                        }
+                        if let Some(ready) = ready.take() {
+                            let _ = ready.send(Ok(()));
+                        }
+                    }
+                    Ok(Event::Outgoing(Outgoing::Publish(id))) => {
+                        if id != 0
+                            && let std::collections::hash_map::Entry::Vacant(entry) = published.entry(id)
+                            && let Some(done) = waiting.pop_front()
+                        {
+                            entry.insert(done);
+                        }
+                    }
+                    Ok(Event::Incoming(Incoming::PubAck(ack))) => {
+                        if let Some(done) = published.remove(&ack.pkid) {
+                            let _ = done.send(Ok(()));
+                        }
+                    }
+                    Ok(Event::Incoming(Incoming::Publish(packet))) => {
+                        route_publish(&router, websocket, &heartbeat_stop, packet.retain, &packet.payload).await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        fail(&mut ready);
+                        break;
+                    }
+                },
+            }
+        }
+    });
+    bounded(config.operation_timeout, async {
+        ready_rx
+            .await
+            .map_err(|_| TransportError::new("MQTT connect or subscribe failed"))?
+    })
+    .await?;
+    Ok((commands, stop, task))
+}
+
+/// MQTT 5 loop. `rumqttc` 0.25 consumes CONNACK inside `poll`, so subscribe is
+/// queued before the loop and readiness is the SUBACK. Protocol level is `0x05`.
+#[cfg(feature = "mqtt")]
+async fn spawn_io_v5(
+    config: &MqttConfig,
+    client_id: &str,
+    reply_to: &str,
+    router: Arc<Router>,
+    websocket: bool,
+    heartbeat_stop: CancellationToken,
+) -> Result<
+    (
+        mpsc::Sender<Cmd>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ),
+    TransportError,
+> {
+    use std::collections::{HashMap, VecDeque};
+
+    use json_rpc_core::MAX_MESSAGE_BYTES;
+    use rumqttc::v5::mqttbytes::v5::SubscribeReasonCode;
+    use rumqttc::v5::mqttbytes::QoS;
+    use rumqttc::v5::{AsyncClient, Event, Incoming};
+    use rumqttc::Outgoing;
+
+    if config.broker_url.starts_with("mqtts://") {
+        crate::tls::install_ring();
+    }
+    let mut options = mqtt_options_v5(&config.broker_url)?;
+    options.set_client_id(format!("rpc-{client_id}"));
+    options.set_clean_start(true);
+    options.set_keep_alive(Duration::from_secs(15));
+    let packet_limit = u32::try_from(MAX_MESSAGE_BYTES.saturating_mul(4).saturating_add(65_536))
+        .unwrap_or(u32::MAX);
+    options.set_max_packet_size(Some(packet_limit));
+    if let Some(ca) = &config.ca_certificate {
+        options.set_transport(rumqttc::Transport::tls(ca.clone(), None, None));
+    }
+    let (client, mut eventloop) = AsyncClient::new(options, 256);
+    let (commands, mut command_rx) = mpsc::channel::<Cmd>(64);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let subscription = reply_to.to_owned();
+    let task = tokio::spawn(async move {
+        let mut ready = Some(ready_tx);
+        let mut waiting = VecDeque::new();
+        let mut published: HashMap<u16, oneshot::Sender<Result<(), TransportError>>> =
+            HashMap::new();
+        let fail = |ready: &mut Option<oneshot::Sender<Result<(), TransportError>>>| {
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(Err(TransportError::new("MQTT connect or subscribe failed")));
+            }
+        };
+        if client
+            .subscribe(subscription, QoS::AtLeastOnce)
+            .await
+            .is_err()
+        {
+            fail(&mut ready);
+            return;
+        }
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = client.disconnect().await;
+                    break;
+                }
+                command = command_rx.recv() => {
+                    let Some(command) = command else { break };
+                    if client
+                        .publish(command.topic, QoS::AtLeastOnce, false, command.data)
+                        .await
+                        .is_err()
+                    {
+                        let _ = command.done.send(Err(TransportError::new("MQTT publish failed")));
+                        break;
+                    }
+                    waiting.push_back(command.done);
+                }
+                event = eventloop.poll() => match event {
                     Ok(Event::Incoming(Incoming::SubAck(ack))) => {
                         let rejected = ack.return_codes.iter().any(|code| {
                             matches!(code, SubscribeReasonCode::Failure)
@@ -3640,6 +3851,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), crate::MQTT_NOT_LINKED);
+        let error = MqttClientTransport::connect_v5_with_config(MqttConfig::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::MQTT_NOT_LINKED);
+        let error = WebSocketMqttClientTransport::connect_v5_with_config(MqttConfig::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::MQTT_NOT_LINKED);
     }
 
     #[tokio::test]
@@ -4375,11 +4594,14 @@ mod live {
         stop: CancellationToken,
         task: tokio::task::JoinHandle<()>,
         addr: std::net::SocketAddr,
+        hub: Arc<Hub>,
     }
 
     struct Hub {
         next: std::sync::atomic::AtomicU64,
         subs: std::sync::Mutex<Vec<Sub>>,
+        levels: std::sync::Mutex<Vec<u8>>,
+        frames: std::sync::Mutex<Vec<bool>>,
     }
 
     struct Sub {
@@ -4400,14 +4622,17 @@ mod live {
             let hub = Arc::new(Hub {
                 next: std::sync::atomic::AtomicU64::new(1),
                 subs: std::sync::Mutex::new(Vec::new()),
+                levels: std::sync::Mutex::new(Vec::new()),
+                frames: std::sync::Mutex::new(Vec::new()),
             });
+            let accept_hub = Arc::clone(&hub);
             let task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         accepted = listener.accept() => {
                             let Ok((socket, _)) = accepted else { break };
-                            let hub = Arc::clone(&hub);
+                            let hub = Arc::clone(&accept_hub);
                             tokio::spawn(async move {
                                 serve_conn(socket, hub).await;
                             });
@@ -4415,7 +4640,23 @@ mod live {
                     }
                 }
             });
-            Self { stop, task, addr }
+            Self { stop, task, addr, hub }
+        }
+
+        fn levels(&self) -> Vec<u8> {
+            self.hub
+                .levels
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn frames(&self) -> Vec<bool> {
+            self.hub
+                .frames
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
         }
     }
 
@@ -4456,6 +4697,7 @@ mod live {
         let mut chunk = [0_u8; 2048];
         let first = next_packet(read, &mut buf, &mut chunk).await?;
         let level = parse_connect(&first).ok_or(())?;
+        hub.note_level(level);
         tx.send(encode_connack(level)).await.map_err(|_| ())?;
         loop {
             let packet = next_packet(read, &mut buf, &mut chunk).await?;
@@ -4487,7 +4729,8 @@ mod live {
                     if qos == 1 {
                         tx.send(encode_puback(pkid)).await.map_err(|_| ())?;
                     }
-                    if let Some((topic, envelope)) = echo_envelope(&payload) {
+                    if let Some((topic, envelope, framed)) = echo_envelope(&payload) {
+                        hub.note_frame(framed);
                         hub.deliver(&topic, &envelope).await;
                     }
                 }
@@ -4723,12 +4966,13 @@ mod live {
         buf.extend_from_slice(&text.as_bytes()[..usize::from(len).min(text.len())]);
     }
 
-    fn echo_envelope(payload: &[u8]) -> Option<(String, Vec<u8>)> {
+    fn echo_envelope(payload: &[u8]) -> Option<(String, Vec<u8>, bool)> {
         let message = wire::decode_mqtt(payload).ok()?;
         if message.kind != Kind::Rpc {
             return None;
         }
-        let value: Value = serde_json::from_slice(&message.payload).ok()?;
+        let (document, framed) = rpc_document(&message.payload)?;
+        let value: Value = serde_json::from_slice(&document).ok()?;
         if value.get("method").and_then(Value::as_str) != Some("echo") {
             return None;
         }
@@ -4736,17 +4980,46 @@ mod live {
         let id = value.get("id").cloned().unwrap_or(Value::Null);
         let params = value.get("params").cloned().unwrap_or(Value::Null);
         let result = serde_json::json!({"jsonrpc":"2.0","result":params,"id":id});
-        let bytes = serde_json::to_vec(&result).ok()?;
+        let mut bytes = serde_json::to_vec(&result).ok()?;
+        if framed {
+            bytes = crate::wsu2::encode_document(&bytes).ok()?;
+        }
         let meta = SessionMeta {
             id: "echo".to_owned(),
             push_to: reply_to.clone(),
         };
         let envelope =
             wire::encode_mqtt(&bytes, None, &message.correlation_id, Kind::Rpc, &meta).ok()?;
-        Some((reply_to, envelope))
+        Some((reply_to, envelope, framed))
+    }
+
+    /// One `WSU2` frame, or the raw document. A second frame is not a document.
+    fn rpc_document(payload: &[u8]) -> Option<(Vec<u8>, bool)> {
+        if payload.starts_with(b"WSU2") {
+            match crate::wsu2::decode_frame(payload) {
+                Ok(crate::wsu2::Frame::Document(document)) => Some((document, true)),
+                _ => None,
+            }
+        } else {
+            Some((payload.to_vec(), false))
+        }
     }
 
     impl Hub {
+        fn note_level(&self, level: u8) {
+            self.levels
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(level);
+        }
+
+        fn note_frame(&self, framed: bool) {
+            self.frames
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(framed);
+        }
+
         fn insert(&self, sub: Sub) {
             let mut subs = self.subs.lock().unwrap_or_else(|poison| poison.into_inner());
             subs.push(sub);
@@ -4925,5 +5198,93 @@ mod live {
             }
             buf.extend_from_slice(&chunk[..read_n]);
         }
+    }
+
+    #[tokio::test]
+    async fn typical_mqtt_and_ws_mqtt_return_own_payloads_at_level_5() {
+        let broker = StepBroker::start().await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            typical_level_5(broker.addr),
+        )
+        .await;
+        assert!(outcome.is_ok(), "typical mqtt5 echo timed out");
+        outcome.unwrap().unwrap();
+        assert_eq!(broker.levels(), vec![5, 5, 4, 4]);
+        assert_eq!(
+            broker.frames(),
+            vec![false, false, true, true, false, true]
+        );
+    }
+
+    async fn typical_level_5(addr: std::net::SocketAddr) -> Result<(), TransportError> {
+        let mut config = MqttConfig::for_address(addr);
+        config.operation_timeout = Duration::from_secs(3);
+        let plain = MqttClientTransport::connect_v5_with_config(config.clone()).await?;
+        let cli_a = own_result(
+            &plain,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["cli5-a"],"id":1}"#,
+        )
+        .await?;
+        let cli_b = own_result(
+            &plain,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["cli5-b"],"id":2}"#,
+        )
+        .await?;
+        plain.close().await?;
+
+        let socket = WebSocketMqttClientTransport::connect_v5_with_config(config.clone()).await?;
+        let ws_a = own_result(
+            &socket,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["ws5-a"],"id":3}"#,
+        )
+        .await?;
+        let ws_b = own_result(
+            &socket,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["ws5-b"],"id":4}"#,
+        )
+        .await?;
+        socket.close().await?;
+
+        let explicit = MqttClientTransport::connect_with_config(config.clone()).await?;
+        let old = own_result(
+            &explicit,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["cli311"],"id":5}"#,
+        )
+        .await?;
+        explicit.close().await?;
+
+        let explicit_ws = WebSocketMqttClientTransport::connect_with_config(config).await?;
+        let old_ws = own_result(
+            &explicit_ws,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["ws311"],"id":6}"#,
+        )
+        .await?;
+        explicit_ws.close().await?;
+
+        let got = [cli_a, cli_b, ws_a, ws_b, old, old_ws];
+        let expect = [
+            serde_json::json!(["cli5-a"]),
+            serde_json::json!(["cli5-b"]),
+            serde_json::json!(["ws5-a"]),
+            serde_json::json!(["ws5-b"]),
+            serde_json::json!(["cli311"]),
+            serde_json::json!(["ws311"]),
+        ];
+        assert_eq!(got, expect);
+        Ok(())
+    }
+
+    async fn own_result(
+        client: &impl RpcClientTransport,
+        document: &'static str,
+    ) -> Result<Value, TransportError> {
+        let got = client
+            .send(Bytes::from_static(document.as_bytes()))
+            .await?
+            .ok_or_else(|| TransportError::new("echo frame rejected"))?;
+        let value: Value = serde_json::from_slice(&got)
+            .map_err(|_| TransportError::new("echo frame rejected"))?;
+        Ok(value["result"].clone())
     }
 }

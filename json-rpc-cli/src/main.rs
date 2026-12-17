@@ -948,12 +948,12 @@ async fn connect_mqtt(
         let mut broker = json_rpc::MqttConfig::for_address(address);
         broker.operation_timeout = process.mqtt_operation_timeout;
         if websocket {
-            let transport = json_rpc::WebSocketMqttClientTransport::connect_with_config(broker)
+            let transport = json_rpc::WebSocketMqttClientTransport::connect_v5_with_config(broker)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await
         } else {
-            let transport = json_rpc::MqttClientTransport::connect_with_config(broker)
+            let transport = json_rpc::MqttClientTransport::connect_v5_with_config(broker)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await

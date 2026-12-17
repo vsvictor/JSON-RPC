@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc-iot/src/mqtt.rs",
-        "74caa44b29591b8be939f6fb88cec558a8f88efa1828f8be9cc70c7b1a1b184a",
+        "b925403c657b84f942c684d5d6ca5fae0971994133e6c5db4cf02b5dfefad5ec",
     ),
     (
         "json-rpc-iot/src/amqp1.rs",
