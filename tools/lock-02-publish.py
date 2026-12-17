@@ -72,7 +72,7 @@ def main():
     workspace = text("Cargo.toml").splitlines()
     package = table(workspace, "[workspace.package]", "Cargo.toml")
     require(package, 'version = "0.1.0"', "Cargo.toml [workspace.package]")
-    require(package, "publish = false", "Cargo.toml [workspace.package]")
+    require(package, "publish = true", "Cargo.toml [workspace.package]")
 
     names = members(workspace)
     if len(names) != 20:
@@ -111,7 +111,7 @@ def main():
         "This text has not been submitted to crates.io.",
     )
     print(
-        "lock-02-publish: workspace version 0.1.0, publish false, "
+        "lock-02-publish: workspace version 0.1.0, publish true, "
         "20 members publish.workspace true, fuzz publish false, "
         "tstrans-srt-sys version 0.8.0, license MIT OR Apache-2.0, "
         "NOTICE and docs/crates-publication.md sentences held."
