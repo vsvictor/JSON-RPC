@@ -12,6 +12,8 @@
 //! `0x1A` as bytes `0` or `1`, and a pure session table: Clean Start 0 stores
 //! `session_expiry_secs` and Clean Start 1 forgets the key,
 //! and reads a CONNACK reason code. The linked AMQP client stays 0-9-1.
+//! `connect_v1_with_config` writes header `AMQP` 0 1 0 0.
+//! `connect_with_config` stays 0-9-1. `ws-amqp` stays one `WSU2` frame.
 //! Feature `amqp1` encodes the protocol header and the open, begin, attach,
 //! flow, transfer, disposition, detach, end, and close frames, and one data
 //! section after the transfer list: constructor `0x75`, a uint32 length, and
@@ -89,3 +91,7 @@ pub const MQTT_NOT_LINKED: &str =
 /// `connect` text when this crate is built without feature `amqp`.
 pub const AMQP_NOT_LINKED: &str =
     "lapin is not linked; json-rpc-iot was built without feature amqp";
+
+/// `connect_v1` text when this crate is built without feature `amqp1`.
+pub const AMQP1_NOT_LINKED: &str =
+    "json-rpc-iot was built without feature amqp1";

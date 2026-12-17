@@ -11,6 +11,7 @@ srt = ["json-rpc-datagram/srt", "json-rpc-websockets/srt", "json-rpc-runtime/srt
 srt-bonding = ["srt", "json-rpc-datagram/srt-bonding"]
 mqtt = ["json-rpc-iot/mqtt", "json-rpc-runtime/mqtt", "dep:rumqttc"]
 amqp = ["json-rpc-iot/amqp", "json-rpc-runtime/amqp", "dep:lapin", "dep:futures-util"]
+amqp1 = ["json-rpc-iot/amqp1"]
 default = ["full"]
 full = ["mqtt", "amqp", "srt"]
 

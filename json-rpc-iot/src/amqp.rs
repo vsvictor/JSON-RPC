@@ -1,4 +1,6 @@
 //! AMQP 0-9-1 client. The body is the document or one `WSU2` frame.
+//! `connect_v1_with_config` writes header `AMQP` 0 1 0 0.
+//! `connect_with_config` stays 0-9-1.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -67,13 +69,22 @@ impl std::fmt::Debug for AmqpConfig {
 }
 
 /// AMQP 0-9-1 JSON-RPC client.
+///
+/// [`Self::connect`] and [`Self::connect_with_config`] speak AMQP 0-9-1.
+/// [`Self::connect_v1`] and [`Self::connect_v1_with_config`] write header
+/// `AMQP` 0 1 0 0.
 pub struct AmqpClientTransport {
     config: AmqpConfig,
     #[cfg(feature = "amqp")]
     engine: Option<Arc<Engine>>,
+    #[cfg(feature = "amqp1")]
+    amqp1: Option<crate::amqp1::Link>,
 }
 
 /// One `WSU2` frame as the AMQP body.
+///
+/// [`Self::connect_v1_with_config`] writes header `AMQP` 0 1 0 0.
+/// [`Self::connect_with_config`] stays AMQP 0-9-1.
 pub struct WebSocketAmqpClientTransport {
     inner: AmqpClientTransport,
 }
@@ -104,6 +115,48 @@ impl AmqpClientTransport {
         Self::connect_kind(config, false).await
     }
 
+    /// Connect at AMQP 1.0 and write header `AMQP` 0 1 0 0.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] when feature `amqp1` is off
+    /// ([`crate::AMQP1_NOT_LINKED`]), or the same URL and timeout failures as
+    /// [`Self::connect_with_config`]. [`Self::connect_with_config`] stays
+    /// AMQP 0-9-1.
+    pub async fn connect_v1(address: SocketAddr) -> Result<Self, TransportError> {
+        Self::connect_v1_with_config(AmqpConfig::for_address(address)).await
+    }
+
+    /// Connect at AMQP 1.0 with an explicit [`AmqpConfig`].
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as [`Self::connect_v1`].
+    /// The protocol header is `AMQP` 0 1 0 0. [`Self::connect_with_config`]
+    /// stays AMQP 0-9-1.
+    pub async fn connect_v1_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
+        Self::connect_v1_kind(config, false).await
+    }
+
+    async fn connect_v1_kind(config: AmqpConfig, websocket: bool) -> Result<Self, TransportError> {
+        #[cfg(not(feature = "amqp1"))]
+        {
+            let _ = (config, websocket);
+            return Err(TransportError::new(crate::AMQP1_NOT_LINKED));
+        }
+        #[cfg(feature = "amqp1")]
+        {
+            validate(&config)?;
+            let link = crate::amqp1::Link::connect(&config, websocket).await?;
+            Ok(Self {
+                config,
+                #[cfg(feature = "amqp")]
+                engine: None,
+                amqp1: Some(link),
+            })
+        }
+    }
+
     async fn connect_kind(config: AmqpConfig, websocket: bool) -> Result<Self, TransportError> {
         #[cfg(not(feature = "amqp"))]
         {
@@ -118,6 +171,8 @@ impl AmqpClientTransport {
             Ok(Self {
                 config,
                 engine: Some(engine),
+                #[cfg(feature = "amqp1")]
+                amqp1: None,
             })
         }
     }
@@ -149,6 +204,10 @@ impl AmqpClientTransport {
     /// is off, or the connect and consume failures of
     /// [`Self::connect_with_config`].
     pub async fn reconnect(&self) -> Result<(), TransportError> {
+        #[cfg(feature = "amqp1")]
+        if let Some(link) = &self.amqp1 {
+            return link.reconnect().await;
+        }
         #[cfg(not(feature = "amqp"))]
         {
             let _ = self;
@@ -168,6 +227,10 @@ impl AmqpClientTransport {
     /// is off, or when metadata `close` exceeds the operation timeout. A
     /// second close of a finished session returns `Ok(())`.
     pub async fn close(&self) -> Result<(), TransportError> {
+        #[cfg(feature = "amqp1")]
+        if let Some(link) = &self.amqp1 {
+            return link.close().await;
+        }
         #[cfg(not(feature = "amqp"))]
         {
             let _ = self;
@@ -192,6 +255,8 @@ impl AmqpClientTransport {
             config,
             #[cfg(feature = "amqp")]
             engine: None,
+            #[cfg(feature = "amqp1")]
+            amqp1: None,
         }
     }
 }
@@ -216,6 +281,29 @@ impl WebSocketAmqpClientTransport {
     pub async fn connect_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
         Ok(Self {
             inner: AmqpClientTransport::connect_kind(config, true).await?,
+        })
+    }
+
+    /// Connect a `ws-amqp` client at AMQP 1.0.
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as [`AmqpClientTransport::connect_v1`].
+    /// The body is one `WSU2` frame. The protocol header is `AMQP` 0 1 0 0.
+    pub async fn connect_v1(address: SocketAddr) -> Result<Self, TransportError> {
+        Self::connect_v1_with_config(AmqpConfig::for_address(address)).await
+    }
+
+    /// Connect a `ws-amqp` client at AMQP 1.0 with an explicit [`AmqpConfig`].
+    ///
+    /// # Errors
+    ///
+    /// The same [`TransportError`] values as
+    /// [`AmqpClientTransport::connect_v1_with_config`]. The body is one
+    /// `WSU2` frame. [`Self::connect_with_config`] stays AMQP 0-9-1.
+    pub async fn connect_v1_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
+        Ok(Self {
+            inner: AmqpClientTransport::connect_v1_kind(config, true).await?,
         })
     }
 
@@ -376,6 +464,10 @@ impl AmqpClientTransport {
     }
 
     async fn publish_user(&self, message: Bytes) -> Result<(), TransportError> {
+        #[cfg(feature = "amqp1")]
+        if let Some(link) = &self.amqp1 {
+            return link.write_only(&message).await;
+        }
         #[cfg(not(feature = "amqp"))]
         {
             let _ = (self, message);
@@ -393,6 +485,11 @@ impl AmqpClientTransport {
         cancel: CancellationToken,
         buffer: usize,
     ) -> Result<mpsc::Receiver<Result<Bytes, TransportError>>, TransportError> {
+        #[cfg(feature = "amqp1")]
+        if let Some(link) = &self.amqp1 {
+            let _ = (cancel, buffer);
+            return link.exchange(&message).await;
+        }
         #[cfg(not(feature = "amqp"))]
         {
             let _ = (self, message, cancel, buffer);

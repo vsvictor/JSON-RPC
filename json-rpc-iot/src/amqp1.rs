@@ -1,5 +1,6 @@
 //! AMQP 1.0 frames the caller asked for. The linked client stays 0-9-1.
-//! These functions do not open a socket and do not call lapin.
+//! The encode functions do not open a socket and do not call lapin.
+//! [`Link`] opens one TCP socket and writes header `AMQP` 0 1 0 0.
 
 use json_rpc_transport::TransportError;
 
@@ -1236,6 +1237,283 @@ pub fn encode_amqp1_sasl_mechanisms_pair(
     array.push(right_len);
     array.extend_from_slice(right);
     sasl_frame(0x40, 1, &array)
+}
+
+/// One AMQP 1.0 socket. The protocol header is `AMQP` 0 1 0 0.
+/// Lapin is not called. A `ws-amqp` body is one `WSU2` frame.
+pub(crate) struct Link {
+    websocket: bool,
+    timeout: std::time::Duration,
+    address: std::net::SocketAddr,
+    io: tokio::sync::Mutex<Option<Pipe>>,
+}
+
+struct Pipe {
+    write: tokio::net::tcp::OwnedWriteHalf,
+    read: tokio::net::tcp::OwnedReadHalf,
+    buf: Vec<u8>,
+}
+
+impl Link {
+    pub(crate) async fn connect(
+        config: &crate::AmqpConfig,
+        websocket: bool,
+    ) -> Result<Self, TransportError> {
+        let address = socket_of(&config.broker_url)?;
+        let timeout = config.operation_timeout;
+        let pipe = crate::limit::bounded(timeout, open_pipe(address)).await?;
+        Ok(Self {
+            websocket,
+            timeout,
+            address,
+            io: tokio::sync::Mutex::new(Some(pipe)),
+        })
+    }
+
+    pub(crate) async fn exchange(
+        &self,
+        message: &[u8],
+    ) -> Result<
+        tokio::sync::mpsc::Receiver<Result<bytes::Bytes, TransportError>>,
+        TransportError,
+    > {
+        let document = self.round_trip(message).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(document))
+            .await
+            .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+        Ok(rx)
+    }
+
+    pub(crate) async fn write_only(&self, message: &[u8]) -> Result<(), TransportError> {
+        let body = crate::wire::prepare_body(message, self.websocket)?;
+        let frame = encode_amqp1_transfer_data(0, 0, &body)?;
+        let timeout = self.timeout;
+        let mut guard = self.io.lock().await;
+        let pipe = guard
+            .as_mut()
+            .ok_or_else(|| TransportError::new("broker connection lost"))?;
+        crate::limit::bounded(timeout, write_frame(pipe, &frame)).await
+    }
+
+    pub(crate) async fn reconnect(&self) -> Result<(), TransportError> {
+        let pipe = crate::limit::bounded(self.timeout, open_pipe(self.address)).await?;
+        *self.io.lock().await = Some(pipe);
+        Ok(())
+    }
+
+    pub(crate) async fn close(&self) -> Result<(), TransportError> {
+        use tokio::io::AsyncWriteExt;
+        let frame = encode_amqp1_close(0)?;
+        let mut guard = self.io.lock().await;
+        if let Some(pipe) = guard.as_mut() {
+            let _ = pipe.write.write_all(&frame).await;
+        }
+        *guard = None;
+        Ok(())
+    }
+
+    async fn round_trip(&self, message: &[u8]) -> Result<bytes::Bytes, TransportError> {
+        let body = crate::wire::prepare_body(message, self.websocket)?;
+        let frame = encode_amqp1_transfer_data(0, 0, &body)?;
+        let timeout = self.timeout;
+        let websocket = self.websocket;
+        let mut guard = self.io.lock().await;
+        let pipe = guard
+            .as_mut()
+            .ok_or_else(|| TransportError::new("broker connection lost"))?;
+        crate::limit::bounded(timeout, async move {
+            write_frame(pipe, &frame).await?;
+            loop {
+                let got = read_frame(pipe).await?;
+                if performative_code(&got) != Some(0x14) {
+                    continue;
+                }
+                let Some(payload) = data_section(&got) else {
+                    return Err(TransportError::new("AMQP transfer is rejected"));
+                };
+                if payload == body.as_ref() {
+                    return Err(TransportError::new("AMQP transfer is rejected"));
+                }
+                return application(payload, websocket);
+            }
+        })
+        .await
+    }
+}
+
+fn socket_of(url: &str) -> Result<std::net::SocketAddr, TransportError> {
+    let Some(rest) = url.strip_prefix("amqp://") else {
+        return Err(TransportError::new("AMQP broker connection failed"));
+    };
+    let hostport = rest.split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    hostport
+        .parse()
+        .map_err(|_| TransportError::new("AMQP broker connection failed"))
+}
+
+async fn open_pipe(address: std::net::SocketAddr) -> Result<Pipe, TransportError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = tokio::net::TcpStream::connect(address)
+        .await
+        .map_err(|_| TransportError::new("AMQP broker connection failed"))?;
+    let (read, mut write) = socket.into_split();
+    let header = encode_amqp1_header();
+    write
+        .write_all(&header)
+        .await
+        .map_err(|_| TransportError::new("AMQP broker connection failed"))?;
+    write
+        .flush()
+        .await
+        .map_err(|_| TransportError::new("AMQP broker connection failed"))?;
+    let mut pipe = Pipe {
+        write,
+        read,
+        buf: Vec::new(),
+    };
+    let mut seen = [0_u8; 8];
+    pipe.read
+        .read_exact(&mut seen)
+        .await
+        .map_err(|_| TransportError::new("AMQP header is rejected"))?;
+    if seen != header {
+        return Err(TransportError::new("AMQP header is rejected"));
+    }
+    write_expect(
+        &mut pipe,
+        &encode_amqp1_open("rpc")?,
+        0x10,
+        "AMQP open failed",
+    )
+    .await?;
+    write_expect(
+        &mut pipe,
+        &encode_amqp1_begin(0, 1, 1)?,
+        0x11,
+        "AMQP begin failed",
+    )
+    .await?;
+    write_frame(
+        &mut pipe,
+        &encode_amqp1_attach(0, "out", 0, Amqp1Role::Sender)?,
+    )
+    .await
+    .map_err(|_| TransportError::new("AMQP attach failed"))?;
+    write_frame(
+        &mut pipe,
+        &encode_amqp1_attach(0, "in", 1, Amqp1Role::Receiver)?,
+    )
+    .await
+    .map_err(|_| TransportError::new("AMQP attach failed"))?;
+    for _ in 0..2 {
+        let frame = read_frame(&mut pipe)
+            .await
+            .map_err(|_| TransportError::new("AMQP attach failed"))?;
+        if performative_code(&frame) != Some(0x12) {
+            return Err(TransportError::new("AMQP attach failed"));
+        }
+    }
+    write_frame(&mut pipe, &encode_amqp1_flow(0, 1, 1)?)
+        .await
+        .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+    Ok(pipe)
+}
+
+async fn write_expect(
+    pipe: &mut Pipe,
+    frame: &[u8],
+    code: u8,
+    failure: &'static str,
+) -> Result<(), TransportError> {
+    write_frame(pipe, frame)
+        .await
+        .map_err(|_| TransportError::new(failure))?;
+    let got = read_frame(pipe)
+        .await
+        .map_err(|_| TransportError::new(failure))?;
+    if performative_code(&got) != Some(code) {
+        return Err(TransportError::new(failure));
+    }
+    Ok(())
+}
+
+async fn write_frame(pipe: &mut Pipe, frame: &[u8]) -> Result<(), TransportError> {
+    use tokio::io::AsyncWriteExt;
+    pipe.write
+        .write_all(frame)
+        .await
+        .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+    pipe.write
+        .flush()
+        .await
+        .map_err(|_| TransportError::new("AMQP transfer failed"))
+}
+
+async fn read_frame(pipe: &mut Pipe) -> Result<Vec<u8>, TransportError> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0_u8; 2048];
+    loop {
+        if pipe.buf.len() >= 4 {
+            let size = u32::from_be_bytes([pipe.buf[0], pipe.buf[1], pipe.buf[2], pipe.buf[3]]) as usize;
+            if !(8..=1_048_576).contains(&size) {
+                return Err(TransportError::new("AMQP transfer is rejected"));
+            }
+            if pipe.buf.len() >= size {
+                return Ok(pipe.buf.drain(..size).collect());
+            }
+        }
+        let read_n = pipe
+            .read
+            .read(&mut chunk)
+            .await
+            .map_err(|_| TransportError::new("AMQP transfer failed"))?;
+        if read_n == 0 {
+            return Err(TransportError::new("AMQP transfer failed"));
+        }
+        pipe.buf.extend_from_slice(&chunk[..read_n]);
+    }
+}
+
+fn performative_code(frame: &[u8]) -> Option<u8> {
+    let doff = usize::from(*frame.get(4)?).checked_mul(4)?;
+    if frame.get(doff) != Some(&0x00) || frame.get(doff + 1) != Some(&0x53) {
+        return None;
+    }
+    frame.get(doff + 2).copied()
+}
+
+fn data_section(frame: &[u8]) -> Option<&[u8]> {
+    if performative_code(frame) != Some(0x14) {
+        return None;
+    }
+    let doff = usize::from(*frame.get(4)?) * 4;
+    let at = doff + 3;
+    let end = match *frame.get(at)? {
+        0xc0 => {
+            let size = usize::from(*frame.get(at + 1)?);
+            at + 2 + size
+        }
+        0xd0 => {
+            let size = u32::from_be_bytes(frame.get(at + 1..at + 5)?.try_into().ok()?) as usize;
+            at + 5 + size
+        }
+        _ => return None,
+    };
+    if frame.get(end) != Some(&0x75) {
+        return None;
+    }
+    let len = u32::from_be_bytes(frame.get(end + 1..end + 5)?.try_into().ok()?) as usize;
+    frame.get(end + 5..end + 5 + len)
+}
+
+fn application(payload: &[u8], websocket: bool) -> Result<bytes::Bytes, TransportError> {
+    match crate::wire::application_body(payload, websocket) {
+        crate::wire::AppBody::Bytes(bytes) => Ok(bytes),
+        crate::wire::AppBody::Drop => Err(TransportError::new("AMQP transfer is rejected")),
+        _ => Err(TransportError::new("AMQP transfer failed")),
+    }
 }
 
 #[cfg(test)]
@@ -2482,6 +2760,12 @@ mod tests {
         stop: json_rpc_transport::CancellationToken,
         task: tokio::task::JoinHandle<()>,
         addr: std::net::SocketAddr,
+        hub: std::sync::Arc<Hub>,
+    }
+
+    struct Hub {
+        headers: std::sync::Mutex<Vec<[u8; 8]>>,
+        frames: std::sync::Mutex<Vec<bool>>,
     }
 
     impl StepBroker {
@@ -2490,20 +2774,58 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let stop = json_rpc_transport::CancellationToken::new();
             let cancel = stop.clone();
+            let hub = std::sync::Arc::new(Hub {
+                headers: std::sync::Mutex::new(Vec::new()),
+                frames: std::sync::Mutex::new(Vec::new()),
+            });
+            let accept_hub = std::sync::Arc::clone(&hub);
             let task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         accepted = listener.accept() => {
                             let Ok((socket, _)) = accepted else { break };
+                            let hub = std::sync::Arc::clone(&accept_hub);
                             tokio::spawn(async move {
-                                serve_conn(socket).await;
+                                serve_conn(socket, hub).await;
                             });
                         }
                     }
                 }
             });
-            Self { stop, task, addr }
+            Self { stop, task, addr, hub }
+        }
+
+        fn headers(&self) -> Vec<[u8; 8]> {
+            self.hub
+                .headers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn frames(&self) -> Vec<bool> {
+            self.hub
+                .frames
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+    }
+
+    impl Hub {
+        fn note_header(&self, header: [u8; 8]) {
+            self.headers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(header);
+        }
+
+        fn note_frame(&self, framed: bool) {
+            self.frames
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(framed);
         }
     }
 
@@ -2514,7 +2836,7 @@ mod tests {
         }
     }
 
-    async fn serve_conn(socket: tokio::net::TcpStream) {
+    async fn serve_conn(socket: tokio::net::TcpStream, hub: std::sync::Arc<Hub>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut read, mut write) = socket.into_split();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
@@ -2528,9 +2850,11 @@ mod tests {
         let mut header = [0_u8; 8];
         if read.read_exact(&mut header).await.is_ok() {
             if header == encode_amqp1_header() {
-                let _ = serve_amqp1(&mut read, &tx).await;
+                hub.note_header(header);
+                let _ = serve_amqp1(&mut read, &tx, &hub).await;
             } else if header == *b"AMQP\x00\x00\x09\x01" {
-                let _ = serve_091(&mut read, &tx).await;
+                hub.note_header(header);
+                let _ = serve_091(&mut read, &tx, &hub).await;
             }
         }
         drop(tx);
@@ -2544,6 +2868,7 @@ mod tests {
     async fn serve_amqp1(
         read: &mut tokio::net::tcp::OwnedReadHalf,
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
     ) -> Result<(), ()> {
         send_frame(tx, encode_amqp1_header().to_vec()).await?;
         let mut buf = Vec::new();
@@ -2594,9 +2919,10 @@ mod tests {
                     let Some(body) = transfer_body(&frame) else {
                         continue;
                     };
-                    let Some(reply) = echo_document(body) else {
+                    let Some((reply, framed)) = echoed(body) else {
                         continue;
                     };
+                    hub.note_frame(framed);
                     let Ok(frame) = encode_amqp1_transfer_data(channel, outbound, &reply) else {
                         return Err(());
                     };
@@ -2730,6 +3056,24 @@ mod tests {
         }
     }
 
+    fn echoed(body: &[u8]) -> Option<(Vec<u8>, bool)> {
+        let (document, framed) = if body.starts_with(b"WSU2") {
+            match crate::wsu2::decode_frame(body) {
+                Ok(crate::wsu2::Frame::Document(document)) => (document, true),
+                _ => return None,
+            }
+        } else {
+            (body.to_vec(), false)
+        };
+        let reply = echo_document(&document)?;
+        let bytes = if framed {
+            crate::wsu2::encode_document(&reply).ok()?
+        } else {
+            reply
+        };
+        Some((bytes, framed))
+    }
+
     fn echo_document(body: &[u8]) -> Option<Vec<u8>> {
         let value: serde_json::Value = serde_json::from_slice(body).ok()?;
         if value.get("method").and_then(serde_json::Value::as_str) != Some("echo") {
@@ -2794,6 +3138,7 @@ mod tests {
     async fn serve_091(
         read: &mut tokio::net::tcp::OwnedReadHalf,
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
     ) -> Result<(), ()> {
         send_frame(tx, connection_start()).await?;
         let mut buf = Vec::new();
@@ -2807,7 +3152,7 @@ mod tests {
         };
         loop {
             while let Some(frame) = take_091(&mut buf)? {
-                if dispatch_091(&mut peer, frame, tx).await? {
+                if dispatch_091(&mut peer, frame, tx, hub).await? {
                     return Ok(());
                 }
             }
@@ -2857,15 +3202,16 @@ mod tests {
         peer: &mut Peer091,
         frame: Frame091,
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
     ) -> Result<bool, ()> {
         if frame.kind == 8 {
             return Ok(false);
         }
         if frame.kind == 2 {
-            return header_091(peer, frame.channel, &frame.payload, tx).await;
+            return header_091(peer, frame.channel, &frame.payload, tx, hub).await;
         }
         if frame.kind == 3 {
-            return body_091(peer, &frame.payload, tx).await;
+            return body_091(peer, &frame.payload, tx, hub).await;
         }
         if frame.kind != 1 || peer.pending.is_some() {
             return Ok(false);
@@ -2932,6 +3278,7 @@ mod tests {
         channel: u16,
         payload: &[u8],
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
     ) -> Result<bool, ()> {
         if !matches!(peer.pending, Some(Pending091::Header)) {
             return Ok(false);
@@ -2941,7 +3288,7 @@ mod tests {
         };
         if header.body_size == 0 {
             peer.pending = None;
-            finish_publish(peer, channel, &header.correlation, &header.reply_to, &[], tx).await?;
+            finish_publish(peer, channel, &header.correlation, &header.reply_to, &[], tx, hub).await?;
             return Ok(false);
         }
         if header.body_size > 1_048_576 {
@@ -2961,6 +3308,7 @@ mod tests {
         peer: &mut Peer091,
         payload: &[u8],
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
     ) -> Result<bool, ()> {
         let finished = {
             let Some(Pending091::Body {
@@ -2991,7 +3339,7 @@ mod tests {
             return Ok(false);
         };
         peer.pending = None;
-        finish_publish(peer, channel, &correlation, &reply_to, &body, tx).await?;
+        finish_publish(peer, channel, &correlation, &reply_to, &body, tx, hub).await?;
         Ok(false)
     }
 
@@ -3002,11 +3350,13 @@ mod tests {
         reply_to: &str,
         body: &[u8],
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        hub: &Hub,
     ) -> Result<(), ()> {
         peer.publish_tag = peer.publish_tag.saturating_add(1);
         let publish_tag = peer.publish_tag;
         let mut blob = Vec::new();
-        if let Some(reply) = echo_document(body) {
+        if let Some((reply, framed)) = echoed(body) {
+            hub.note_frame(framed);
             let consumer = peer
                 .consumers
                 .iter()
@@ -3338,5 +3688,97 @@ mod tests {
             };
             return Ok(result);
         }
+    }
+
+    #[tokio::test]
+    async fn typical_amqp_and_ws_amqp_return_own_payloads_at_amqp1() {
+        let broker = StepBroker::start().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            typical_amqp1(broker.addr),
+        )
+        .await;
+        assert!(outcome.is_ok(), "typical amqp1 echo timed out");
+        outcome.unwrap().unwrap();
+        let amqp1 = encode_amqp1_header();
+        let amqp091 = *b"AMQP\x00\x00\x09\x01";
+        assert_eq!(broker.headers(), vec![amqp1, amqp1, amqp091, amqp091]);
+        assert_eq!(
+            broker.frames(),
+            vec![false, false, true, true, false, true]
+        );
+    }
+
+    async fn typical_amqp1(addr: std::net::SocketAddr) -> Result<(), TransportError> {
+        let mut config = crate::AmqpConfig::for_address(addr);
+        config.operation_timeout = std::time::Duration::from_secs(3);
+        let plain = crate::AmqpClientTransport::connect_v1_with_config(config.clone()).await?;
+        let cli_a = own_result(
+            &plain,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["cli1-a"],"id":1}"#,
+        )
+        .await?;
+        let cli_b = own_result(
+            &plain,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["cli1-b"],"id":2}"#,
+        )
+        .await?;
+        plain.close().await?;
+
+        let socket =
+            crate::WebSocketAmqpClientTransport::connect_v1_with_config(config.clone()).await?;
+        let ws_a = own_result(
+            &socket,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["ws1-a"],"id":3}"#,
+        )
+        .await?;
+        let ws_b = own_result(
+            &socket,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["ws1-b"],"id":4}"#,
+        )
+        .await?;
+        socket.close().await?;
+
+        let explicit = crate::AmqpClientTransport::connect_with_config(config.clone()).await?;
+        let old = own_result(
+            &explicit,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["cli091"],"id":5}"#,
+        )
+        .await?;
+        explicit.close().await?;
+
+        let explicit_ws =
+            crate::WebSocketAmqpClientTransport::connect_with_config(config).await?;
+        let old_ws = own_result(
+            &explicit_ws,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["ws091"],"id":6}"#,
+        )
+        .await?;
+        explicit_ws.close().await?;
+
+        let got = [cli_a, cli_b, ws_a, ws_b, old, old_ws];
+        let expect = [
+            serde_json::json!(["cli1-a"]),
+            serde_json::json!(["cli1-b"]),
+            serde_json::json!(["ws1-a"]),
+            serde_json::json!(["ws1-b"]),
+            serde_json::json!(["cli091"]),
+            serde_json::json!(["ws091"]),
+        ];
+        assert_eq!(got, expect);
+        Ok(())
+    }
+
+    async fn own_result(
+        client: &impl json_rpc_transport::RpcClientTransport,
+        document: &'static str,
+    ) -> Result<serde_json::Value, TransportError> {
+        let got = client
+            .send(bytes::Bytes::from_static(document.as_bytes()))
+            .await?
+            .ok_or_else(|| TransportError::new("echo frame rejected"))?;
+        let value: serde_json::Value = serde_json::from_slice(&got)
+            .map_err(|_| TransportError::new("echo frame rejected"))?;
+        Ok(value["result"].clone())
     }
 }

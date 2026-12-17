@@ -8,7 +8,7 @@ description = "Command-line client."
 
 [features]
 mqtt = ["json-rpc/mqtt"]
-amqp = ["json-rpc/amqp"]
+amqp = ["json-rpc/amqp", "json-rpc/amqp1"]
 srt = ["json-rpc/srt"]
 default = ["full"]
 full = ["mqtt", "amqp", "srt"]

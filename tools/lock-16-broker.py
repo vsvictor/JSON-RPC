@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = (
     (
         "json-rpc/Cargo.toml",
-        "ce7c490e0d5764e2206d8bfb5a2708eee6a6fa54d9682aeac6d2d065bdb9ef2c",
+        "b3b8488c23f730141a682cc911f013525d44c1661e3c6b5cbc4073a32b30dedf",
     ),
     (
         "json-rpc-runtime/Cargo.toml",
@@ -17,7 +17,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-cli/Cargo.toml",
-        "5efd92150f1e71f22b4b65f8fef09b4a7be4bd3ce1bc625b27bf6cd08749b042",
+        "f576514749fe96f15062f8f3fb7a4b3b4116b0738d1ff7c2ed702431ea8fb79c",
     ),
     (
         "json-rpc-ffi/Cargo.toml",
@@ -37,7 +37,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-cli/src/main.rs",
-        "35d79d634fabb650525dc057183f43ec3e34f101909031df3da7584aa6d546bf",
+        "d294a6150b42d835cd8ee844283106e224b8c26c29c431915541be1d814e50bc",
     ),
     (
         "json-rpc-backend/src/builder.rs",
@@ -49,7 +49,7 @@ EXPECTED = (
     ),
     (
         "json-rpc-iot/src/lib.rs",
-        "86c85bd5e77690fdf002626995d6959ae29861586b78341de6cf317253cca8aa",
+        "9181b12815b3434d10fa1f75544c5e653d2d6399fef9ded028fba9d51fed3efc",
     ),
     (
         "json-rpc-iot/tests/brokers/compose.yaml",

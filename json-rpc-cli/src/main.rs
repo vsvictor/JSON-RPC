@@ -979,12 +979,12 @@ async fn connect_amqp(
         let mut broker = json_rpc::AmqpConfig::for_address(address);
         broker.operation_timeout = process.amqp_operation_timeout;
         if websocket {
-            let transport = json_rpc::WebSocketAmqpClientTransport::connect_with_config(broker)
+            let transport = json_rpc::WebSocketAmqpClientTransport::connect_v1_with_config(broker)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await
         } else {
-            let transport = json_rpc::AmqpClientTransport::connect_with_config(broker)
+            let transport = json_rpc::AmqpClientTransport::connect_v1_with_config(broker)
                 .await
                 .map_err(show)?;
             observe(transport, method, params, config).await
