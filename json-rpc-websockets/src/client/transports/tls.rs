@@ -4,6 +4,10 @@
 //! This type does not install a process-wide crypto provider. The TCP socket
 //! is already connected, so the URL host is the server name and the dialed
 //! address can differ.
+//!
+//! TLS finishes before the WebSocket handshake. One combined
+//! `client_async_tls_with_config` future overflows the 512 KiB GCD thread
+//! that drives the iOS client, and the kernel reports signal 10.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -15,7 +19,7 @@ use json_rpc_transport::{
 };
 use tokio::net::TcpStream;
 
-use crate::rfc6455::{self, attach_tungstenite};
+use crate::rfc6455::{self, WsByteRead, WsByteWrite, attach_tungstenite};
 
 /// One `ws-tls` connection.
 pub struct WsTlsClientTransport {
@@ -36,21 +40,35 @@ impl WsTlsClientTransport {
         server_name: &str,
         config: Arc<rustls::ClientConfig>,
     ) -> Result<Self, TransportError> {
-        let stream = TcpStream::connect(address).await.map_err(rfc6455::failed)?;
-        let connector = tokio_tungstenite::Connector::Rustls(config);
-        let (socket, _response) = tokio_tungstenite::client_async_tls_with_config(
-            tls_request_url(server_name, address.port()),
-            stream,
-            Some(rfc6455::ws_config()),
-            Some(connector),
-        )
-        .await
-        .map_err(rfc6455::failed)?;
-        let (read, write) = attach_tungstenite(socket);
+        let server_name = server_name.to_owned();
+        let (read, write) = open_socket(address, server_name, config).await?;
         Ok(Self {
             inner: FramedClient::spawn(read, write, LineCodec),
         })
     }
+}
+
+async fn open_socket(
+    address: SocketAddr,
+    server_name: String,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<(WsByteRead, WsByteWrite), TransportError> {
+    let stream = TcpStream::connect(address).await.map_err(rfc6455::failed)?;
+    let name = rustls::pki_types::ServerName::try_from(server_name.as_str())
+        .map_err(rfc6455::failed)?
+        .to_owned();
+    let stream = tokio_rustls::TlsConnector::from(config)
+        .connect(name, stream)
+        .await
+        .map_err(rfc6455::failed)?;
+    let (socket, _response) = tokio_tungstenite::client_async_with_config(
+        tls_request_url(&server_name, address.port()),
+        stream,
+        Some(rfc6455::ws_config()),
+    )
+    .await
+    .map_err(rfc6455::failed)?;
+    Ok(attach_tungstenite(socket))
 }
 
 impl RpcClientTransport for WsTlsClientTransport {

@@ -136,3 +136,46 @@ async fn ws_http1_and_ws_tls_carry_a_stream_on_one_connection() {
     .await
     .expect("stream frames");
 }
+
+/// iOS drives the client on a 512 KiB GCD thread. The debug handshake used
+/// to overflow it and the kernel reported signal 10.
+#[test]
+fn ws_tls_echo_fits_a_half_megabyte_stack() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("ws-tls-half".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let value = runtime.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (acceptor, config) = wss_config();
+                let running = serve_ws_tls(listener, Arc::new(stream_server()), acceptor).unwrap();
+                let transport = WsTlsClientTransport::connect(address, "localhost", config)
+                    .await
+                    .unwrap();
+                let client = RpcClient::new_with_config(
+                    transport,
+                    RpcClientConfig {
+                        dialect: offer_stream(),
+                        ..RpcClientConfig::default()
+                    },
+                )
+                .unwrap();
+                let value = client
+                    .request_value("echo", Some(json!(["qa-a"])))
+                    .await
+                    .unwrap();
+                running.shutdown().await;
+                value
+            });
+            sender.send(value).expect("send");
+        })
+        .expect("thread");
+    thread.join().expect("join");
+    assert_eq!(receiver.recv().expect("value"), json!(["qa-a"]));
+}

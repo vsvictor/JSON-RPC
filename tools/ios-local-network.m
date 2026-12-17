@@ -3,6 +3,7 @@
 #import <Network/Network.h>
 #import <UIKit/UIKit.h>
 
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -103,6 +104,39 @@ static void trigger_local_network(void) {
     note([NSString stringWithFormat:@"nw trigger %s", address]);
 }
 
+static void run_client(void);
+
+static void *client_thread(void *context) {
+    (void)context;
+    run_client();
+    return NULL;
+}
+
+// The current-thread runtime polls on this thread. A GCD pool thread is
+// 512 KiB. The debug `ws-tls` handshake overflows that and iOS reports
+// signal 10. Eight mebibytes leaves room for the rustls call stack.
+static void start_client_thread(void) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        note(@"client thread attributes were not created");
+        exit(1);
+    }
+    if (pthread_attr_setstacksize(&attr, 8 * 1024 * 1024) != 0) {
+        note(@"client thread stack was not accepted");
+        pthread_attr_destroy(&attr);
+        exit(1);
+    }
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    pthread_t thread;
+    int created = pthread_create(&thread, &attr, client_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (created != 0) {
+        note(@"client thread was not started");
+        exit(1);
+    }
+    pthread_detach(thread);
+}
+
 static void run_client(void) {
     note(@"scene ready");
     int status = 1;
@@ -159,9 +193,7 @@ static void run_client(void) {
     }
     dispatch_once(&g_once, ^{
       dispatch_async(dispatch_get_main_queue(), ^{
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          run_client();
-        });
+        start_client_thread();
       });
     });
 }
