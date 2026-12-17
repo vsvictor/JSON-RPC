@@ -17,7 +17,10 @@ use json_rpc_tcp::{
     SctpAddressMode, SctpAuthKey, SctpExtension, SctpListener, SctpManyDelivery, SctpProfile,
     SctpReliability, SctpSocketReport, SctpSocketStyle, sctp_unavailable,
 };
-use json_rpc_websockets::{SctpClientTransport, WsSctpClientTransport, serve_sctp, serve_ws_sctp};
+use json_rpc_websockets::{
+    SctpClientTransport, WsSctpClientTransport, serve_sctp, serve_sctp_udp, serve_ws_sctp,
+    serve_ws_sctp_udp,
+};
 use serde_json::{Value, json};
 
 fn offer_stream() -> DialectPreference {
@@ -322,6 +325,52 @@ async fn prefer_and_require(address: SocketAddr) {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn kernel_client_reaches_a_userspace_listener() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let server = Arc::new(stream_server());
+        let running = serve_sctp_udp(loopback(), Arc::clone(&server))
+            .await
+            .expect("udp sctp");
+        let address = running.local_addr();
+        for payload in ["peer-a", "peer-b"] {
+            let transport = SctpClientTransport::connect(address).await.expect("sctp");
+            let client = client_on(transport);
+            assert_eq!(
+                client
+                    .request_value("echo", Some(json!([payload])))
+                    .await
+                    .expect("echo"),
+                json!([payload])
+            );
+            drop(client);
+        }
+        running.shutdown().await;
+
+        let running = serve_ws_sctp_udp(loopback(), server)
+            .await
+            .expect("udp ws-sctp");
+        let address = running.local_addr();
+        for payload in ["ws-a", "ws-b"] {
+            let transport = WsSctpClientTransport::connect(address)
+                .await
+                .expect("ws-sctp");
+            let client = client_on(transport);
+            assert_eq!(
+                client
+                    .request_value("echo", Some(json!([payload])))
+                    .await
+                    .expect("echo"),
+                json!([payload])
+            );
+            drop(client);
+        }
+        running.shutdown().await;
+    })
+    .await
+    .expect("userspace listener");
 }
 
 #[tokio::test]
