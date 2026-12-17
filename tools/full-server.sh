@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Steady launch of the full process. One process reads MQTT and AMQP.
 #
-# JSON_RPC_MQTT_URL and JSON_RPC_AMQP_URL must already be set. A missing
-# value, an empty value, and a whitespace-only value do not become an address
-# and do not start the process. The values are not printed.
+# JSON_RPC_MQTT_URL, JSON_RPC_AMQP_URL and JSON_RPC_BIND must already be set.
+# A missing value, an empty value, and a whitespace-only value do not become
+# an address and do not start the process. The values are not printed.
+# The script does not choose a bind address.
 #
 # Two full processes must not be given the same AMQP URL. They would both
 # consume json-rpc.requests. The MQTT topic stays json-rpc/requests.
@@ -34,6 +35,7 @@ require_set() {
 require_set JSON_RPC_MQTT_URL
 require_set JSON_RPC_AMQP_URL
 require_set JSON_RPC_SRT_PASSPHRASE
+require_set JSON_RPC_BIND
 
 BIN="${JSON_RPC_BIN:-${ROOT}/target/debug/json-rpc-cli}"
 if [[ ! -x "$BIN" ]]; then
