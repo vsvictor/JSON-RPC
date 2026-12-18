@@ -1,6 +1,7 @@
 //! AMQP 0-9-1 client. The body is the document or one `WSU2` frame.
 //! `connect_v1_with_config` writes header `AMQP` 0 1 0 0.
 //! A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 continues on this 0-9-1 client.
+//! A read that ends before eight bytes continues on this 0-9-1 client.
 //! `connect_with_config` stays 0-9-1.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -74,6 +75,7 @@ impl std::fmt::Debug for AmqpConfig {
 /// [`Self::connect`] and [`Self::connect_with_config`] speak AMQP 0-9-1.
 /// [`Self::connect_v1`] and [`Self::connect_v1_with_config`] write header
 /// `AMQP` 0 1 0 0. A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 continues as 0-9-1.
+/// A read that ends before eight bytes continues as 0-9-1.
 pub struct AmqpClientTransport {
     config: AmqpConfig,
     #[cfg(feature = "amqp")]
@@ -86,6 +88,7 @@ pub struct AmqpClientTransport {
 ///
 /// [`Self::connect_v1_with_config`] writes header `AMQP` 0 1 0 0.
 /// A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 continues as 0-9-1.
+/// A read that ends before eight bytes continues as 0-9-1.
 /// [`Self::connect_with_config`] stays AMQP 0-9-1.
 pub struct WebSocketAmqpClientTransport {
     inner: AmqpClientTransport,
@@ -125,6 +128,7 @@ impl AmqpClientTransport {
     /// ([`crate::AMQP1_NOT_LINKED`]), or the same URL and timeout failures as
     /// [`Self::connect_with_config`]. The first header is `AMQP` 0 1 0 0.
     /// A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 continues as 0-9-1.
+    /// A read that ends before eight bytes continues as 0-9-1.
     /// [`Self::connect_with_config`] stays AMQP 0-9-1.
     pub async fn connect_v1(address: SocketAddr) -> Result<Self, TransportError> {
         Self::connect_v1_with_config(AmqpConfig::for_address(address)).await
@@ -137,6 +141,7 @@ impl AmqpClientTransport {
     /// The same [`TransportError`] values as [`Self::connect_v1`].
     /// The first protocol header is `AMQP` 0 1 0 0. A peer header
     /// `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 continues as [`Self::connect_with_config`].
+    /// A read that ends before eight bytes continues the same way.
     /// [`Self::connect_with_config`] stays AMQP 0-9-1.
     pub async fn connect_v1_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
         Self::connect_v1_kind(config, false).await
@@ -300,6 +305,7 @@ impl WebSocketAmqpClientTransport {
     /// The same [`TransportError`] values as [`AmqpClientTransport::connect_v1`].
     /// The body is one `WSU2` frame. The first protocol header is `AMQP` 0 1 0 0.
     /// A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 keeps that one frame on AMQP 0-9-1.
+    /// A read that ends before eight bytes keeps that one frame on AMQP 0-9-1.
     pub async fn connect_v1(address: SocketAddr) -> Result<Self, TransportError> {
         Self::connect_v1_with_config(AmqpConfig::for_address(address)).await
     }
@@ -311,7 +317,8 @@ impl WebSocketAmqpClientTransport {
     /// The same [`TransportError`] values as
     /// [`AmqpClientTransport::connect_v1_with_config`]. The body is one
     /// `WSU2` frame. A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 keeps that one frame on
-    /// AMQP 0-9-1. [`Self::connect_with_config`] stays AMQP 0-9-1.
+    /// AMQP 0-9-1. A read that ends before eight bytes keeps that one frame on AMQP 0-9-1.
+    /// [`Self::connect_with_config`] stays AMQP 0-9-1.
     pub async fn connect_v1_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
         Ok(Self {
             inner: AmqpClientTransport::connect_v1_kind(config, true).await?,

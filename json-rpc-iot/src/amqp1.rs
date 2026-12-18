@@ -1241,6 +1241,8 @@ pub fn encode_amqp1_sasl_mechanisms_pair(
 
 /// One AMQP 1.0 socket. The protocol header is `AMQP` 0 1 0 0.
 /// A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 returns `AMQP protocol is 0-9-1`.
+/// A read that ends before eight bytes returns the same error.
+/// Any other eight bytes stay `AMQP header is rejected`.
 /// Lapin is not called. A `ws-amqp` body is one `WSU2` frame.
 pub(crate) struct Link {
     websocket: bool,
@@ -1378,7 +1380,7 @@ async fn open_pipe(address: std::net::SocketAddr) -> Result<Pipe, TransportError
     pipe.read
         .read_exact(&mut seen)
         .await
-        .map_err(|_| TransportError::new("AMQP header is rejected"))?;
+        .map_err(|_| TransportError::new("AMQP protocol is 0-9-1"))?;
     if seen == *b"AMQP\x00\x00\x09\x01" || seen == encode_amqp1_sasl_header() {
         return Err(TransportError::new("AMQP protocol is 0-9-1"));
     }
@@ -2759,7 +2761,7 @@ mod tests {
 
     /// Listener of this step. It accepts [`encode_amqp1_header`] and a 0-9-1
     /// client. [`crate::serve_amqp`] stays a 0-9-1 client of an external broker.
-    /// The SASL response is not read.
+    /// The SASL response is not read. A short reply closes before eight bytes.
     struct StepBroker {
         stop: json_rpc_transport::CancellationToken,
         task: tokio::task::JoinHandle<()>,
@@ -2772,6 +2774,7 @@ mod tests {
         Repeat,
         Downgrade,
         Sasl,
+        Short,
     }
 
     struct Hub {
@@ -2792,6 +2795,10 @@ mod tests {
 
         async fn start_sasl() -> Self {
             Self::listen(PeerReply::Sasl).await
+        }
+
+        async fn start_short() -> Self {
+            Self::listen(PeerReply::Short).await
         }
 
         async fn listen(reply: PeerReply) -> Self {
@@ -2907,6 +2914,7 @@ mod tests {
                     PeerReply::Repeat => {
                         let _ = serve_amqp1(&mut read, &tx, &hub).await;
                     }
+                    PeerReply::Short => {}
                 }
             } else if header == *b"AMQP\x00\x00\x09\x01" {
                 hub.note_header(header);
@@ -3946,5 +3954,25 @@ mod tests {
         );
         assert_eq!(live.replies(), vec![sasl, sasl]);
         assert_eq!(live.frames(), vec![false, false, true, true, false]);
+    }
+
+    #[tokio::test]
+    async fn typical_amqp_follows_the_short_read() {
+        let short = StepBroker::start_short().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            two_typical(short.addr, true),
+        )
+        .await;
+        assert!(outcome.is_ok(), "short read timed out");
+        outcome.unwrap().unwrap();
+        let amqp1 = encode_amqp1_header();
+        let amqp091 = *b"AMQP\x00\x00\x09\x01";
+        assert_eq!(
+            short.headers(),
+            vec![amqp1, amqp091, amqp1, amqp091, amqp091]
+        );
+        assert!(short.replies().is_empty());
+        assert_eq!(short.frames(), vec![false, false, true, true, false]);
     }
 }
