@@ -1240,7 +1240,7 @@ pub fn encode_amqp1_sasl_mechanisms_pair(
 }
 
 /// One AMQP 1.0 socket. The protocol header is `AMQP` 0 1 0 0.
-/// A peer header `AMQP` 0 0 9 1 returns `AMQP protocol is 0-9-1`.
+/// A peer header `AMQP` 0 0 9 1 or `AMQP` 3 1 0 0 returns `AMQP protocol is 0-9-1`.
 /// Lapin is not called. A `ws-amqp` body is one `WSU2` frame.
 pub(crate) struct Link {
     websocket: bool,
@@ -1379,7 +1379,7 @@ async fn open_pipe(address: std::net::SocketAddr) -> Result<Pipe, TransportError
         .read_exact(&mut seen)
         .await
         .map_err(|_| TransportError::new("AMQP header is rejected"))?;
-    if seen == *b"AMQP\x00\x00\x09\x01" {
+    if seen == *b"AMQP\x00\x00\x09\x01" || seen == encode_amqp1_sasl_header() {
         return Err(TransportError::new("AMQP protocol is 0-9-1"));
     }
     if seen != header {
@@ -2767,30 +2767,43 @@ mod tests {
         hub: std::sync::Arc<Hub>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PeerReply {
+        Repeat,
+        Downgrade,
+        Sasl,
+    }
+
     struct Hub {
         headers: std::sync::Mutex<Vec<[u8; 8]>>,
+        replies: std::sync::Mutex<Vec<[u8; 8]>>,
         frames: std::sync::Mutex<Vec<bool>>,
-        downgrade: bool,
+        reply: PeerReply,
     }
 
     impl StepBroker {
         async fn start() -> Self {
-            Self::listen(false).await
+            Self::listen(PeerReply::Repeat).await
         }
 
         async fn start_downgrade() -> Self {
-            Self::listen(true).await
+            Self::listen(PeerReply::Downgrade).await
         }
 
-        async fn listen(downgrade: bool) -> Self {
+        async fn start_sasl() -> Self {
+            Self::listen(PeerReply::Sasl).await
+        }
+
+        async fn listen(reply: PeerReply) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let stop = json_rpc_transport::CancellationToken::new();
             let cancel = stop.clone();
             let hub = std::sync::Arc::new(Hub {
                 headers: std::sync::Mutex::new(Vec::new()),
+                replies: std::sync::Mutex::new(Vec::new()),
                 frames: std::sync::Mutex::new(Vec::new()),
-                downgrade,
+                reply,
             });
             let accept_hub = std::sync::Arc::clone(&hub);
             let task = tokio::spawn(async move {
@@ -2818,6 +2831,14 @@ mod tests {
                 .clone()
         }
 
+        fn replies(&self) -> Vec<[u8; 8]> {
+            self.hub
+                .replies
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
         fn frames(&self) -> Vec<bool> {
             self.hub
                 .frames
@@ -2830,6 +2851,13 @@ mod tests {
     impl Hub {
         fn note_header(&self, header: [u8; 8]) {
             self.headers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(header);
+        }
+
+        fn note_reply(&self, header: [u8; 8]) {
+            self.replies
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push(header);
@@ -2865,10 +2893,20 @@ mod tests {
         if read.read_exact(&mut header).await.is_ok() {
             if header == encode_amqp1_header() {
                 hub.note_header(header);
-                if hub.downgrade {
-                    let _ = send_frame(&tx, b"AMQP\x00\x00\x09\x01".to_vec()).await;
-                } else {
-                    let _ = serve_amqp1(&mut read, &tx, &hub).await;
+                match hub.reply {
+                    PeerReply::Sasl => {
+                        let reply = encode_amqp1_sasl_header();
+                        hub.note_reply(reply);
+                        let _ = send_frame(&tx, reply.to_vec()).await;
+                    }
+                    PeerReply::Downgrade => {
+                        let reply = *b"AMQP\x00\x00\x09\x01";
+                        hub.note_reply(reply);
+                        let _ = send_frame(&tx, reply.to_vec()).await;
+                    }
+                    PeerReply::Repeat => {
+                        let _ = serve_amqp1(&mut read, &tx, &hub).await;
+                    }
                 }
             } else if header == *b"AMQP\x00\x00\x09\x01" {
                 hub.note_header(header);
@@ -3887,5 +3925,26 @@ mod tests {
         assert_ne!(got[0], got[1]);
         assert_ne!(got[2], got[3]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn typical_amqp_follows_the_live_header() {
+        let live = StepBroker::start_sasl().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            two_typical(live.addr, true),
+        )
+        .await;
+        assert!(outcome.is_ok(), "live header timed out");
+        outcome.unwrap().unwrap();
+        let amqp1 = encode_amqp1_header();
+        let amqp091 = *b"AMQP\x00\x00\x09\x01";
+        let sasl = encode_amqp1_sasl_header();
+        assert_eq!(
+            live.headers(),
+            vec![amqp1, amqp091, amqp1, amqp091, amqp091]
+        );
+        assert_eq!(live.replies(), vec![sasl, sasl]);
+        assert_eq!(live.frames(), vec![false, false, true, true, false]);
     }
 }
