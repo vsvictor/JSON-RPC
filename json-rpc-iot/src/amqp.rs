@@ -1,5 +1,6 @@
 //! AMQP 0-9-1 client. The body is the document or one `WSU2` frame.
 //! `connect_v1_with_config` writes header `AMQP` 0 1 0 0.
+//! A peer header `AMQP` 0 0 9 1 continues on this 0-9-1 client.
 //! `connect_with_config` stays 0-9-1.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -72,7 +73,7 @@ impl std::fmt::Debug for AmqpConfig {
 ///
 /// [`Self::connect`] and [`Self::connect_with_config`] speak AMQP 0-9-1.
 /// [`Self::connect_v1`] and [`Self::connect_v1_with_config`] write header
-/// `AMQP` 0 1 0 0.
+/// `AMQP` 0 1 0 0. A peer header `AMQP` 0 0 9 1 continues as 0-9-1.
 pub struct AmqpClientTransport {
     config: AmqpConfig,
     #[cfg(feature = "amqp")]
@@ -84,6 +85,7 @@ pub struct AmqpClientTransport {
 /// One `WSU2` frame as the AMQP body.
 ///
 /// [`Self::connect_v1_with_config`] writes header `AMQP` 0 1 0 0.
+/// A peer header `AMQP` 0 0 9 1 continues as 0-9-1.
 /// [`Self::connect_with_config`] stays AMQP 0-9-1.
 pub struct WebSocketAmqpClientTransport {
     inner: AmqpClientTransport,
@@ -121,8 +123,9 @@ impl AmqpClientTransport {
     ///
     /// [`TransportError`] when feature `amqp1` is off
     /// ([`crate::AMQP1_NOT_LINKED`]), or the same URL and timeout failures as
-    /// [`Self::connect_with_config`]. [`Self::connect_with_config`] stays
-    /// AMQP 0-9-1.
+    /// [`Self::connect_with_config`]. The first header is `AMQP` 0 1 0 0.
+    /// A peer header `AMQP` 0 0 9 1 continues as 0-9-1.
+    /// [`Self::connect_with_config`] stays AMQP 0-9-1.
     pub async fn connect_v1(address: SocketAddr) -> Result<Self, TransportError> {
         Self::connect_v1_with_config(AmqpConfig::for_address(address)).await
     }
@@ -132,8 +135,9 @@ impl AmqpClientTransport {
     /// # Errors
     ///
     /// The same [`TransportError`] values as [`Self::connect_v1`].
-    /// The protocol header is `AMQP` 0 1 0 0. [`Self::connect_with_config`]
-    /// stays AMQP 0-9-1.
+    /// The first protocol header is `AMQP` 0 1 0 0. A peer header
+    /// `AMQP` 0 0 9 1 continues as [`Self::connect_with_config`].
+    /// [`Self::connect_with_config`] stays AMQP 0-9-1.
     pub async fn connect_v1_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
         Self::connect_v1_kind(config, false).await
     }
@@ -147,13 +151,18 @@ impl AmqpClientTransport {
         #[cfg(feature = "amqp1")]
         {
             validate(&config)?;
-            let link = crate::amqp1::Link::connect(&config, websocket).await?;
-            Ok(Self {
-                config,
-                #[cfg(feature = "amqp")]
-                engine: None,
-                amqp1: Some(link),
-            })
+            match crate::amqp1::Link::connect(&config, websocket).await {
+                Ok(link) => Ok(Self {
+                    config,
+                    #[cfg(feature = "amqp")]
+                    engine: None,
+                    amqp1: Some(link),
+                }),
+                Err(error) if error.to_string() == "AMQP protocol is 0-9-1" => {
+                    Self::connect_kind(config, websocket).await
+                }
+                Err(error) => Err(error),
+            }
         }
     }
 
@@ -289,7 +298,8 @@ impl WebSocketAmqpClientTransport {
     /// # Errors
     ///
     /// The same [`TransportError`] values as [`AmqpClientTransport::connect_v1`].
-    /// The body is one `WSU2` frame. The protocol header is `AMQP` 0 1 0 0.
+    /// The body is one `WSU2` frame. The first protocol header is `AMQP` 0 1 0 0.
+    /// A peer header `AMQP` 0 0 9 1 keeps that one frame on AMQP 0-9-1.
     pub async fn connect_v1(address: SocketAddr) -> Result<Self, TransportError> {
         Self::connect_v1_with_config(AmqpConfig::for_address(address)).await
     }
@@ -300,7 +310,8 @@ impl WebSocketAmqpClientTransport {
     ///
     /// The same [`TransportError`] values as
     /// [`AmqpClientTransport::connect_v1_with_config`]. The body is one
-    /// `WSU2` frame. [`Self::connect_with_config`] stays AMQP 0-9-1.
+    /// `WSU2` frame. A peer header `AMQP` 0 0 9 1 keeps that one frame on
+    /// AMQP 0-9-1. [`Self::connect_with_config`] stays AMQP 0-9-1.
     pub async fn connect_v1_with_config(config: AmqpConfig) -> Result<Self, TransportError> {
         Ok(Self {
             inner: AmqpClientTransport::connect_v1_kind(config, true).await?,

@@ -1240,6 +1240,7 @@ pub fn encode_amqp1_sasl_mechanisms_pair(
 }
 
 /// One AMQP 1.0 socket. The protocol header is `AMQP` 0 1 0 0.
+/// A peer header `AMQP` 0 0 9 1 returns `AMQP protocol is 0-9-1`.
 /// Lapin is not called. A `ws-amqp` body is one `WSU2` frame.
 pub(crate) struct Link {
     websocket: bool,
@@ -1378,6 +1379,9 @@ async fn open_pipe(address: std::net::SocketAddr) -> Result<Pipe, TransportError
         .read_exact(&mut seen)
         .await
         .map_err(|_| TransportError::new("AMQP header is rejected"))?;
+    if seen == *b"AMQP\x00\x00\x09\x01" {
+        return Err(TransportError::new("AMQP protocol is 0-9-1"));
+    }
     if seen != header {
         return Err(TransportError::new("AMQP header is rejected"));
     }
@@ -2766,10 +2770,19 @@ mod tests {
     struct Hub {
         headers: std::sync::Mutex<Vec<[u8; 8]>>,
         frames: std::sync::Mutex<Vec<bool>>,
+        downgrade: bool,
     }
 
     impl StepBroker {
         async fn start() -> Self {
+            Self::listen(false).await
+        }
+
+        async fn start_downgrade() -> Self {
+            Self::listen(true).await
+        }
+
+        async fn listen(downgrade: bool) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let stop = json_rpc_transport::CancellationToken::new();
@@ -2777,6 +2790,7 @@ mod tests {
             let hub = std::sync::Arc::new(Hub {
                 headers: std::sync::Mutex::new(Vec::new()),
                 frames: std::sync::Mutex::new(Vec::new()),
+                downgrade,
             });
             let accept_hub = std::sync::Arc::clone(&hub);
             let task = tokio::spawn(async move {
@@ -2851,7 +2865,11 @@ mod tests {
         if read.read_exact(&mut header).await.is_ok() {
             if header == encode_amqp1_header() {
                 hub.note_header(header);
-                let _ = serve_amqp1(&mut read, &tx, &hub).await;
+                if hub.downgrade {
+                    let _ = send_frame(&tx, b"AMQP\x00\x00\x09\x01".to_vec()).await;
+                } else {
+                    let _ = serve_amqp1(&mut read, &tx, &hub).await;
+                }
             } else if header == *b"AMQP\x00\x00\x09\x01" {
                 hub.note_header(header);
                 let _ = serve_091(&mut read, &tx, &hub).await;
@@ -3780,5 +3798,94 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&got)
             .map_err(|_| TransportError::new("echo frame rejected"))?;
         Ok(value["result"].clone())
+    }
+
+    #[tokio::test]
+    async fn typical_amqp_follows_the_peer_header() {
+        let repeated = StepBroker::start().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            two_typical(repeated.addr, false),
+        )
+        .await;
+        assert!(outcome.is_ok(), "repeated header timed out");
+        outcome.unwrap().unwrap();
+        let amqp1 = encode_amqp1_header();
+        assert_eq!(repeated.headers(), vec![amqp1, amqp1]);
+        assert_eq!(repeated.frames(), vec![false, false, true, true]);
+
+        let downgraded = StepBroker::start_downgrade().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            two_typical(downgraded.addr, true),
+        )
+        .await;
+        assert!(outcome.is_ok(), "downgraded header timed out");
+        outcome.unwrap().unwrap();
+        let amqp091 = *b"AMQP\x00\x00\x09\x01";
+        assert_eq!(
+            downgraded.headers(),
+            vec![amqp1, amqp091, amqp1, amqp091, amqp091]
+        );
+        assert_eq!(
+            downgraded.frames(),
+            vec![false, false, true, true, false]
+        );
+    }
+
+    async fn two_typical(
+        addr: std::net::SocketAddr,
+        explicit: bool,
+    ) -> Result<(), TransportError> {
+        let mut config = crate::AmqpConfig::for_address(addr);
+        config.operation_timeout = std::time::Duration::from_secs(3);
+        let plain = crate::AmqpClientTransport::connect_v1_with_config(config.clone()).await?;
+        let cli_a = own_result(
+            &plain,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["peer-a"],"id":1}"#,
+        )
+        .await?;
+        let cli_b = own_result(
+            &plain,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["peer-b"],"id":2}"#,
+        )
+        .await?;
+        plain.close().await?;
+        let socket =
+            crate::WebSocketAmqpClientTransport::connect_v1_with_config(config.clone()).await?;
+        let ws_a = own_result(
+            &socket,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["peer-ws-a"],"id":3}"#,
+        )
+        .await?;
+        let ws_b = own_result(
+            &socket,
+            r#"{"jsonrpc":"2.0","method":"echo","params":["peer-ws-b"],"id":4}"#,
+        )
+        .await?;
+        socket.close().await?;
+        let mut got = vec![cli_a, cli_b, ws_a, ws_b];
+        let mut expect = vec![
+            serde_json::json!(["peer-a"]),
+            serde_json::json!(["peer-b"]),
+            serde_json::json!(["peer-ws-a"]),
+            serde_json::json!(["peer-ws-b"]),
+        ];
+        if explicit {
+            let old = crate::AmqpClientTransport::connect_with_config(config).await?;
+            got.push(
+                own_result(
+                    &old,
+                    r#"{"jsonrpc":"2.0","method":"echo","params":["peer-091"],"id":5}"#,
+                )
+                .await?,
+            );
+            old.close().await?;
+            expect.push(serde_json::json!(["peer-091"]));
+        }
+        assert_eq!(got, expect);
+        assert_ne!(got[0], got[1]);
+        assert_ne!(got[2], got[3]);
+        Ok(())
     }
 }
